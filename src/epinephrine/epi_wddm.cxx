@@ -710,7 +710,7 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW)
     W->Dxgk = Bdd->GetDxgkInterface();
     W->Pdo = Bdd->EpiPdo();
     W->Vsync = Bdd->EpiVsyncMut();
-    W->T.Version = 6;
+    W->T.Version = 7;
     W->T.Mode = g_EpiWddmMode;
     W->Profile = g_EpiWddmProfile;
     W->WddmVersion = EpiWddmVersionFor(W->Profile);
@@ -1012,6 +1012,53 @@ NTSTATUS APIENTRY EpiWddmQueryAdapterInfo(IN_CONST_HANDLE hAdapter, IN_CONST_PDX
         }
         return STATUS_SUCCESS;
     }
+    // v95 (section 9.21.80): dxgkrnl treats STATUS_NOT_SUPPORTED from these WDDM 2.x types as an invalid
+    // status and ends StartDevice with it (ETW AzureTriage "Adapter StartDevice has completed with status
+    // 0xC00000BB"), so the adapter is never published to user mode. Each now answers with neutral data.
+    case DXGKQAITYPE_PHYSICALADAPTERCAPS:
+    {
+        if (!v2 || p->OutputDataSize < FIELD_OFFSET(DXGK_PHYSICALADAPTERCAPS, Flags) + sizeof(UINT)) { break; }
+        DXGK_PHYSICALADAPTERCAPS c = {};
+        c.NumExecutionNodes = 1;    // one CPU-emulated 3D node (GetNodeMetadata)
+        c.PagingNodeIndex = 0;
+        c.DxgkPhysicalAdapterHandle = W->Dxgk->DeviceHandle;
+        c.Flags.GpuMmuSupported = gpuMmu ? 1 : 0;
+        RtlZeroMemory(p->pOutputData, p->OutputDataSize);
+        RtlCopyMemory(p->pOutputData, &c, min((SIZE_T)p->OutputDataSize, sizeof(c)));
+        return STATUS_SUCCESS;
+    }
+    case DXGKQAITYPE_QUERYCOLORIMETRYOVERRIDES:
+        // No overrides: all zero (the panel's EDID stays the source).
+        if (p->OutputDataSize < sizeof(DXGK_COLORIMETRY)) { break; }
+        RtlZeroMemory(p->pOutputData, p->OutputDataSize);
+        return STATUS_SUCCESS;
+    case DXGKQAITYPE_DISPLAYID_DESCRIPTOR:
+        // No DisplayID block (the panel is described by the EDID of QueryDeviceDescriptor).
+        if (p->OutputDataSize < sizeof(DXGK_QUERYDISPLAYIDOUT)) { break; }
+        static_cast<DXGK_QUERYDISPLAYIDOUT*>(p->pOutputData)->Length = 0;
+        return STATUS_SUCCESS;
+    case DXGKQAITYPE_ADAPTERPERFDATA_CAPS:
+        // Unknown bandwidth, no fan, no thermal limits.
+        if (p->OutputDataSize < sizeof(DXGK_ADAPTER_PERFDATACAPS)) { break; }
+        RtlZeroMemory(p->pOutputData, p->OutputDataSize);
+        return STATUS_SUCCESS;
+    case DXGKQAITYPE_GPUVERSION:
+    {
+        if (p->OutputDataSize < sizeof(DXGK_GPUVERSION)) { break; }
+        DXGK_GPUVERSION* g = static_cast<DXGK_GPUVERSION*>(p->pOutputData);
+        RtlZeroMemory(g, sizeof(*g));
+        static const WCHAR bios[] = L"none", arch[] = L"Adreno 635";
+        static_assert(sizeof(bios) <= sizeof(g->BiosVersion) && sizeof(arch) <= sizeof(g->GpuArchitecture), "name");
+        RtlCopyMemory(g->BiosVersion, bios, sizeof(bios));
+        RtlCopyMemory(g->GpuArchitecture, arch, sizeof(arch));
+        return STATUS_SUCCESS;
+    }
+    case DXGKQAITYPE_64BITONLYCAPS:
+        // v96 (section 9.21.80): asked for every DDI version; the UMD exists for ARM64 only.
+        if (p->OutputDataSize < sizeof(DXGK_64_BIT_ONLY_CAPS)) { break; }
+        RtlZeroMemory(p->pOutputData, p->OutputDataSize);
+        static_cast<DXGK_64_BIT_ONLY_CAPS*>(p->pOutputData)->SupportsOnly64Bit = 1;
+        return STATUS_SUCCESS;
     case DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION:
         return BddDdiQueryAdapterInfo(hAdapter, p);
     default:
@@ -1975,6 +2022,181 @@ NTSTATUS APIENTRY EpiWddmCommitVidPn(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG
     return st;
 }
 
+
+// ---- display DDIs counted, then handled by the display-only code (section 9.21.78) ----
+
+static NTSTATUS APIENTRY EpiWddmQueryChildRelations(
+    VOID* pDeviceContext,
+    DXGK_CHILD_DESCRIPTOR* pChildRelations,
+    ULONG ChildRelationsSize)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(pDeviceContext));
+    if (W != NULL) { EpiDdi(W, EpiDdiQueryChildRelations); }
+    const NTSTATUS st = BddDdiQueryChildRelations(pDeviceContext, pChildRelations, ChildRelationsSize);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiQueryChildRelations, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmQueryChildStatus(
+    VOID* pDeviceContext,
+    DXGK_CHILD_STATUS* pChildStatus,
+    BOOLEAN NonDestructiveOnly)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(pDeviceContext));
+    if (W != NULL) { EpiDdi(W, EpiDdiQueryChildStatus); }
+    const NTSTATUS st = BddDdiQueryChildStatus(pDeviceContext, pChildStatus, NonDestructiveOnly);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiQueryChildStatus, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmQueryDeviceDescriptor(
+    VOID* pDeviceContext,
+    ULONG ChildUid,
+    DXGK_DEVICE_DESCRIPTOR* pDeviceDescriptor)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(pDeviceContext));
+    if (W != NULL) { EpiDdi(W, EpiDdiQueryDeviceDescriptor); }
+    const NTSTATUS st = BddDdiQueryDeviceDescriptor(pDeviceContext, ChildUid, pDeviceDescriptor);
+    if (W != NULL && !NT_SUCCESS(st) && st != STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA) { EpiFail(W, EpiDdiQueryDeviceDescriptor, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmSetPowerState(
+    VOID* pDeviceContext,
+    ULONG HardwareUid,
+    DEVICE_POWER_STATE DevicePowerState,
+    POWER_ACTION ActionType)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(pDeviceContext));
+    if (W != NULL) { EpiDdi(W, EpiDdiSetPowerState); }
+    const NTSTATUS st = BddDdiSetPowerState(pDeviceContext, HardwareUid, DevicePowerState, ActionType);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiSetPowerState, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmControlInterrupt(
+    CONST HANDLE hAdapter,
+    CONST DXGK_INTERRUPT_TYPE InterruptType,
+    BOOLEAN EnableInterrupt)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiControlInterrupt); }
+    const NTSTATUS st = BddDdiControlInterrupt(hAdapter, InterruptType, EnableInterrupt);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiControlInterrupt, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmSetPointerPosition(
+    CONST HANDLE hAdapter,
+    CONST DXGKARG_SETPOINTERPOSITION* p)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiSetPointerPosition); }
+    const NTSTATUS st = BddDdiSetPointerPosition(hAdapter, p);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiSetPointerPosition, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmSetPointerShape(
+    CONST HANDLE hAdapter,
+    CONST DXGKARG_SETPOINTERSHAPE* p)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiSetPointerShape); }
+    const NTSTATUS st = BddDdiSetPointerShape(hAdapter, p);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiSetPointerShape, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmIsSupportedVidPn(
+    CONST HANDLE hAdapter,
+    DXGKARG_ISSUPPORTEDVIDPN* p)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiIsSupportedVidPn); }
+    const NTSTATUS st = BddDdiIsSupportedVidPn(hAdapter, p);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiIsSupportedVidPn, st); }
+    if (W != NULL && NT_SUCCESS(st) && !p->IsVidPnSupported) { EPI_COUNT(W, VidPnUnsupported); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmRecommendFunctionalVidPn(
+    CONST HANDLE hAdapter,
+    CONST DXGKARG_RECOMMENDFUNCTIONALVIDPN* CONST p)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiRecommendFunctionalVidPn); }
+    const NTSTATUS st = BddDdiRecommendFunctionalVidPn(hAdapter, p);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiRecommendFunctionalVidPn, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmEnumVidPnCofuncModality(
+    CONST HANDLE hAdapter,
+    CONST DXGKARG_ENUMVIDPNCOFUNCMODALITY* CONST p)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiEnumVidPnCofuncModality); }
+    const NTSTATUS st = BddDdiEnumVidPnCofuncModality(hAdapter, p);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiEnumVidPnCofuncModality, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmSetVidPnSourceVisibility(
+    CONST HANDLE hAdapter,
+    CONST DXGKARG_SETVIDPNSOURCEVISIBILITY* p)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiSetVidPnSourceVisibility); }
+    const NTSTATUS st = BddDdiSetVidPnSourceVisibility(hAdapter, p);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiSetVidPnSourceVisibility, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmUpdateActiveVidPnPresentPath(
+    CONST HANDLE hAdapter,
+    CONST DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH* CONST p)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiUpdateActiveVidPnPresentPath); }
+    const NTSTATUS st = BddDdiUpdateActiveVidPnPresentPath(hAdapter, p);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiUpdateActiveVidPnPresentPath, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmRecommendMonitorModes(
+    CONST HANDLE hAdapter,
+    CONST DXGKARG_RECOMMENDMONITORMODES* CONST p)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiRecommendMonitorModes); }
+    const NTSTATUS st = BddDdiRecommendMonitorModes(hAdapter, p);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiRecommendMonitorModes, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmGetScanLine(
+    CONST HANDLE hAdapter,
+    DXGKARG_GETSCANLINE* p)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiGetScanLine); }
+    const NTSTATUS st = BddDdiGetScanLine(hAdapter, p);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiGetScanLine, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmQueryVidPnHWCapability(
+    CONST HANDLE hAdapter,
+    DXGKARG_QUERYVIDPNHWCAPABILITY* p)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiQueryVidPnHWCapability); }
+    const NTSTATUS st = BddDdiQueryVidPnHWCapability(hAdapter, p);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiQueryVidPnHWCapability, st); }
+    return st;
+}
+
 // ---- DriverEntry (RosKmdGlobal.cpp) ----
 
 #pragma code_seg(push)
@@ -1995,24 +2217,24 @@ NTSTATUS EpiWddmDriverEntry(_In_ DRIVER_OBJECT* pDriverObject, _In_ UNICODE_STRI
     d.DxgkDdiDispatchIoRequest = BddDdiDispatchIoRequest;
     d.DxgkDdiInterruptRoutine = BddDdiInterruptRoutine;
     d.DxgkDdiDpcRoutine = BddDdiDpcRoutine;
-    d.DxgkDdiQueryChildRelations = BddDdiQueryChildRelations;
-    d.DxgkDdiQueryChildStatus = BddDdiQueryChildStatus;
-    d.DxgkDdiQueryDeviceDescriptor = BddDdiQueryDeviceDescriptor;
-    d.DxgkDdiSetPowerState = BddDdiSetPowerState;
+    d.DxgkDdiQueryChildRelations = EpiWddmQueryChildRelations;
+    d.DxgkDdiQueryChildStatus = EpiWddmQueryChildStatus;
+    d.DxgkDdiQueryDeviceDescriptor = EpiWddmQueryDeviceDescriptor;
+    d.DxgkDdiSetPowerState = EpiWddmSetPowerState;
     d.DxgkDdiResetDevice = BddDdiResetDevice;
     d.DxgkDdiUnload = BddDdiUnload;
     d.DxgkDdiQueryInterface = BddDdiQueryInterface;
-    d.DxgkDdiControlInterrupt = BddDdiControlInterrupt;   // CRTC_VSYNC in full mode
-    d.DxgkDdiSetPointerPosition = BddDdiSetPointerPosition;
-    d.DxgkDdiSetPointerShape = BddDdiSetPointerShape;
-    d.DxgkDdiIsSupportedVidPn = BddDdiIsSupportedVidPn;
-    d.DxgkDdiRecommendFunctionalVidPn = BddDdiRecommendFunctionalVidPn;
-    d.DxgkDdiEnumVidPnCofuncModality = BddDdiEnumVidPnCofuncModality;
-    d.DxgkDdiSetVidPnSourceVisibility = BddDdiSetVidPnSourceVisibility;
-    d.DxgkDdiUpdateActiveVidPnPresentPath = BddDdiUpdateActiveVidPnPresentPath;
-    d.DxgkDdiRecommendMonitorModes = BddDdiRecommendMonitorModes;
-    d.DxgkDdiGetScanLine = BddDdiGetScanLine;
-    d.DxgkDdiQueryVidPnHWCapability = BddDdiQueryVidPnHWCapability;
+    d.DxgkDdiControlInterrupt = EpiWddmControlInterrupt;   // CRTC_VSYNC in full mode
+    d.DxgkDdiSetPointerPosition = EpiWddmSetPointerPosition;
+    d.DxgkDdiSetPointerShape = EpiWddmSetPointerShape;
+    d.DxgkDdiIsSupportedVidPn = EpiWddmIsSupportedVidPn;
+    d.DxgkDdiRecommendFunctionalVidPn = EpiWddmRecommendFunctionalVidPn;
+    d.DxgkDdiEnumVidPnCofuncModality = EpiWddmEnumVidPnCofuncModality;
+    d.DxgkDdiSetVidPnSourceVisibility = EpiWddmSetVidPnSourceVisibility;
+    d.DxgkDdiUpdateActiveVidPnPresentPath = EpiWddmUpdateActiveVidPnPresentPath;
+    d.DxgkDdiRecommendMonitorModes = EpiWddmRecommendMonitorModes;
+    d.DxgkDdiGetScanLine = EpiWddmGetScanLine;
+    d.DxgkDdiQueryVidPnHWCapability = EpiWddmQueryVidPnHWCapability;
     d.DxgkDdiStopDeviceAndReleasePostDisplayOwnership = BddDdiStopDeviceAndReleasePostDisplayOwnership;
     d.DxgkDdiSystemDisplayEnable = BddDdiSystemDisplayEnable;
     d.DxgkDdiSystemDisplayWrite = BddDdiSystemDisplayWrite;

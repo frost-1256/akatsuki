@@ -6,6 +6,7 @@ param([ValidateSet('Release', 'Debug')][string]$Configuration = 'Release')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $proj = Join-Path $root 'src\epinephrine\Sample\SampleDisplay.vcxproj'
+$umdProj = Join-Path $root 'src\epinephrine\umd\epiumd.vcxproj'   # built first; the KMD packages epiumd.dll
 $out = Join-Path $root "build\$Configuration"
 New-Item -ItemType Directory -Force $out | Out-Null
 $log = Join-Path $root 'build\build.log'
@@ -22,7 +23,10 @@ if (-not $ewdk) { throw 'EWDK not mounted (mount EWDK_*.iso first)' }
 $intDir = Join-Path $root "build\obj\$Configuration\"
 # IntDir/OutDir are passed unquoted (a trailing \ before a quote would escape it), so no spaces allowed
 if ("$intDir$out" -match '\s') { throw 'build paths must not contain spaces' }
-$cmd = "call `"${ewdk}BuildEnv\SetupBuildEnv.cmd`" amd64 >nul && msbuild `"$proj`" /nologo /m /t:Rebuild " +
+$umdIntDir = Join-Path $root "build\obj\umd\$Configuration\"
+$cmd = "call `"${ewdk}BuildEnv\SetupBuildEnv.cmd`" amd64 >nul && msbuild `"$umdProj`" /nologo /m /t:Rebuild " +
+       "/p:Configuration=$Configuration /p:Platform=ARM64 /p:SignMode=Off /p:IntDir=$umdIntDir /p:OutDir=$out\ /v:minimal" +
+       " && msbuild `"$proj`" /nologo /m /t:Rebuild " +
        "/p:Configuration=$Configuration /p:Platform=ARM64 /p:SignMode=Off /p:IntDir=$intDir /p:OutDir=$out\ /v:minimal"
 "ewdk=$ewdk`r`ncmd=$cmd" | Out-File $log -Encoding utf8
 # stderr lines (e.g. vswhere noise) must not abort the script

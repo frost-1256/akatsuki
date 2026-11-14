@@ -6895,6 +6895,120 @@ v34-akat で再起動した後、v85（20.0.2.85）を配置し、Probe 0xBFFFFE
 - `-Action off` で DOD に戻った。
 - 次：表示の側で、どこまで進んで止まるかを調べる。QueryChildRelations、QueryChildStatus、IsSupportedVidPn、RecommendFunctionalVidPn などの表示の DDI の回数を trace に足す。
 
+### 9.21.78 表示の DDI を数える（v93）
+
+**目的：** v92 では、paging と GpuMmu は動いた。しかし CommitVidPn は呼ばれず、表示は Basic Display のままだった。表示の側で dxgkrnl がどこまで進んで止まるかを調べる。
+
+**変更：**
+- full mode の DDI の表で、DOD と共用している表示の DDI を、数える wrapper で包む。wrapper は数えてから DOD の処理（`BddDdi*`）に渡し、失敗した status を記録する。対象は次の 15 個。
+  - QueryChildRelations、QueryChildStatus、QueryDeviceDescriptor、SetPowerState、ControlInterrupt、SetPointerPosition、SetPointerShape。
+  - IsSupportedVidPn、RecommendFunctionalVidPn、EnumVidPnCofuncModality、SetVidPnSourceVisibility、UpdateActiveVidPnPresentPath、RecommendMonitorModes、GetScanLine、QueryVidPnHWCapability。
+- QueryDeviceDescriptor の `STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA` は、EDID の終わりを示す普通の答えなので、失敗に数えない。
+- IsSupportedVidPn が「支持しない」と答えた回数を数える（`VidPnUnsupported`）。
+- trace の version 7：DDI の数は 58 になる（Ddi の配列が伸びるので、その後ろの欄の位置も変わる）。decw1.py も合わせた。
+- 動作は変えない（数えるだけ）。
+
+**実機：** profile 2 を一回だけ試し、DOD に戻す。
+
+**v93 の結果（2026-11-14、profile 2）：**
+- paging と GpuMmu は v92 と同じく動いた（paging buffer 32、PTE 8736、失敗 0、Checks 0xD3）。
+- 表示の DDI で呼ばれたのは、QueryChildRelations 1 回、QueryChildStatus 1 回、QueryDeviceDescriptor 3 回、RecommendMonitorModes 1 回だけで、失敗は 0。
+- IsSupportedVidPn、RecommendFunctionalVidPn、EnumVidPnCofuncModality、CommitVidPn、SetPowerState、ControlInterrupt は一度も呼ばれなかった。monitor を見つけたところで、VidPN を作る前に止まっている。
+- device は 5 秒以内に Code 43 になった。v90 と v92 は OK のまま、v91 と v93 は Code 43 で、どちらになるかは回によって違う。イベントログには何も残らない。
+- `-Action off` で DOD に戻った。
+
+#### 9.21.79 W-1c-1：probe UMD（v94）
+
+目的：v93 までは、UMD が無いせいで device 作成が失敗しているのかを確かめられなかった（CreateDevice / DestroyDevice が 2 回ずつ並び、そのあと Code 43）。W-1c-1 は「誰が UMD を読み、OpenAdapter のあと runtime が何を求めるか」だけを見るための、最小の UMD を入れる。描画はしない。
+
+UMD の中身（`src/epinephrine/umd/epiumd.cpp`、MIT、rosumd の RosUmdAdapter.cpp の形に従う）：
+
+- export は `OpenAdapter10_2`（D3D10/11）と `OpenAdapter`（D3D9）の 2 つ。D3D9 は記録して E_NOTIMPL を返す。
+- `OpenAdapter10_2` は `pfnQueryAdapterInfoCb` で KMD の UMDRIVERPRIVATE（`EPI_UMD_ADAPTER_INFO`：Magic、Version、WddmVersion、VidMemBytes）を読み、記録する。そのあと adapter 関数 5 つ（CalcPrivateDeviceSize、CreateDevice、CloseAdapter、GetSupportedVersions、GetCaps）を返す。
+- GetSupportedVersions は WDDM 2.6、WDDM 1.3、D3D11.1、D3D11.0 を返す。
+- GetCaps は threading 0、feature level 9_1〜11_1、shader caps 0、options 0、TileBasedDeferredRenderer = TRUE、min precision 0 を返す。知らない type は data を 0 で埋めて S_OK にする。どの type が聞かれたかを見るのが目的。
+- CreateDevice は引数を記録して E_NOTIMPL を返す。W-1c-1 では device を作らない。
+- 呼ばれるたびに `C:\ProgramData\Epinephrine\umd.log` へ 1 行追記する（時刻、PID、exe 名、内容）。DWM などほかのユーザーでも書けるように、フォルダーは deploy のときに Everyone に変更権限を付けて作る。
+
+パッケージ：
+
+- `tools/build_epinephrine.ps1` は UMD（`epiumd.vcxproj`、ARM64、WindowsUserModeDriver10.0）を先に、同じ OutDir へビルドし、そのあと KMD をビルドする。KMD の vcxproj が `epiumd.dll` をパッケージに入れる。
+- INF は `epiumd.dll` を DIRID 13（driver store）にコピーし、`UserModeDriverName` は v90 からのまま 4 つとも `epiumd.dll`。
+- `tools/sign_epinephrine.ps1` は Epinephrine.sys、epiumd.dll、epinephrine.cat に署名する。
+- DriverVer 20.0.2.94。KMD は v93 から変えていない。
+
+見たいもの（profile 2 で 1 回、そのあと `-Action off`）：
+
+1. umd.log が出来るか。出来なければ、dxgkrnl のあとで UMD を読む者がいない（または読み込みに失敗している）。
+2. 読んだ exe（dwm.exe、LogonUI.exe、svchost など）と、OpenAdapter10_2 の Interface / Version、QueryAdapterInfo の結果。
+3. GetCaps で聞かれる type の並びと、CreateDevice の Interface / Version。
+4. KMD trace：v93 で並んでいた CreateDevice / DestroyDevice が、UMD の CreateDevice 失敗と時刻が合うか。Code 43 になるかどうかも v93 と比べる。
+
+次の段（W-1c-2）は、ここで聞かれた DDI に合わせて CreateDevice を実際に作り、Present の流れまでを rosumd に沿って足す。
+
+v94 の結果（profile 2、1 回）：
+
+- KMD 側は v93 と同じ（Checks 0xD3、paging 32 本すべて完了、display DDI は QueryChildRelations / QueryChildStatus / QueryDeviceDescriptor ×3 / RecommendMonitorModes で止まる）。CreateDevice / DestroyDevice ×2 も同じ。device は 60 秒 OK のままだった。
+- umd.log は作られなかった。フォルダーは Everyone に変更権限があり、epiumd.dll は driver store（`epinephrine.inf_arm64_*`）にあり、class key の UserModeDriverName も 4 つとも epiumd.dll。どのプロセスにも epiumd.dll は読み込まれていなかった。
+- dxdiag には Basic Display だけが出る。DWM は Basic Display のままで、この adapter を開いていない。
+- つまり、v93 までの CreateDevice ×2 は UMD を読んだ結果ではなく、dxgkrnl 自身（paging / システム device）のもの。UMD は「誰かが adapter を D3D で開いたとき」に初めて読まれる。DWM が開かないのは、VidPN が作られず、この adapter に出力が無いからと考えるのが自然。
+- `-Action off` で DOD に戻った。
+
+epiprobe（`tools/epiprobe/`、MIT、user mode のみ）：D3DKMTEnumAdapters2 と DXGI で adapter を列挙し、各 adapter で `KMTQAITYPE_UMDRIVERNAME` を聞き、Microsoft 以外の最初の adapter を `D3D11CreateDevice` で開く。CRT は静的リンク（phone には VCRUNTIME140 が無く、最初の版は 0xC0000135 で起動しなかった）。epiumd.dll の依存は KERNEL32 だけ。
+
+v94 profile 2 で epiprobe を実行した結果：
+
+- WinRM（session 0）と、コンソールのユーザーで scheduled task（interactive）から実行した場合の両方で、見えた adapter は 2 つだけだった。LUID 0xF2B9（console では sources 1、Basic Display）と 0xF308（sources 0、Basic Render）。どちらも UMD は d3d10warp.dll。
+- Epinephrine の adapter は D3DKMT にも DXGI にも出ない。`HKLM\SOFTWARE\Microsoft\DirectX` にも Epinephrine の項目は作られていない（以前の qcdx の Adreno の項目が LUID 0 で残っているだけ）。
+- KMD 側では、dxgkrnl は adapter を start し、CreateDevice、paging、monitor の列挙まで進めている。それでも user mode には adapter が公開されていない。UMD が読まれないのは、DWM が開かないからではなく、そもそも誰からも見えないから。
+- 考えられる理由は、dxgkrnl が display 側の初期化（VidPN）を終えてから adapter を公開している、というもの。RecommendMonitorModes のあとで止まっていることと合う。
+- 終わったあと `-Action off` で DOD に戻った。
+
+#### 9.21.80 dxgkrnl の ETW：StartDevice が 0xC00000BB で終わる（v95）
+
+v94 profile 2 で、`logman start EpiDxg -p Microsoft-Windows-DxgKrnl 0xFFFFFFFFFFFFFFFF 5 -ets` をかけたまま `-Action on` し、15 秒後に止めた（7 MB、48725 件）。phone で `tracerpt` により CSV にし、event ID と task 名は phone の `wevtutil gp Microsoft-Windows-DxgKrnl /ge /gm` から引いた（host の manifest には名前が無い）。この adapter（DXGADAPTER 0xFFFFE10CC44B8000）に関係する流れ：
+
+1. DdiStartDevice → DdiQueryChildRelations のあと、AzureTriage「Driver returned an invalid NTSTATUS code」が 4 回。値はどれも 0xC00000BB（STATUS_NOT_SUPPORTED）。
+2. ReportSegment ×3、GpuVirtualAddressAllocator、Adapter Start、NodeMetadata、システム device 2 つ、paging（UPDATE_PAGE_TABLE）。
+3. DdiQueryChildStatus、DdiQueryDeviceDescriptor ×3（EDID 256 / 128 / 128 バイト）のあと、同じ AzureTriage がさらに 2 回。
+4. AzureTriage「Adapter StartDevice has completed with status 0xC00000BB」。続いて FlushScheduler ADAPTER_TERMINATE、Adapter Stop、DdiStopDeviceAndReleasePostDisplayOwnership（1080×2400、pitch 4320）。画面は Basic Display に戻る。PnP 上の device は OK のまま。
+
+invalid NTSTATUS の 6 回は、KMD trace の「QAI unknown: 6」と同じ数。STATUS_NOT_SUPPORTED を返していた type は PHYSICALADAPTERCAPS（15）、QUERYCOLORIMETRYOVERRIDES（19）、DISPLAYID_DESCRIPTOR（20）、ADAPTERPERFDATA_CAPS（26）、GPUVERSION（27）。WDDM 2.6 を名乗る adapter では、dxgkrnl はこれらに NOT_SUPPORTED を認めず、StartDevice 全体をその status で終わらせる。v86 から v94 で VidPN が作られず、adapter が user mode に出なかったのはこのため。
+
+v95 の変更（epi_wddm.cxx の QueryAdapterInfo）：
+
+- PHYSICALADAPTERCAPS：NumExecutionNodes 1、PagingNodeIndex 0、DxgkPhysicalAdapterHandle = DXGKRNL_INTERFACE の DeviceHandle、Flags.GpuMmuSupported は profile 2 だけ 1。profile 0（WDDM 1.3）では従来どおり答えない。
+- QUERYCOLORIMETRYOVERRIDES：DXGK_COLORIMETRY を全部 0（上書きなし）。
+- DISPLAYID_DESCRIPTOR：Length 0（DisplayID は無く、EDID を使う）。
+- ADAPTERPERFDATA_CAPS：全部 0。
+- GPUVERSION：BiosVersion "none"、GpuArchitecture "Adreno 635"。
+- 出力の大きさが足りないときは、従来どおり NOT_SUPPORTED（unknown として数える）。
+- DriverVer 20.0.2.95。UMD は v94 のまま。
+
+見たいもの：AzureTriage の StartDevice 失敗が消えるか。消えれば、IsSupportedVidPn / CommitVidPn まで進むか、epiprobe に adapter が出るか、umd.log が出来るか。
+
+v95 の結果（profile 2、ETW と epiprobe つき）：
+
+- invalid NTSTATUS は 6 回から 1 回に減った。残りの 1 回は QueryChildRelations の直後で、KMD trace の unknown QAI も 1 件、type 47（DXGKQAITYPE_64BITONLYCAPS）。この type は DDI バージョンに関係なく聞かれる。
+- それでも「Adapter StartDevice has completed with status 0xC00000BB」は残り、Adapter Stop と StopDeviceAndReleasePostDisplayOwnership も同じ。QueryDeviceDescriptor のあとの invalid NTSTATUS は消えたので、dxgkrnl は start の間で最初に記録した失敗を、最後に StartDevice の status として返していると読める。
+- epiprobe の結果と umd.log は v94 と同じ（adapter は出ない）。`-Action off` で DOD に戻った。
+
+v96：64BITONLYCAPS に DXGK_64_BIT_ONLY_CAPS の SupportsOnly64Bit = 1 で答える（UMD は ARM64 用だけ）。DriverVer 20.0.2.96。
+
+v96 の結果（profile 2、ETW と epiprobe つき）：
+
+- unknown QAI は 0 件。この adapter から出た invalid NTSTATUS の AzureTriage も 0 件になった。
+- それでも「Adapter StartDevice has completed with status 0xC00000BB」は残る。つまり 0xC00000BB は QAI の答えから来たものではなかった（v95 の「最初の失敗を返す」という読みは外れ）。
+- 最後の QueryDeviceDescriptor から StartDevice completed までの間に出た event は、PerfTrack_DMM_Hotplug_Monitor_Set_VideoMode Stop、FlushScheduler SUSPEND/RESUME の 2 組、DpiDispatchPnp（IRP_MN_QUERY_DEVICE_RELATIONS）だけだった。dxgkrnl の中で、DDI の event を出さずに NOT_SUPPORTED になっている。KMD trace の RecommendMonitorModes は成功で、表示系 DDI の失敗は 0。
+- この adapter への DdiQueryInterface は GUID_DXGK_MIPI_DSI_INTERFACE だけで、not supported（DOD でも同じ）。
+- epiprobe と umd.log は v94 と同じ。`-Action off` で DOD に戻った。
+
+v96 の profile 0 と profile 1（ETW つき、手順は scratchpad の run_etw.ps1 にまとめた）：
+
+- profile 0（WDDM 1.3、DDI 0x4002）：「Adapter StartDevice has completed with status 0」。初めて start が通った。IsSupportedVidPn 18、EnumVidPnCofuncModality 13、CommitVidPn 1、SetVidPnSourceVisibility 1、SetVidPnSourceAddress 1、CreateAllocation 2、Present 9、SubmitCommand 10、ControlInterrupt 372。Checks 0x1F。ただし GetStandardAllocationDriverData が 0xC00000BB で 27 回失敗した（AzureTriage「Driver failed to generate pPrivateDriverData buffer」）。「Failed ZwOpenFile in DxgkpGetFileVersion」も 3 回出た。epiprobe の出力は空だった（理由はまだ調べていない）。
+- profile 1（WDDM 2.6、GpuMmu なし、DDI 0xB004）：profile 2 と同じく StartDevice は 0xC00000BB。GpuMmu の申告は原因ではない。
+- まとめ：0xC00000BB は WDDM 2.x を名乗ったときだけ出る。dxgkrnl は monitor の Set_VideoMode のあと、WDDM 2.x だけで行う処理の中で NOT_SUPPORTED になっている。登録されていない DDI を呼ぼうとしている可能性が高い。どのバージョンから失敗するかは、Parameters の EpiWddmVersion と EpiWddmDdiVersion で絞れる。
+
 ## 参照
 
 - 本家 Linux（master）：`drivers/gpu/drm/msm/adreno/{a6xx_gmu.c, a6xx_gmu.xml, a6xx_gpu.c, a6xx_hfi.c, a6xx_hfi.h, a6xx_catalog.c, adreno_gpu.c}`、`drivers/iommu/arm/arm-smmu/{arm-smmu.h, arm-smmu.c}`、`drivers/iommu/io-pgtable-arm.c`、`drivers/clk/qcom/{gpucc-sc7280.c, gcc-sc7280.c}`、`arch/arm64/boot/dts/qcom/{kodiak.dtsi, sm7325-nothing-spacewar.dts}`

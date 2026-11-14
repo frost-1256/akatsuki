@@ -21,6 +21,7 @@ Epinephrine.Files = 13
 
 [SourceDisksFiles]
 Epinephrine.sys = 1
+epiumd.dll = 1
 
 [Manufacturer]
 %ManufacturerName% = Akatsuki,NTarm64.10.0...16299
@@ -34,7 +35,7 @@ AddReg = Epinephrine_Inst.AddReg
 
 ; The full WDDM mode (EpiWddmMode) needs a user-mode driver name: without it dxgkrnl fails the adapter with
 ; Code 43 right after DRIVERCAPS (G0_GPU_SURVEY section 9.21.76). The display-only mode ignores it.
-; epiumd.dll does not exist yet (W-1 has no UMD).
+; epiumd.dll: the probe UMD of W-1c-1 (section 9.21.79), run from the driver store (DIRID 13).
 [Epinephrine_Inst.AddReg]
 HKR,,UserModeDriverName,%REG_MULTI_SZ%,epiumd.dll,epiumd.dll,epiumd.dll,epiumd.dll
 
@@ -49,6 +50,7 @@ ServiceBinary = %13%\Epinephrine.sys
 
 [Epinephrine.Files]
 Epinephrine.sys
+epiumd.dll
 
 [Epinephrine_EventLog_Inst]
 AddReg = Epinephrine_EventLog_Inst.AddReg

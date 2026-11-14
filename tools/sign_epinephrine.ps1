@@ -12,7 +12,7 @@ $root = Split-Path $PSScriptRoot -Parent
 $pkg = Join-Path $root "build\$Configuration\SampleDisplay"
 $log = Join-Path $root 'build\sign.log'
 "sign $(Get-Date -Format o) thumb=$CertificateThumbprint" | Out-File $log -Encoding utf8
-foreach ($f in 'Epinephrine.sys', 'epinephrine.cat') {
+foreach ($f in 'Epinephrine.sys', 'epiumd.dll', 'epinephrine.cat') {
   $p = Join-Path $pkg $f
   if (-not (Test-Path $p)) { throw "missing $p (build first)" }
   $ErrorActionPreference = 'Continue'

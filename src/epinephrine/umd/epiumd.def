@@ -1,0 +1,4 @@
+LIBRARY epiumd
+EXPORTS
+    OpenAdapter10_2
+    OpenAdapter

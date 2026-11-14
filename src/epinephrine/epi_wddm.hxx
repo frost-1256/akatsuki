@@ -89,6 +89,8 @@ enum EPI_WDDM_DDI
     EpiDdiSetStablePowerState, EpiDdiNotifyAcpiEvent, EpiDdiControlEtwLogging, EpiDdiFormatHistoryBuffer,
     EpiDdiCreateProcess, EpiDdiDestroyProcess, EpiDdiGetRootPageTableSize, EpiDdiSetRootPageTable,
     EpiDdiSubmitCommandVirtual,
+    // section 9.21.78: display DDIs (trace version 7)
+    EpiDdiQueryChildRelations, EpiDdiQueryChildStatus, EpiDdiQueryDeviceDescriptor, EpiDdiSetPowerState, EpiDdiControlInterrupt, EpiDdiSetPointerPosition, EpiDdiSetPointerShape, EpiDdiIsSupportedVidPn, EpiDdiRecommendFunctionalVidPn, EpiDdiEnumVidPnCofuncModality, EpiDdiSetVidPnSourceVisibility, EpiDdiUpdateActiveVidPnPresentPath, EpiDdiRecommendMonitorModes, EpiDdiGetScanLine, EpiDdiQueryVidPnHWCapability,
     EpiDdiCount
 };
 
@@ -96,7 +98,7 @@ enum EPI_WDDM_DDI
 // StopDevice. The decoder (tools/decw1.py) must follow this order.
 typedef struct _EPI_WDDM_TRACE
 {
-    ULONG Version;            // 6
+    ULONG Version;            // 7
     ULONG Mode;               // EpiWddmMode used by DriverEntry (1 or 2)
     ULONG StartStatus;        // EpiWddmStart NTSTATUS
     ULONG VidMemBytes;
@@ -136,6 +138,8 @@ typedef struct _EPI_WDDM_TRACE
     ULONG RunFailKind, RunFailSize, RunFailStart, RunFailEnd;
     // Version 6 (section 9.21.77): paging buffers found by GPU VA
     ULONG PagingVaRecords, PagingVaHits, PagingVaMiss, LastPagingGvaLow, LastPagingGvaHigh;
+    // Version 7 (section 9.21.78)
+    ULONG VidPnUnsupported;   // IsSupportedVidPn answered "not supported"
 } EPI_WDDM_TRACE;
 
 typedef struct _EPI_WDDM EPI_WDDM;

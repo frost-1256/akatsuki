@@ -190,7 +190,7 @@
        and for display drivers dxgkrnl reads the first field as the WDDM version: builds made after 21:00
        got 21.x and AddDevice failed with STATUS_DEVICE_CONFIGURATION_ERROR (0xC0000182). Keep it at 20.x. -->
   <PropertyGroup>
-    <EpiDriverVersion Condition="'$(EpiDriverVersion)'==''">20.0.2.92</EpiDriverVersion>
+    <EpiDriverVersion Condition="'$(EpiDriverVersion)'==''">20.0.2.96</EpiDriverVersion>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <Inf>
@@ -223,6 +223,8 @@
   <ItemGroup>
     <Inf Exclude="@(Inf)" Include="*.inf" />
     <FilesToPackage Include="$(TargetPath)" Condition="'$(ConfigurationType)'=='Driver' or '$(ConfigurationType)'=='DynamicLibrary'" />
+    <!-- UMD (section 9.21.79), built first by tools/build_epinephrine.ps1 into the same OutDir -->
+    <FilesToPackage Include="$(OutDir)epiumd.dll" />
   </ItemGroup>
   <ItemGroup>
     <None Exclude="@(None)" Include="*.txt;*.htm;*.html" />
