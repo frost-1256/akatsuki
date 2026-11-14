@@ -710,7 +710,7 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW)
     W->Dxgk = Bdd->GetDxgkInterface();
     W->Pdo = Bdd->EpiPdo();
     W->Vsync = Bdd->EpiVsyncMut();
-    W->T.Version = 7;
+    W->T.Version = 8;
     W->T.Mode = g_EpiWddmMode;
     W->Profile = g_EpiWddmProfile;
     W->WddmVersion = EpiWddmVersionFor(W->Profile);
@@ -1907,6 +1907,28 @@ NTSTATUS EpiWddmNotifyAcpiEvent(IN_CONST_PVOID MiniportDeviceContext, IN_DXGK_EV
     return STATUS_SUCCESS;
 }
 
+// WDDM 2.4 display diagnostics (section 9.21.81). With DDI version 2.4 or later and these two left NULL, dxgkrnl
+// ends StartDevice with STATUS_NOT_SUPPORTED right after the monitor arrives (v96 bisection: 2.3 starts, 2.4 fails).
+// No diagnostic types are offered and every reporting request is accepted as a no-op.
+NTSTATUS APIENTRY EpiWddmQueryDiagnosticTypesSupport(IN_CONST_PVOID MiniportDeviceContext,
+                                                     INOUT_PDXGKARG_QUERYDIAGNOSTICTYPESSUPPORT p)
+{
+    RtlZeroMemory(&p->NoninvasiveTypes, sizeof(p->NoninvasiveTypes));
+    RtlZeroMemory(&p->InvasiveTypes, sizeof(p->InvasiveTypes));
+    EPI_WDDM* W = EpiW(const_cast<PVOID>(MiniportDeviceContext));
+    if (W != NULL) { EpiDdi(W, EpiDdiQueryDiagnosticTypesSupport); }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY EpiWddmControlDiagnosticReporting(IN_CONST_PVOID MiniportDeviceContext,
+                                                    IN_PDXGKARG_CONTROLDIAGNOSTICREPORTING p)
+{
+    UNREFERENCED_PARAMETER(p);
+    EPI_WDDM* W = EpiW(const_cast<PVOID>(MiniportDeviceContext));
+    if (W != NULL) { EpiDdi(W, EpiDdiControlDiagnosticReporting); }
+    return STATUS_SUCCESS;
+}
+
 VOID EpiWddmControlEtwLogging(IN_BOOLEAN Enable, IN_ULONG Flags, IN_UCHAR Level)
 {
     UNREFERENCED_PARAMETER(Enable);
@@ -2282,6 +2304,8 @@ NTSTATUS EpiWddmDriverEntry(_In_ DRIVER_OBJECT* pDriverObject, _In_ UNICODE_STRI
     d.DxgkDdiDestroyProcess = EpiWddmDestroyProcess;
     d.DxgkDdiCalibrateGpuClock = EpiWddmCalibrateGpuClock;
     d.DxgkDdiSetStablePowerState = EpiWddmSetStablePowerState;
+    d.DxgkDdiQueryDiagnosticTypesSupport = EpiWddmQueryDiagnosticTypesSupport;   // WDDM 2.4 (section 9.21.81)
+    d.DxgkDdiControlDiagnosticReporting = EpiWddmControlDiagnosticReporting;
     if (g_EpiWddmProfile != EPI_WDDM_PROFILE_V13)
     {
         d.DxgkDdiFormatHistoryBuffer = EpiWddmFormatHistoryBuffer;   // COS

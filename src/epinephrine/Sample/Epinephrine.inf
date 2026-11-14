@@ -37,7 +37,7 @@ AddReg = Epinephrine_Inst.AddReg
 ; Code 43 right after DRIVERCAPS (G0_GPU_SURVEY section 9.21.76). The display-only mode ignores it.
 ; epiumd.dll: the probe UMD of W-1c-1 (section 9.21.79), run from the driver store (DIRID 13).
 [Epinephrine_Inst.AddReg]
-HKR,,UserModeDriverName,%REG_MULTI_SZ%,epiumd.dll,epiumd.dll,epiumd.dll,epiumd.dll
+HKR,,UserModeDriverName,%REG_MULTI_SZ%,%13%\epiumd.dll,%13%\epiumd.dll,%13%\epiumd.dll,%13%\epiumd.dll
 
 [Epinephrine_Inst.Services]
 AddService = Epinephrine, 0x00000002, Epinephrine_Service_Inst, Epinephrine_EventLog_Inst

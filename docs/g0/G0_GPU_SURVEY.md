@@ -7009,6 +7009,33 @@ v96 の profile 0 と profile 1（ETW つき、手順は scratchpad の run_etw.
 - profile 1（WDDM 2.6、GpuMmu なし、DDI 0xB004）：profile 2 と同じく StartDevice は 0xC00000BB。GpuMmu の申告は原因ではない。
 - まとめ：0xC00000BB は WDDM 2.x を名乗ったときだけ出る。dxgkrnl は monitor の Set_VideoMode のあと、WDDM 2.x だけで行う処理の中で NOT_SUPPORTED になっている。登録されていない DDI を呼ぼうとしている可能性が高い。どのバージョンから失敗するかは、Parameters の EpiWddmVersion と EpiWddmDdiVersion で絞れる。
 
+#### 9.21.81 WDDM 2.x のバージョン絞り込みと v97
+
+v96 のまま、profile 1 で Services\Epinephrine の EpiWddmVersion と EpiWddmDdiVersion を上書きし、ETW つきで 1 回ずつ流した（run_etw.ps1 -WddmVer -DdiVer。終わったら上書きを消して DOD に戻す）：
+
+| WDDMVersion | DDI version | StartDevice | 備考 |
+|---|---|---|---|
+| 2.0（0x2000） | 0x5023 | 成功 | DXGI に「Epinephrine Display (Akatsuki)」（VidMem 128 MB、sources 1）。CommitVidPn 7、IsSupportedVidPn 171、CreateAllocation 14。OpenAllocation が 0xC0000017 で 14 回失敗。AzureTriage「WDDM2 driver calls WDDM1.x DDI!」（callback 88） |
+| 2.3（0x2300） | 0x8001 | 成功 | 2.0 と同じ |
+| 2.4（0x2400） | 0x9006 | 0xC00000BB | |
+| 2.5（0x2500） | 0xA00B | 0xC00000BB | |
+
+2.4 で DRIVER_INITIALIZATION_DATA に増える項目のうち、display の初期化で呼ばれそうなのは DxgkDdiQueryDiagnosticTypesSupport と DxgkDdiControlDiagnosticReporting だけ。ほかは HW scheduling 用（SetSchedulingLogBuffer、SuspendContext など）。この 2 つを NULL のままにしていたので、dxgkrnl は monitor の到着後にこれを呼ぼうとして NOT_SUPPORTED になったと考える。
+
+2.0 / 2.3 で adapter が出たとき、epiprobe の D3D11CreateDevice は 0x887A0004（DXGI_ERROR_UNSUPPORTED）で、umd.log は作られなかった。KMTQAITYPE_UMDRIVERNAME の答えはパスの無い「epiumd.dll」で、runtime は System32 を探して見つけられない（ETW の「Failed ZwOpenFile in DxgkpGetFileVersion」と合う）。
+
+v97 の変更：
+
+- DxgkDdiQueryDiagnosticTypesSupport（診断の種類は 0 で返す）と DxgkDdiControlDiagnosticReporting（何もせず成功）を登録。trace v8（DDI 60 個）。
+- INF の UserModeDriverName を `%13%\epiumd.dll` ×4 にした（driver store のフルパス）。
+- DriverVer 20.0.2.97。
+
+v97 の結果：
+
+- profile 1（2.6 のまま）：StartDevice は 0xC00000BB のまま。追加した診断の DDI 2 つは一度も呼ばれなかった。予想は外れ。
+- 2.3 と 2.4 で dxgkrnl が聞く QAI を比べると、2.4 で増えるのは ADAPTERPERFDATA_CAPS（26）と GPUVERSION（27）だけ。2.3 では monitor の記述子のあと、FlushScheduler の SUSPEND / RESUME が 3 組あり、そのあと QueryInterface（GPU_PARTITION、BRIGHTNESS_3、BRIGHTNESS_2、DP、DISPLAY_DIAGNOSTICS）が続いて StartDevice 0 で終わる。2.4 では 2 組のあと、すぐ 0xC00000BB で終わる。いまの候補は、この 2 つの QAI への答え（ADAPTERPERFDATA_CAPS は全部 0、GPUVERSION は BiosVersion「none」）を dxgkrnl が受け付けないこと。
+- profile 2 で WDDM 2.3 に上書き：adapter は DXGI に出た。UMD のフルパスが効いて、epiumd.dll が Explorer.EXE、TextInputHost.exe、dxgiadaptercache.exe、dxdiag.exe に読み込まれた。OpenAdapter10_2 は Interface 0x000B0011、Version 0x00060000、QueryAdapterInfo 成功（Magic 'EPUM'、Wddm 0x2300、VidMem 64 MB）。そのあと GetSupportedVersions、GetCaps 130 / 128 / 129（3DPIPELINESUPPORT、THREADING、SHADER）、CloseAdapter が並ぶ。epiprobe の D3D11CreateDevice は 0x887A0020（DXGI_ERROR_DRIVER_INTERNAL_ERROR）。UMD の CreateDevice が E_NOTIMPL を返すので、ここまでは W-1c-1 の想定どおり（ただし、epiprobe の行は出力を途中で切ったため確かめていない）。KMD 側は OpenAllocation 0xC0000017 ×14 と「WDDM2 driver calls WDDM1.x DDI!」が残る。
+
 ## 参照
 
 - 本家 Linux（master）：`drivers/gpu/drm/msm/adreno/{a6xx_gmu.c, a6xx_gmu.xml, a6xx_gpu.c, a6xx_hfi.c, a6xx_hfi.h, a6xx_catalog.c, adreno_gpu.c}`、`drivers/iommu/arm/arm-smmu/{arm-smmu.h, arm-smmu.c}`、`drivers/iommu/io-pgtable-arm.c`、`drivers/clk/qcom/{gpucc-sc7280.c, gcc-sc7280.c}`、`arch/arm64/boot/dts/qcom/{kodiak.dtsi, sm7325-nothing-spacewar.dts}`
