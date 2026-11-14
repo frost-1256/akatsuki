@@ -112,7 +112,8 @@ typedef struct _EPI_DEVICE_ALLOCATION
 {
     ULONG           Magic;
     D3DKMT_HANDLE   hKm;
-    EPI_ALLOCATION* Alloc;
+    EPI_ALLOCATION* Alloc;     // NULL when DxgkCbGetHandleData gave nothing (section 9.21.90)
+    EPI_ALLOC_DESC  Desc;      // copy of the allocation private data
 } EPI_DEVICE_ALLOCATION;
 
 typedef struct _EPI_RESOURCE
@@ -713,7 +714,7 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW)
     W->Dxgk = Bdd->GetDxgkInterface();
     W->Pdo = Bdd->EpiPdo();
     W->Vsync = Bdd->EpiVsyncMut();
-    W->T.Version = 10;
+    W->T.Version = 11;
     W->T.Mode = g_EpiWddmMode;
     W->Profile = g_EpiWddmProfile;
     W->WddmVersion = EpiWddmVersionFor(W->Profile);
@@ -1391,16 +1392,42 @@ NTSTATUS APIENTRY EpiWddmOpenAllocation(IN_CONST_HANDLE hDevice, IN_CONST_PDXGKA
         hd.hObject = oi->hAllocation;
         hd.Type = DXGK_HANDLE_ALLOCATION;
         hd.Flags.DeviceSpecific = 0;
-        EPI_ALLOCATION* a = EpiAlloc(dx->DxgkCbGetHandleData(&hd));
-        EPI_DEVICE_ALLOCATION* da = (a != NULL)
+        void* hdata = dx->DxgkCbGetHandleData(&hd);
+        EPI_ALLOCATION* a = EpiAlloc(hdata);
+        if (a == NULL)
+        {
+            // Section 9.21.90: record what dxgkrnl handed back.
+            if (hdata == NULL) { EPI_COUNT(W, OpenAllocNull); }
+            else
+            {
+                EPI_COUNT(W, OpenAllocBadMagic);
+                W->T.OpenAllocLastMagic = *static_cast<const ULONG*>(hdata);
+            }
+            W->T.OpenAllocLastPtrLow = (ULONG)(ULONG_PTR)hdata;
+            W->T.OpenAllocLastNum = p->NumAllocations;
+            W->T.OpenAllocLastFlags = *reinterpret_cast<const UINT*>(&p->Flags);
+            W->T.OpenAllocLastPrivSize = p->PrivateDriverSize;
+            W->T.OpenAllocLastAllocPrivSize = oi->PrivateDriverDataSize;
+        }
+        // v107 (section 9.21.90): in profile 2 every OpenAllocation comes with Flags.Create and DxgkCbGetHandleData
+        // returns NULL for it; the allocation private data is passed here as well, so the device allocation is built
+        // from that copy.
+        const EPI_ALLOC_DESC* desc = (a != NULL) ? &a->Desc
+            : (oi->pPrivateDriverData != NULL && oi->PrivateDriverDataSize == sizeof(EPI_ALLOC_DESC) &&
+               static_cast<const EPI_ALLOC_DESC*>(oi->pPrivateDriverData)->Magic == EPI_ALLOC_MAGIC)
+                ? static_cast<const EPI_ALLOC_DESC*>(oi->pPrivateDriverData) : NULL;
+        EPI_DEVICE_ALLOCATION* da = (desc != NULL)
             ? static_cast<EPI_DEVICE_ALLOCATION*>(ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*da), EPI_WDDM_TAG)) : NULL;
         if (da == NULL) { break; }
         da->Magic = EPI_DALLOC_OBJ;
         da->hKm = oi->hAllocation;
         da->Alloc = a;
+        da->Desc = *desc;
         oi->hDeviceSpecificAllocation = da;
     }
     if (i == p->NumAllocations) { return STATUS_SUCCESS; }
+    const NTSTATUS fail = (i < p->NumAllocations && p->pOpenAllocation[i].pPrivateDriverData != NULL)
+        ? STATUS_INVALID_PARAMETER : STATUS_NO_MEMORY;
     for (UINT j = 0; j < i; ++j)
     {
         EPI_DEVICE_ALLOCATION* da = static_cast<EPI_DEVICE_ALLOCATION*>(p->pOpenAllocation[j].hDeviceSpecificAllocation);
@@ -1408,8 +1435,8 @@ NTSTATUS APIENTRY EpiWddmOpenAllocation(IN_CONST_HANDLE hDevice, IN_CONST_PDXGKA
         ExFreePoolWithTag(da, EPI_WDDM_TAG);
         p->pOpenAllocation[j].hDeviceSpecificAllocation = NULL;
     }
-    EpiFail(W, EpiDdiOpenAllocation, STATUS_NO_MEMORY);
-    return STATUS_NO_MEMORY;
+    EpiFail(W, EpiDdiOpenAllocation, fail);
+    return fail;
 }
 
 NTSTATUS APIENTRY EpiWddmCloseAllocation(IN_CONST_HANDLE hDevice, IN_CONST_PDXGKARG_CLOSEALLOCATION p)

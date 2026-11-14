@@ -146,6 +146,10 @@ typedef struct _EPI_WDDM_TRACE
     ULONG PagingVaRecords, PagingVaHits, PagingVaMiss, LastPagingGvaLow, LastPagingGvaHigh;
     // Version 7 (section 9.21.78)
     ULONG VidPnUnsupported;   // IsSupportedVidPn answered "not supported"
+    // Version 11 (section 9.21.90): why OpenAllocation fails (DxgkCbGetHandleData result of the last failure)
+    ULONG OpenAllocNull, OpenAllocBadMagic;                  // handle data NULL / not an EPI_ALLOCATION
+    ULONG OpenAllocLastPtrLow, OpenAllocLastMagic;           // low 32 bits of the pointer, its first ULONG
+    ULONG OpenAllocLastNum, OpenAllocLastFlags, OpenAllocLastPrivSize, OpenAllocLastAllocPrivSize;
 } EPI_WDDM_TRACE;
 
 typedef struct _EPI_WDDM EPI_WDDM;

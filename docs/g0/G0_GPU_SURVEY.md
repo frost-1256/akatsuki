@@ -7216,6 +7216,47 @@ v106 の結果（profile 2）：
 - WDDM 2.x の KMD と GpuMmu で実際に描画する前に、UMD DDI を D3DWDDM2_0 以上に上げる。1.3 DDI の pfnRenderCb（allocation list / patch list）は、GpuMmu の KMD では使えない。上げると GetCaps 143 / 152 / 145 と、WDDM 2.0 の device 関数が必要になる。
 
 
+#### 9.21.90 v107 / v108：OpenAllocation を private data から作る。v108 の on で黒画面と pnputil の停止
+
+v107（trace v11）：OpenAllocation で失敗したときの値を WddmTrace に足した。
+
+- OpenAllocNull、OpenAllocBadMagic（回数）
+- 最後の呼び出しの hdata 下位 32 bit、magic、NumAllocations、Flags、PrivateDriverDataSize、alloc ごとの PrivateDriverDataSize
+
+v107 で分かったこと：
+
+- Flags.Create = 1 の OpenAllocation で、DxgkCbGetHandleData が NULL を返す。v106 までの KMD は、ここで EPI_ALLOCATION が取れる前提だった。
+- alloc の private data は 0x28 B で、EPI_ALLOC_DESC（40 B）と同じ大きさ。OpenAllocation の oi->pPrivateDriverData に入っている。
+
+v108 の変更：
+
+- EPI_DEVICE_ALLOCATION に EPI_ALLOC_DESC の写しを持たせる。Alloc は NULL でもよい。
+- desc は、GetHandleData で取れたときはそこから、取れないときは oi->pPrivateDriverData から作る。private data は、大きさが sizeof(EPI_ALLOC_DESC) で Magic が EPI_ALLOC_MAGIC のときだけ使う。
+- 作れないとき、private data があれば STATUS_INVALID_PARAMETER、なければ STATUS_NO_MEMORY を返す。
+- DriverVer 20.0.2.108。
+
+v108 の結果（profile 2、run_w1 on）：
+
+- pnputil の restart が戻らず、電話の画面が黒いままになった。off も、pnputil の段で止まった。
+- EpiWddmMode は 0 に戻してあったので、WinRM から shutdown /r /f /t 0 を送って再起動した。
+- 原因はまだ分からない。dxgkrnl が v107 より先まで進み、device を止めるときに GPU idle / flip / fence を待って戻らない、と見ている。電話が起きたら EpiDiag の WddmTrace を読む。
+
+再発に備えて、scratchpad の run_w1.ps1 に次を足した：
+
+- -Watchdog（既定 240 秒）。restart の前に、SYSTEM の予定タスク EpiWatchdog を登録する。その時刻になると shutdown /r /f /t 0 が走る。run が終わったら登録を消す。
+- pnputil を Start-Process で起こし、60 秒待っても終わらなければ watchdog を消して shutdown /r /f /t 5 を送り、abort を返す。
+
+WDDM 2.0 virtual mode について調べたこと（MS Learn「GPU virtual memory in WDDM 2.0」「Residency overview」）：
+
+- GpuMmu の KMD では、UMD は allocation list / patch list を使わず、SubmitCommandCb で出す。
+- residency は device ごとの residency list で明示する（pfnMakeResidentCb / pfnEvictCb、paging fence）。resident でない allocation を GPU が触ると device removed になる。
+- DXGK_CONTEXTINFO_NO_PATCHING_REQUIRED の context には、primary への書き込み用に 16 entry の allocation list が付く。Present の引数は、今も allocation list で渡す。
+- 結論：1.3 DDI の pfnRenderCb は、この virtual node では使えない。UMD を D3DWDDM2_0 DDI に移す。必要なもの：
+  - p->pWDDM2_0DeviceFuncs と DXGIBaseDDI.pDXGIDDIBaseFunctions5（DXGI 1.4）
+  - pWDDM2_0UMCallbacks->pfnCreateContextVirtualCb で context を作る
+  - pfnAllocateCb の D3DDDI_ALLOCATIONINFO2（Primary、VidPnSourceId）。private data に EPI_ALLOC_DESC を入れる。KMD の制限は SizeBytes が 32 MB 以下、shared / primary では CpuVisible = 0。
+  - Map は pfnLock2Cb / pfnUnlock2Cb、Present は DXGI の pfnPresentCb に hContext を付ける。
+
 ## 参照
 
 - 本家 Linux（master）：`drivers/gpu/drm/msm/adreno/{a6xx_gmu.c, a6xx_gmu.xml, a6xx_gpu.c, a6xx_hfi.c, a6xx_hfi.h, a6xx_catalog.c, adreno_gpu.c}`、`drivers/iommu/arm/arm-smmu/{arm-smmu.h, arm-smmu.c}`、`drivers/iommu/io-pgtable-arm.c`、`drivers/clk/qcom/{gpucc-sc7280.c, gcc-sc7280.c}`、`arch/arm64/boot/dts/qcom/{kodiak.dtsi, sm7325-nothing-spacewar.dts}`
