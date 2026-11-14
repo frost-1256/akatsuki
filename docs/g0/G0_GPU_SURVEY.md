@@ -7174,6 +7174,48 @@ v104 から、UMD は OpenAdapter10_2 で `C:\ProgramData\Epinephrine\umd.cfg`�
 決めたこと：W-1c-2 は rosumd と同じく WDDM 1.3 の UMD DDI で始める。UMD の既定値は Shader=0x7、Options=0x3、Versions=1 にする（rosumd と同じ答え）。v105 の電話上の UMD は Versions の既定値がまだ 0 なので、次の deploy で 1 になる。
 
 
+#### 9.21.89 v106：W-1c-2 段 A、記録だけの stub device
+
+`tools/gen_umd_stubs.py` は、EWDK の header から D3DWDDM1_3DDI_DEVICEFUNCS（164 個。D3D10PSGP の 2 個は除く）と DXGI1_3_DDI_BASE_FUNCTIONS（18 個）の並びを読む。そこから、名前付きの stub 表 `src/epinephrine/umd/epiumd_stubs.inc` を作る。
+
+stub の動き：
+
+- 引数を見ずに 0 を返す。CalcPrivate* の slot は 256 を返す。ARM64 では引数がレジスタで渡るので、引数を見ない関数を呼んでも壊れない。
+- slot ごとに、呼ばれた最初の 2 回だけを umd.log に書く。DestroyDevice で、呼ばれた回数を slot ごとにまとめて書く。
+- 表の大きさは static_assert で header と照合する。
+
+stub ではなく中身を実装した DDI（出力を書く必要があるもの）：
+
+- CheckFormatSupport、CheckMultisampleQualityLevels、CheckCounterInfo：rosumd と同じ答え。
+- CheckDirectFlipSupport：FALSE を返す。
+- DestroyDevice：記録する。
+
+CreateDevice は Interface が WDDM 1.3 のときだけ、この表を入れて S_OK を返す。DriverVer 20.0.2.106。
+
+v106 の結果（profile 2）：
+
+- epiprobe の D3D11CreateDevice は、どの指定でも成功した。返った feature level は 11_1、11_0、10_0、9_1。
+- TextInputHost、dxdiag、epiprobe が device を作った。
+- device を作るときに runtime が呼ぶもの：
+  - CheckCounterInfo
+  - GetCaps 137（MARKER）
+  - 既定の state（blend、depth-stencil、rasterizer、sampler）を Create して Set する
+  - 6 つの stage に Set*Samplers を 2 回ずつ
+  - SetRenderTargets
+  - CheckFormatSupport 93 回、CheckMultisampleQualityLevels 2730 回
+- TextInputHost はさらに CreateResource、SRV / RTV、VS / PS、DynamicIABufferMapNoOverwrite まで進んだ。
+- DXGI の DDI はどれも呼ばれていない。dwm.exe は UMD を読まない。表示は Basic Display のままで、VidPN が出来ていない（9.21.78 以降）。
+- KMD は v103 から変えていない。DOD への戻りも OK。
+
+次：
+
+- CreateResource を pfnAllocateCb で実体化する。
+- Map / Unmap を pfnLockCb で実体化する。
+- DXGI の Present を pfnPresentCb で実体化する。
+- DWM がこの adapter を使わない件（VidPN）を KMD 側で詰める。
+- WDDM 2.x の KMD と GpuMmu で実際に描画する前に、UMD DDI を D3DWDDM2_0 以上に上げる。1.3 DDI の pfnRenderCb（allocation list / patch list）は、GpuMmu の KMD では使えない。上げると GetCaps 143 / 152 / 145 と、WDDM 2.0 の device 関数が必要になる。
+
+
 ## 参照
 
 - 本家 Linux（master）：`drivers/gpu/drm/msm/adreno/{a6xx_gmu.c, a6xx_gmu.xml, a6xx_gpu.c, a6xx_hfi.c, a6xx_hfi.h, a6xx_catalog.c, adreno_gpu.c}`、`drivers/iommu/arm/arm-smmu/{arm-smmu.h, arm-smmu.c}`、`drivers/iommu/io-pgtable-arm.c`、`drivers/clk/qcom/{gpucc-sc7280.c, gcc-sc7280.c}`、`arch/arm64/boot/dts/qcom/{kodiak.dtsi, sm7325-nothing-spacewar.dts}`

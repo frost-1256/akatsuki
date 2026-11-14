@@ -96,20 +96,154 @@ static void EpiCfgRead()
 
 static EPI_UMD_ADAPTER* EpiAdapter(D3D10DDI_HADAPTER h) { return static_cast<EPI_UMD_ADAPTER*>(h.pDrvPrivate); }
 
+// ---------------------------------------------------------------------------------------------------------------
+// W-1c-2 step A (section 9.21.89): a device whose DDIs are named logging stubs (epiumd_stubs.inc, generated from the
+// EWDK headers by tools/gen_umd_stubs.py). The few DDIs that must write an output are real. The goal is to see which
+// DDIs the runtime, DXGI and DWM call once CreateDevice succeeds; drawing and presenting come in the next steps.
+// A stub takes no arguments and returns 0 (or a private size for the CalcPrivate* slots): on ARM64 the caller's
+// arguments are in registers and ignored, and the return register is read as void / HRESULT / SIZE_T.
+
+struct EPI_STUB_SLOT
+{
+    const char* Name;
+    int ReturnsSize;
+    volatile LONG Hits;
+};
+
+static UINT_PTR EpiStubHit(int Table, int Index);
+template <int T, int I> static UINT_PTR APIENTRY EpiStub() { return EpiStubHit(T, I); }
+
+#include "epiumd_stubs.inc"
+
+static_assert(sizeof(D3DWDDM1_3DDI_DEVICEFUNCS) == EPI_DEV_SLOTS * sizeof(void*), "WDDM 1.3 device table");
+static_assert(sizeof(DXGI1_3_DDI_BASE_FUNCTIONS) == EPI_DXGI_SLOTS * sizeof(void*), "DXGI 1.3 table");
+
+static const SIZE_T c_PrivateObjectSize = 256;   // every CalcPrivate*Size answer; the stubs never touch the storage
+
+static UINT_PTR EpiStubHit(int Table, int Index)
+{
+    EPI_STUB_SLOT& s = (Table == 0) ? g_DevSlots[Index] : g_DxgiSlots[Index];
+    const LONG n = InterlockedIncrement(&s.Hits);
+    if (n <= 2) { EpiLog("DDI %s %s #%ld", Table == 0 ? "dev" : "dxgi", s.Name, n); }
+    return s.ReturnsSize ? c_PrivateObjectSize : 0;
+}
+
+struct EPI_UMD_DEVICE
+{
+    ULONG Magic;   // 'EPDV'
+    EPI_UMD_ADAPTER* Adapter;
+    D3D10DDI_HRTDEVICE hRtDevice;
+    const D3DDDI_DEVICECALLBACKS* Kt;
+    D3D10DDI_HRTCORELAYER hRtCoreLayer;
+    const D3D11DDI_CORELAYER_DEVICECALLBACKS* Um;
+    DXGI_DDI_BASE_CALLBACKS* Dxgi;
+};
+
+static void EpiLogHits(const char* Tag, EPI_STUB_SLOT* Slots, int Count)
+{
+    char line[400] = {};
+    for (int i = 0; i < Count; ++i)
+    {
+        if (Slots[i].Hits == 0) { continue; }
+        char one[96];
+        StringCchPrintfA(one, ARRAYSIZE(one), " %s=%ld", Slots[i].Name + 3, Slots[i].Hits);
+        if (FAILED(StringCchCatA(line, ARRAYSIZE(line), one)))
+        {
+            EpiLog("hits %s%s", Tag, line);
+            StringCchCopyA(line, ARRAYSIZE(line), one);
+        }
+    }
+    EpiLog("hits %s%s", Tag, line);
+}
+
+// Answers taken from rosumd (RosUmdDevice::CheckFormatSupport / CheckCounterInfo / CheckMultisampleQualityLevels).
+static void APIENTRY EpiCheckFormatSupport(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT* pSupport)
+{
+    UNREFERENCED_PARAMETER(hDevice);
+    UNREFERENCED_PARAMETER(Format);
+    *pSupport = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE | D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET |
+                D3D10_DDI_FORMAT_SUPPORT_BLENDABLE | D3D11_1DDI_FORMAT_SUPPORT_VERTEX_BUFFER |
+                D3D11_1DDI_FORMAT_SUPPORT_UAV_WRITES | D3D11_1DDI_FORMAT_SUPPORT_SHADER_GATHER;
+    InterlockedIncrement(&g_DevSlots[EpiDev_CheckFormatSupport].Hits);
+}
+
+static void APIENTRY EpiCheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT SampleCount,
+                                                      UINT Flags, UINT* pNumQualityLevels)
+{
+    UNREFERENCED_PARAMETER(hDevice);
+    UNREFERENCED_PARAMETER(Format);
+    UNREFERENCED_PARAMETER(SampleCount);
+    UNREFERENCED_PARAMETER(Flags);
+    *pNumQualityLevels = 0;
+    InterlockedIncrement(&g_DevSlots[EpiDev_CheckMultisampleQualityLevels].Hits);
+}
+
+static void APIENTRY EpiCheckCounterInfo(D3D10DDI_HDEVICE hDevice, D3D10DDI_COUNTER_INFO* pInfo)
+{
+    UNREFERENCED_PARAMETER(hDevice);
+    static const D3D10DDI_COUNTER_INFO c_None = { D3D10DDI_QUERY(D3D10DDI_COUNTER_DEVICE_DEPENDENT_0 + 3), 3, 1 };
+    *pInfo = c_None;
+    EpiLog("DDI dev CheckCounterInfo");
+}
+
+static void APIENTRY EpiCheckDirectFlipSupport(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource1,
+                                               D3D10DDI_HRESOURCE hResource2, UINT Flags, BOOL* pSupported)
+{
+    UNREFERENCED_PARAMETER(hDevice);
+    UNREFERENCED_PARAMETER(hResource1);
+    UNREFERENCED_PARAMETER(hResource2);
+    UNREFERENCED_PARAMETER(Flags);
+    *pSupported = FALSE;
+    EpiLog("DDI dev CheckDirectFlipSupport -> FALSE");
+}
+
+static void APIENTRY EpiDestroyDevice(D3D10DDI_HDEVICE hDevice)
+{
+    EPI_UMD_DEVICE* d = static_cast<EPI_UMD_DEVICE*>(hDevice.pDrvPrivate);
+    EpiLog("DestroyDevice magic=0x%08X", d != NULL ? d->Magic : 0);
+    EpiLogHits("dev", g_DevSlots, EPI_DEV_SLOTS);
+    EpiLogHits("dxgi", g_DxgiSlots, EPI_DXGI_SLOTS);
+    if (d != NULL) { d->Magic = 0; }
+}
+
 static SIZE_T APIENTRY EpiCalcPrivateDeviceSize(D3D10DDI_HADAPTER hAdapter, const D3D10DDIARG_CALCPRIVATEDEVICESIZE* p)
 {
     UNREFERENCED_PARAMETER(hAdapter);
     EpiLog("CalcPrivateDeviceSize Interface=0x%08X Version=0x%08X Flags=0x%08X", p->Interface, p->Version,
            *reinterpret_cast<const UINT*>(&p->Flags));
-    return 64;
+    return sizeof(EPI_UMD_DEVICE);
 }
 
 static HRESULT APIENTRY EpiCreateDevice(D3D10DDI_HADAPTER hAdapter, D3D10DDIARG_CREATEDEVICE* p)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    EpiLog("CreateDevice Interface=0x%08X Version=0x%08X Flags=0x%08X -> E_NOTIMPL (W-1c-1)", p->Interface,
-           p->Version, *reinterpret_cast<const UINT*>(&p->Flags));
-    return E_NOTIMPL;
+    if (p->Interface != D3DWDDM1_3_DDI_INTERFACE_VERSION)
+    {
+        // Only the WDDM 1.3 table is filled (umd.cfg Versions other than 1 can make the runtime pick another).
+        EpiLog("CreateDevice Interface=0x%08X Version=0x%08X -> E_NOTIMPL (only WDDM 1.3)", p->Interface, p->Version);
+        return E_NOTIMPL;
+    }
+    EPI_UMD_DEVICE* d = static_cast<EPI_UMD_DEVICE*>(p->hDrvDevice.pDrvPrivate);
+    RtlZeroMemory(d, sizeof(*d));
+    d->Magic = 0x56445045;
+    d->Adapter = EpiAdapter(hAdapter);
+    d->hRtDevice = p->hRTDevice;
+    d->Kt = p->pKTCallbacks;
+    d->hRtCoreLayer = p->hRTCoreLayer;
+    d->Um = p->p11UMCallbacks;
+    d->Dxgi = p->DXGIBaseDDI.pDXGIBaseCallbacks;
+
+    memcpy(p->pWDDM1_3DeviceFuncs, c_DevStubs, sizeof(c_DevStubs));
+    D3DWDDM1_3DDI_DEVICEFUNCS* f = p->pWDDM1_3DeviceFuncs;
+    f->pfnCheckFormatSupport = EpiCheckFormatSupport;
+    f->pfnCheckMultisampleQualityLevels = EpiCheckMultisampleQualityLevels;
+    f->pfnCheckCounterInfo = EpiCheckCounterInfo;
+    f->pfnCheckDirectFlipSupport = EpiCheckDirectFlipSupport;
+    f->pfnDestroyDevice = EpiDestroyDevice;
+    memcpy(p->DXGIBaseDDI.pDXGIDDIBaseFunctions4, c_DxgiStubs, sizeof(c_DxgiStubs));
+
+    EpiLog("CreateDevice Interface=0x%08X Version=0x%08X Flags=0x%08X -> S_OK (stub device, %d + %d DDIs)",
+           p->Interface, p->Version, *reinterpret_cast<const UINT*>(&p->Flags), EPI_DEV_SLOTS, EPI_DXGI_SLOTS);
+    return S_OK;
 }
 
 static HRESULT APIENTRY EpiCloseAdapter(D3D10DDI_HADAPTER hAdapter)
