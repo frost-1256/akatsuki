@@ -23,6 +23,8 @@ ULONG g_EpiWddmMode = 0;
 ULONG g_EpiWddmProfile = 2;
 ULONG g_EpiWddmVersionOverride = 0;
 ULONG g_EpiWddmDdiVersionOverride = 0;
+ULONG g_EpiQai24 = 0;
+ULONG g_EpiCapsX = 0;
 
 #pragma code_seg(push)
 #pragma code_seg("PAGE")
@@ -47,6 +49,8 @@ VOID EpiReadDriverSwitches(_In_ PUNICODE_STRING RegistryPath)
         if (g_EpiWddmProfile > 2) { g_EpiWddmProfile = 2; }
         g_EpiWddmVersionOverride = EpiQueryDword(hKey, L"EpiWddmVersion", 0);
         g_EpiWddmDdiVersionOverride = EpiQueryDword(hKey, L"EpiWddmDdiVersion", 0);
+        g_EpiQai24 = EpiQueryDword(hKey, L"EpiQai24", 0);
+        g_EpiCapsX = EpiQueryDword(hKey, L"EpiCapsX", 0);
         const ULONG mode = EpiQueryDword(hKey, L"EpiWddmMode", 0);
         if (mode == 2)
         {

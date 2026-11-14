@@ -93,6 +93,10 @@ enum EPI_WDDM_DDI
     EpiDdiQueryChildRelations, EpiDdiQueryChildStatus, EpiDdiQueryDeviceDescriptor, EpiDdiSetPowerState, EpiDdiControlInterrupt, EpiDdiSetPointerPosition, EpiDdiSetPointerShape, EpiDdiIsSupportedVidPn, EpiDdiRecommendFunctionalVidPn, EpiDdiEnumVidPnCofuncModality, EpiDdiSetVidPnSourceVisibility, EpiDdiUpdateActiveVidPnPresentPath, EpiDdiRecommendMonitorModes, EpiDdiGetScanLine, EpiDdiQueryVidPnHWCapability,
     // Version 8 (section 9.21.81): WDDM 2.4 display diagnostics
     EpiDdiQueryDiagnosticTypesSupport, EpiDdiControlDiagnosticReporting,
+    // Version 9 (section 9.21.83): WDDM 2.4 exclusive access
+    EpiDdiBeginExclusiveAccess, EpiDdiEndExclusiveAccess,
+    // Version 10 (section 9.21.84)
+    EpiDdiSetVirtualMachineData,
     EpiDdiCount
 };
 
@@ -100,7 +104,7 @@ enum EPI_WDDM_DDI
 // StopDevice. The decoder (tools/decw1.py) must follow this order.
 typedef struct _EPI_WDDM_TRACE
 {
-    ULONG Version;            // 8
+    ULONG Version;            // 10
     ULONG Mode;               // EpiWddmMode used by DriverEntry (1 or 2)
     ULONG StartStatus;        // EpiWddmStart NTSTATUS
     ULONG VidMemBytes;

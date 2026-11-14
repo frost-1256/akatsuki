@@ -218,10 +218,13 @@ static __forceinline BOOLEAN EpiIs32bpp(D3DDDIFORMAT f)
         ? TRUE : FALSE;
 }
 
+// DRIVERCAPS.WDDMVersion (sections 9.21.81 to 9.21.86). With 2.4 or later, dxgkrnl ends StartDevice with
+// STATUS_NOT_SUPPORTED after the monitor arrives, before GPU virtualization, with no DDI called and no triage reason
+// (v96 to v101). 2.3 with the 2.6 DDI table starts and publishes the adapter, so profiles 1 and 2 report 2.3 for now.
 static DXGK_WDDMVERSION EpiWddmVersionFor(ULONG Profile)
 {
     if (g_EpiWddmVersionOverride != 0) { return (DXGK_WDDMVERSION)g_EpiWddmVersionOverride; }
-    return (Profile == EPI_WDDM_PROFILE_V13) ? DXGKDDI_WDDMv1_3 : DXGKDDI_WDDMv2_6;
+    return (Profile == EPI_WDDM_PROFILE_V13) ? DXGKDDI_WDDMv1_3 : DXGKDDI_WDDMv2_3;
 }
 
 // DDI interface version given to DxgkInitialize (section 9.21.75). v86/v87 gave the build's latest (WDDM 3.2)
@@ -710,7 +713,7 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW)
     W->Dxgk = Bdd->GetDxgkInterface();
     W->Pdo = Bdd->EpiPdo();
     W->Vsync = Bdd->EpiVsyncMut();
-    W->T.Version = 8;
+    W->T.Version = 10;
     W->T.Mode = g_EpiWddmMode;
     W->Profile = g_EpiWddmProfile;
     W->WddmVersion = EpiWddmVersionFor(W->Profile);
@@ -893,6 +896,17 @@ NTSTATUS APIENTRY EpiWddmQueryAdapterInfo(IN_CONST_HANDLE hAdapter, IN_CONST_PDX
         c->SupportSmoothRotation = TRUE;
         c->SupportPerEngineTDR = TRUE;                       // ROS and COS (QueryEngineStatus, ResetEngine)
         c->SupportDirectFlip = 1;
+        // EpiCapsX (section 9.21.85)
+        if (g_EpiCapsX & 0x01) { c->MemoryManagementCaps.CrossAdapterResource = 1; }
+        if (g_EpiCapsX & 0x02)
+        {
+            c->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_PRIMITIVE_BOUNDARY;
+            c->PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_DISPATCH_BOUNDARY;
+        }
+        if (g_EpiCapsX & 0x04) { c->SupportDirectFlip = 0; }
+        if (g_EpiCapsX & 0x08) { c->MiscCaps.SupportContextlessPresent = 1; }
+        if (g_EpiCapsX & 0x10) { c->SchedulingCaps.MultiEngineAware = 0; c->SchedulingCaps.PreemptionAware = 0; }
+        if (g_EpiCapsX & 0x20) { c->SupportSmoothRotation = FALSE; }
         RtlCopyMemory(p->pOutputData, c, min((SIZE_T)p->OutputDataSize, sizeof(*c)));
         return STATUS_SUCCESS;
     }
@@ -1038,19 +1052,35 @@ NTSTATUS APIENTRY EpiWddmQueryAdapterInfo(IN_CONST_HANDLE hAdapter, IN_CONST_PDX
         static_cast<DXGK_QUERYDISPLAYIDOUT*>(p->pOutputData)->Length = 0;
         return STATUS_SUCCESS;
     case DXGKQAITYPE_ADAPTERPERFDATA_CAPS:
-        // Unknown bandwidth, no fan, no thermal limits.
-        if (p->OutputDataSize < sizeof(DXGK_ADAPTER_PERFDATACAPS)) { break; }
+    {
+        // EpiQai24 bits 0-3 (section 9.21.82). 0: unknown bandwidth, no fan, no thermal limits (v95-v97).
+        const ULONG mode = g_EpiQai24 & 0xF;
+        if (mode == 2 || p->OutputDataSize < sizeof(DXGK_ADAPTER_PERFDATACAPS)) { break; }
         RtlZeroMemory(p->pOutputData, p->OutputDataSize);
+        if (mode == 1)
+        {
+            DXGK_ADAPTER_PERFDATACAPS* c = static_cast<DXGK_ADAPTER_PERFDATACAPS*>(p->pOutputData);
+            c->MaxMemoryBandwidth = 51200000000ULL;   // LPDDR5, 4 x 16 bit at 3200 MHz
+            c->TemperatureMax = 1050;                 // deci-Celsius, as DXGK_ADAPTER_PERFDATA.Temperature
+            c->TemperatureWarning = 950;
+        }
         return STATUS_SUCCESS;
+    }
     case DXGKQAITYPE_GPUVERSION:
     {
-        if (p->OutputDataSize < sizeof(DXGK_GPUVERSION)) { break; }
+        // EpiQai24 bits 4-7 (section 9.21.82).
+        const ULONG mode = (g_EpiQai24 >> 4) & 0xF;
+        if (mode == 2 || p->OutputDataSize < sizeof(DXGK_GPUVERSION)) { break; }
         DXGK_GPUVERSION* g = static_cast<DXGK_GPUVERSION*>(p->pOutputData);
         RtlZeroMemory(g, sizeof(*g));
-        static const WCHAR bios[] = L"none", arch[] = L"Adreno 635";
-        static_assert(sizeof(bios) <= sizeof(g->BiosVersion) && sizeof(arch) <= sizeof(g->GpuArchitecture), "name");
-        RtlCopyMemory(g->BiosVersion, bios, sizeof(bios));
-        RtlCopyMemory(g->GpuArchitecture, arch, sizeof(arch));
+        if (mode != 3)
+        {
+            static const WCHAR none[] = L"none", one[] = L"1.0", arch[] = L"Adreno 635";
+            static_assert(sizeof(none) <= sizeof(g->BiosVersion) && sizeof(arch) <= sizeof(g->GpuArchitecture), "name");
+            if (mode == 1) { RtlCopyMemory(g->BiosVersion, one, sizeof(one)); }
+            else { RtlCopyMemory(g->BiosVersion, none, sizeof(none)); }
+            RtlCopyMemory(g->GpuArchitecture, arch, sizeof(arch));
+        }
         return STATUS_SUCCESS;
     }
     case DXGKQAITYPE_64BITONLYCAPS:
@@ -1907,9 +1937,9 @@ NTSTATUS EpiWddmNotifyAcpiEvent(IN_CONST_PVOID MiniportDeviceContext, IN_DXGK_EV
     return STATUS_SUCCESS;
 }
 
-// WDDM 2.4 display diagnostics (section 9.21.81). With DDI version 2.4 or later and these two left NULL, dxgkrnl
-// ends StartDevice with STATUS_NOT_SUPPORTED right after the monitor arrives (v96 bisection: 2.3 starts, 2.4 fails).
-// No diagnostic types are offered and every reporting request is accepted as a no-op.
+// WDDM 2.4 display diagnostics (section 9.21.81). Registered in v97 on the guess that they caused the WDDM 2.4
+// StartDevice failure; they are never called (v97 and v98 still fail). No diagnostic types are offered and every
+// reporting request is accepted as a no-op.
 NTSTATUS APIENTRY EpiWddmQueryDiagnosticTypesSupport(IN_CONST_PVOID MiniportDeviceContext,
                                                      INOUT_PDXGKARG_QUERYDIAGNOSTICTYPESSUPPORT p)
 {
@@ -1927,6 +1957,40 @@ NTSTATUS APIENTRY EpiWddmControlDiagnosticReporting(IN_CONST_PVOID MiniportDevic
     EPI_WDDM* W = EpiW(const_cast<PVOID>(MiniportDeviceContext));
     if (W != NULL) { EpiDdi(W, EpiDdiControlDiagnosticReporting); }
     return STATUS_SUCCESS;
+}
+
+// WDDM 2.4 exclusive access (section 9.21.83). Microsoft's IOMMU-based GPU isolation page says a WDDM 2.4 KMD must
+// implement this pair; dxgkrnl calls it around an IOMMU domain switch, with the scheduler suspended, and the GPU must
+// not touch system memory in between. The v98 split test showed that DRIVERCAPS.WDDMVersion >= 2.4 (not the DDI
+// version) makes StartDevice fail with no DDI called, and these two were still NULL.
+// W-1 submits nothing to the GPU (the CP is not started), so there is nothing to quiesce and both are no-ops. Once GPU
+// work runs, Begin must wait for the GPU to be idle and stop its DMA; that part belongs to the GPU code, not here.
+NTSTATUS APIENTRY EpiWddmBeginExclusiveAccess(IN_CONST_HANDLE hAdapter, IN_PDXGKARG_BEGINEXCLUSIVEACCESS p)
+{
+    UNREFERENCED_PARAMETER(p);
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiBeginExclusiveAccess); }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY EpiWddmEndExclusiveAccess(IN_CONST_HANDLE hAdapter, IN_PDXGKARG_ENDEXCLUSIVEACCESS p)
+{
+    UNREFERENCED_PARAMETER(p);
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiEndExclusiveAccess); }
+    return STATUS_SUCCESS;
+}
+
+// WDDM 2.4 virtual machine data (section 9.21.84). v99 still failed with ExclusiveAccess registered (never called).
+// The compute-only sample (COS, WDDM 2.6) registers exactly one WDDM 2.4 DDI, this one, and fails it; the WDDM 2.4
+// StartDevice failure comes right before "GPU virtualization initialization". Epinephrine has no GPU
+// paravirtualization, so a call is recorded and refused.
+NTSTATUS APIENTRY EpiWddmSetVirtualMachineData(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_SETVIRTUALMACHINEDATA p)
+{
+    UNREFERENCED_PARAMETER(p);
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiSetVirtualMachineData); }
+    return STATUS_NOT_SUPPORTED;
 }
 
 VOID EpiWddmControlEtwLogging(IN_BOOLEAN Enable, IN_ULONG Flags, IN_UCHAR Level)
@@ -2306,6 +2370,9 @@ NTSTATUS EpiWddmDriverEntry(_In_ DRIVER_OBJECT* pDriverObject, _In_ UNICODE_STRI
     d.DxgkDdiSetStablePowerState = EpiWddmSetStablePowerState;
     d.DxgkDdiQueryDiagnosticTypesSupport = EpiWddmQueryDiagnosticTypesSupport;   // WDDM 2.4 (section 9.21.81)
     d.DxgkDdiControlDiagnosticReporting = EpiWddmControlDiagnosticReporting;
+    d.DxgkDdiBeginExclusiveAccess = EpiWddmBeginExclusiveAccess;                 // WDDM 2.4 (section 9.21.83)
+    d.DxgkDdiEndExclusiveAccess = EpiWddmEndExclusiveAccess;
+    d.DxgkDdiSetVirtualMachineData = EpiWddmSetVirtualMachineData;               // WDDM 2.4 (section 9.21.84)
     if (g_EpiWddmProfile != EPI_WDDM_PROFILE_V13)
     {
         d.DxgkDdiFormatHistoryBuffer = EpiWddmFormatHistoryBuffer;   // COS

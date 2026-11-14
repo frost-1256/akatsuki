@@ -7036,6 +7036,94 @@ v97 の結果：
 - 2.3 と 2.4 で dxgkrnl が聞く QAI を比べると、2.4 で増えるのは ADAPTERPERFDATA_CAPS（26）と GPUVERSION（27）だけ。2.3 では monitor の記述子のあと、FlushScheduler の SUSPEND / RESUME が 3 組あり、そのあと QueryInterface（GPU_PARTITION、BRIGHTNESS_3、BRIGHTNESS_2、DP、DISPLAY_DIAGNOSTICS）が続いて StartDevice 0 で終わる。2.4 では 2 組のあと、すぐ 0xC00000BB で終わる。いまの候補は、この 2 つの QAI への答え（ADAPTERPERFDATA_CAPS は全部 0、GPUVERSION は BiosVersion「none」）を dxgkrnl が受け付けないこと。
 - profile 2 で WDDM 2.3 に上書き：adapter は DXGI に出た。UMD のフルパスが効いて、epiumd.dll が Explorer.EXE、TextInputHost.exe、dxgiadaptercache.exe、dxdiag.exe に読み込まれた。OpenAdapter10_2 は Interface 0x000B0011、Version 0x00060000、QueryAdapterInfo 成功（Magic 'EPUM'、Wddm 0x2300、VidMem 64 MB）。そのあと GetSupportedVersions、GetCaps 130 / 128 / 129（3DPIPELINESUPPORT、THREADING、SHADER）、CloseAdapter が並ぶ。epiprobe の D3D11CreateDevice は 0x887A0020（DXGI_ERROR_DRIVER_INTERNAL_ERROR）。UMD の CreateDevice が E_NOTIMPL を返すので、ここまでは W-1c-1 の想定どおり（ただし、epiprobe の行は出力を途中で切ったため確かめていない）。KMD 側は OpenAllocation 0xC0000017 ×14 と「WDDM2 driver calls WDDM1.x DDI!」が残る。
 
+#### 9.21.82 v98：WDDM 2.4 の QAI への答えを切り替える
+
+9.21.81 の比較で、2.4 から dxgkrnl が追加で聞くのは ADAPTERPERFDATA_CAPS（26）と GPUVERSION（27）だけだった。v98 は、この 2 つへの答えをレジストリ値 `EpiQai24`（Services\Epinephrine、DWORD、既定 0）で切り替える。ビルドし直さずに、起動 1 回ごとに 1 つずつ試せる。
+
+- bit 0〜3（ADAPTERPERFDATA_CAPS）：0 は全部 0（v95〜v97 と同じ）。1 はそれらしい値（MaxMemoryBandwidth 51.2 GB/s、TemperatureMax 1050、TemperatureWarning 950。温度は DXGK_ADAPTER_PERFDATA と同じ 0.1 ℃ 単位とみなす）。2 は STATUS_NOT_SUPPORTED。
+- bit 4〜7（GPUVERSION）：0 は BiosVersion「none」と GpuArchitecture「Adreno 635」（v95〜v97 と同じ）。1 は BiosVersion「1.0」。2 は STATUS_NOT_SUPPORTED。3 は文字列を両方とも空にする。
+- DriverVer 20.0.2.98。ほかは v97 と同じ。
+
+試験は profile 1（WDDM 2.6）で、`run_etw.ps1 -Profile 1 -Qai24 <値>` を値ごとに 1 回ずつ流す。値は 0x01、0x10、0x11、0x22 の順。StartDevice が通った値で、原因になっている QAI と、dxgkrnl が受け付ける答えがわかる。どの値でも通らなければ、原因はこの 2 つの QAI ではない。
+
+v98 の結果（profile 1、WDDM 2.6、EpiQai24 = 0x01、0x10、0x11、0x22）：4 回とも StartDevice は 0xC00000BB で失敗した。0x22 では QAI unknown 2（最後は GPUVERSION）が記録されており、切り替え自体は効いている。原因はこの 2 つの QAI ではない。
+
+ETW を、除外していた Profiler イベント（105 / 106）も含めて並べ直すと、失敗する位置は次のとおり：
+
+- 2.3 と 2.6 は DdiUpdateMonitorLinkInfo まで同じ。
+- そのあと Profiler 1009 で囲まれた FlushScheduler が、2.3 では RESUME、SUSPEND、RESUME、SUSPEND、RESUME の順に並び、QueryInterface GPU_PARTITION（「GPU virtualization initialization」）へ進む。
+- 2.6 では RESUME、SUSPEND、RESUME の直後に「Adapter StartDevice has completed with status 0xC00000BB」で終わる。その間、ドライバーの DDI は 1 つも呼ばれていない。
+- DxgKrnl-Admin と DxgKrnl-Operational のイベントログには何も残っていない。
+
+dxgkrnl は、ドライバーに何も聞かずに、それまでの答え（caps や DDI 表）から NOT_SUPPORTED を決めていることになる。次は、WDDMVersion（DRIVERCAPS）と DDI の Version（DRIVER_INITIALIZATION_DATA）を別々に上書きし、どちらが失敗を決めているかを分ける。
+
+分けた結果（v98、profile 1）：
+
+| WDDMVersion（DRIVERCAPS） | DDI version | StartDevice |
+|---|---|---|
+| 2.6（0x2600） | 0x8001（2.3） | 0xC00000BB |
+| 2.3（0x2300） | 0xB004（2.6） | 成功。DXGI に出て、GPU virtualization の初期化も 0。D3D11CreateDevice は 0x887A0020（UMD の CreateDevice が E_NOTIMPL） |
+
+失敗を決めているのは DRIVERCAPS.WDDMVersion で、DDI の版数ではない。DDI 2.3 の表には 2.4 の DDI が入らないので、「WDDMVersion が 2.4 以上なのに、2.4 で必須の DDI が無い」と dxgkrnl が判断していると読める。
+
+#### 9.21.83 v99：DxgkDdiBeginExclusiveAccess / EndExclusiveAccess
+
+Microsoft Learn の「IOMMU-based GPU Isolation」には、WDDM 2.4（Windows 10 1803）から KMD はこの 2 つを実装しなければならない、とある。dxgkrnl は IOMMU の domain を切り替えるとき、scheduler を止めた状態でこの 2 つを前後に呼び、その間 GPU はシステムメモリーを読み書きしてはならない。2.3 で見えていた FlushScheduler の SUSPEND / RESUME の組とも合う。v98 まではどちらも NULL だった。
+
+v99 の変更：
+
+- 2 つを登録する。W-1 では GPU に仕事を出していない（CP を起動していない）ので、止めるものはなく、どちらも何もせずに成功を返す。GPU に仕事を出すようになったら、Begin で GPU が idle になるのを待ち、DMA を止める必要がある。そこは GPU 側のコードで書く。
+- trace v9（DDI 62 個）。decw1.py は v9 まで読む。
+- DriverVer 20.0.2.99。
+
+試験は profile 1（WDDM 2.6）を ETW つきで 1 回。StartDevice が通り、GPU_PARTITION の QueryInterface まで進むか、ExclusiveAccess が呼ばれるかを見る。通れば profile 2 でも 1 回流す。
+
+v99 の結果（profile 1）：StartDevice は 0xC00000BB のまま。ExclusiveAccess は呼ばれず、失敗の位置（FlushScheduler の RESUME / SUSPEND / RESUME の直後）も変わらない。原因はこれでもない。
+
+#### 9.21.84 v100：DxgkDdiSetVirtualMachineData
+
+COS（compute-only sample、WDDM 2.6、DDI 0xB004）の DDI 表と比べると、COS が登録している WDDM 2.4 の DDI は DxgkDdiSetVirtualMachineData だけで、中身は STATUS_NOT_IMPLEMENTED を返すだけだった（読んだだけで、COS のコードは使っていない）。失敗は「GPU virtualization initialization」の直前なので、dxgkrnl は WDDMVersion が 2.4 以上なら、この関数が表にあることを求めていると考える。
+
+v100 の変更：
+
+- DxgkDdiSetVirtualMachineData を登録する。Epinephrine は GPU の準仮想化をしないので、呼ばれたら記録して STATUS_NOT_SUPPORTED を返す。
+- trace v10（DDI 63 個）。decw1.py は v10 まで読む。
+- DriverVer 20.0.2.100。
+
+ほかの違いとして、COS は DRIVERCAPS の MemoryManagementCaps.CrossAdapterResource = 1 を立てている。v100 で通らなければ、次に試す。
+
+v100 の結果（profile 1）：StartDevice は 0xC00000BB のまま。SetVirtualMachineData は呼ばれず、失敗の位置も変わらない。電話機の GraphicsDrivers に IOMMUFlags は無い。
+
+#### 9.21.85 v101：DRIVERCAPS をレジストリで切り替える
+
+DDI の登録を 1 つずつ足しても変わらなかったので、DRIVERCAPS の中身を疑う。v101 は、レジストリ値 `EpiCapsX`（Services\Epinephrine、DWORD、既定 0）のビットで次を切り替える。ビルドし直さずに、起動 1 回ごとに試せる。
+
+| bit | 変更 |
+|---|---|
+| 0 | MemoryManagementCaps.CrossAdapterResource = 1（COS と同じ） |
+| 1 | preemption の粒度を COS と同じにする（graphics は primitive、compute は dispatch の境界） |
+| 2 | SupportDirectFlip = 0 |
+| 3 | MiscCaps.SupportContextlessPresent = 1 |
+| 4 | SchedulingCaps.MultiEngineAware = PreemptionAware = 0 |
+| 5 | SupportSmoothRotation = 0 |
+
+run_etw.ps1 は `-CapsX <値>` を取り、終わったら値を消す。DriverVer 20.0.2.101。試験は profile 1 で、まず 0x3F（全部）を流す。通れば、ビットを半分ずつ外して原因を絞る。通らなければ、DRIVERCAPS のこの 6 項目は原因ではない。
+
+v101 の結果（profile 1）：
+
+- 0x3F：StartDevice は 0xC000000D（STATUS_INVALID_PARAMETER）で、もっと早い段階（CalibrateGpuClock と QueryChildRelations のあと）で終わった。AzureTriage は「SchedulingCaps.MultiEngineAware is not set by WDDMv2 driver」。bit 4 は WDDM 2 で必須の caps を消すので、試験には使えない。
+- 0x2F（bit 4 を除く 5 つ）：0xC00000BB で、v96〜v100 と同じ位置（FlushScheduler の RESUME / SUSPEND / RESUME の直後）。DRIVERCAPS のこの 5 項目は原因ではない。このときは DOD に戻る途中で Code 43（CM_PROB_FAILED_POST_START）と「Driver returned an invalid NTSTATUS 0xC00000BB」も出た。`-Action off` のあとは OK に戻った。
+
+dxgkrnl は、caps が足りないときは「何が足りないか」を AzureTriage に書く（MultiEngineAware の例）。2.4 の失敗にはその記録が無い。dxgkrnl の中で、ドライバーに関係のない処理（IOMMU の domain、GPU の仮想化、ほかの部品の準備など）が失敗している可能性もある。
+
+#### 9.21.86 v102：WDDMVersion 2.3 で先に進む
+
+WDDM 2.4 の失敗の原因は、v96〜v101 で見つからなかった（9.21.81〜9.21.85）。DWM を Adreno で描くという目標には、2.4 以降の機能はすぐには要らない。そこで profile 1 と 2 は、DRIVERCAPS.WDDMVersion を 2.3 にして先に進む。DDI の表は 2.6（0xB004）のままにする。この組み合わせは v98 の試験で StartDevice が通り、adapter が DXGI に出て、UMD も読み込まれた。2.4 の問題は後で調べ直す。そのときは EpiWddmVersion で 2.6 に上書きすれば、同じ失敗を出せる。v97〜v101 で足した 2.4 の DDI と、EpiQai24、EpiCapsX はそのまま残す。
+
+- DriverVer 20.0.2.102。
+
+次は W-1c-2。UMD の CreateDevice を実際に作り、rosumd に沿って Present の流れまでを足す。
+
 ## 参照
 
 - 本家 Linux（master）：`drivers/gpu/drm/msm/adreno/{a6xx_gmu.c, a6xx_gmu.xml, a6xx_gpu.c, a6xx_hfi.c, a6xx_hfi.h, a6xx_catalog.c, adreno_gpu.c}`、`drivers/iommu/arm/arm-smmu/{arm-smmu.h, arm-smmu.c}`、`drivers/iommu/io-pgtable-arm.c`、`drivers/clk/qcom/{gpucc-sc7280.c, gcc-sc7280.c}`、`arch/arm64/boot/dts/qcom/{kodiak.dtsi, sm7325-nothing-spacewar.dts}`

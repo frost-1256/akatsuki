@@ -79,6 +79,15 @@ extern ULONG g_EpiWddmMode;
 extern ULONG g_EpiWddmProfile;
 extern ULONG g_EpiWddmVersionOverride;
 extern ULONG g_EpiWddmDdiVersionOverride;
+// EpiQai24 (section 9.21.82): answers to the WDDM 2.4 QAI types, for A/B runs without a rebuild.
+// Bits 0-3 ADAPTERPERFDATA_CAPS: 0 zeros, 1 plausible values, 2 STATUS_NOT_SUPPORTED.
+// Bits 4-7 GPUVERSION: 0 "none"/"Adreno 635", 1 "1.0"/"Adreno 635", 2 STATUS_NOT_SUPPORTED, 3 empty strings.
+extern ULONG g_EpiQai24;
+// EpiCapsX (section 9.21.85): DXGK_DRIVERCAPS changes for the WDDM 2.4 StartDevice failure, for A/B runs without a
+// rebuild. Bit 0 MemoryManagementCaps.CrossAdapterResource = 1 (as COS). Bit 1 preemption granularity of COS
+// (primitive / dispatch boundary). Bit 2 SupportDirectFlip = 0. Bit 3 MiscCaps.SupportContextlessPresent = 1.
+// Bit 4 SchedulingCaps.MultiEngineAware = PreemptionAware = 0. Bit 5 SupportSmoothRotation = 0.
+extern ULONG g_EpiCapsX;
 _IRQL_requires_(PASSIVE_LEVEL) VOID EpiReadDriverSwitches(_In_ PUNICODE_STRING RegistryPath);
 
 // StartDevice / StopDevice (PASSIVE). HwMode maps INTF1 read-write; otherwise read-only and nothing is written.
