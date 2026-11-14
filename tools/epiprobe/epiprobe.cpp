@@ -39,6 +39,37 @@ static void KmtList(void)
             printf("   umd dx%d 0x%08lX %ls\n", v == KMTUMDVERSION_DX9 ? 9 : 10 + (int)v - 1, (unsigned long)qs,
                    qs >= 0 ? u.UmdFileName : L"-");
         }
+        // Section 9.21.87: what the runtimes can read about the adapter before they create a device.
+        static const struct { KMTQUERYADAPTERINFOTYPE t; const char* n; } qs[] = {
+            { KMTQAITYPE_ADAPTERTYPE, "ADAPTERTYPE" }, { KMTQAITYPE_WDDM_2_0_CAPS, "WDDM_2_0_CAPS" },
+            { KMTQAITYPE_QUERY_GPUMMU_CAPS, "GPUMMUCAPS" }, { KMTQAITYPE_DRIVERVERSION, "DRIVERVERSION" },
+            { KMTQAITYPE_DRIVERCAPS_EXT, "DRIVERCAPS_EXT" }, { KMTQAITYPE_PHYSICALADAPTERCOUNT, "PHYSADAPTERCOUNT" },
+            { KMTQAITYPE_GETSEGMENTSIZE, "SEGMENTSIZE" }, { KMTQAITYPE_WDDM_1_2_CAPS, "WDDM_1_2_CAPS" },
+            { KMTQAITYPE_WDDM_1_3_CAPS, "WDDM_1_3_CAPS" }, { KMTQAITYPE_WDDM_2_7_CAPS, "WDDM_2_7_CAPS" },
+            { KMTQAITYPE_ADAPTERTYPE_RENDER, "ADAPTERTYPE_RENDER" },
+        };
+        for (const auto& e2 : qs)
+        {
+            ULONG buf[64] = {};
+            D3DKMT_QUERYADAPTERINFO q = {};
+            q.hAdapter = info[i].hAdapter;
+            q.Type = e2.t;
+            q.pPrivateDriverData = buf;
+            q.PrivateDriverDataSize = sizeof(buf);
+            NTSTATUS st = D3DKMTQueryAdapterInfo(&q);
+            if (st == (NTSTATUS)0xC000000DL)
+            {
+                // Exact-size queries: retry with the first sizes that can fit the known structures.
+                for (UINT sz = 4; sz <= 64 && st == (NTSTATUS)0xC000000DL; sz += 4)
+                {
+                    RtlZeroMemory(buf, sizeof(buf));
+                    q.PrivateDriverDataSize = sz;
+                    st = D3DKMTQueryAdapterInfo(&q);
+                }
+            }
+            printf("   qai %-18s 0x%08lX size %u : %08lX %08lX %08lX %08lX %08lX %08lX\n", e2.n, (unsigned long)st,
+                   q.PrivateDriverDataSize, buf[0], buf[1], buf[2], buf[3], buf[4], buf[5]);
+        }
         D3DKMT_CLOSEADAPTER c = { info[i].hAdapter };
         D3DKMTCloseAdapter(&c);
     }
@@ -66,12 +97,20 @@ int wmain(void)
     if (target == NULL) { printf("no non-Microsoft DXGI adapter\n"); f->Release(); return 2; }
     const D3D_FEATURE_LEVEL fl[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1,
                                      D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_9_3, D3D_FEATURE_LEVEL_9_1 };
-    ID3D11Device* dev = NULL;
-    D3D_FEATURE_LEVEL got = (D3D_FEATURE_LEVEL)0;
-    hr = D3D11CreateDevice(target, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, fl, ARRAYSIZE(fl), D3D11_SDK_VERSION, &dev, &got,
-                           NULL);
-    printf("D3D11CreateDevice 0x%08lX level 0x%X\n", (unsigned long)hr, (unsigned)got);
-    if (dev != NULL) { dev->Release(); }
+    // Section 9.21.87: which feature levels / flags make the runtime go past GetCaps.
+    static const struct { UINT off; UINT n; UINT flags; const char* name; } tries[] = {
+        { 0, ARRAYSIZE(fl), 0, "11_1..9_1" }, { 1, 1, 0, "11_0" }, { 3, 1, 0, "10_0" },
+        { 5, 1, 0, "9_1" }, { 0, ARRAYSIZE(fl), D3D11_CREATE_DEVICE_DEBUG, "11_1..9_1 debug" },
+    };
+    for (const auto& t : tries)
+    {
+        ID3D11Device* dev = NULL;
+        D3D_FEATURE_LEVEL got = (D3D_FEATURE_LEVEL)0;
+        hr = D3D11CreateDevice(target, D3D_DRIVER_TYPE_UNKNOWN, NULL, t.flags, fl + t.off, t.n, D3D11_SDK_VERSION, &dev,
+                               &got, NULL);
+        printf("D3D11CreateDevice [%s] 0x%08lX level 0x%X\n", t.name, (unsigned long)hr, (unsigned)got);
+        if (dev != NULL) { dev->Release(); }
+    }
     target->Release();
     f->Release();
     return 0;

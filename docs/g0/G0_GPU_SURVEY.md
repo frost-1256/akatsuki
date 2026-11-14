@@ -7124,6 +7124,56 @@ WDDM 2.4 の失敗の原因は、v96〜v101 で見つからなかった（9.21.8
 
 次は W-1c-2。UMD の CreateDevice を実際に作り、rosumd に沿って Present の流れまでを足す。
 
+v102 の結果：profile 1 と 2 のどちらも、上書きなしで StartDevice が通り（GPU virtualization の初期化も 0）、DXGI に「Epinephrine Display (Akatsuki)」が出た。epiprobe の D3D11CreateDevice は 0x887A0020。umd.log を見ると、runtime は OpenAdapter10_2、GetCaps 130（3DPIPELINESUPPORT）、GetSupportedVersions（2 回）、GetCaps 128（THREADING）、GetCaps 129（SHADER）のあと、CalcPrivateDeviceSize も CreateDevice も呼ばずに CloseAdapter した。KMD 側は OpenAllocation 0xC0000017 ×14 が残る。コミットは cf73186（v98〜v102）。
+
+#### 9.21.87 v103：UMD の DDI 版数を KMD の WDDM 2.3 に合わせる
+
+UMD の GetSupportedVersions は WDDM 2.6、WDDM 1.3、D3D11.1、D3D11.0 を返していた。KMD は 2.3 を返すので、2.6 は使えない。WDDM 2 の KMD に対して runtime が使う WDDM 2.x の UMD DDI は、一覧に 1 つも無かった。rosumd は WDDM 1.3 の KMD と組むので、D3DWDDM1_3 だけを返している。
+
+v103 は UMD の一覧を D3DWDDM2_3、2_2、2_1、2_0、D3DWDDM1_3、D3D11_1、D3D11_0 にする。KMD は変えない。DriverVer 20.0.2.103。
+
+見たいもの：runtime が CalcPrivateDeviceSize と CreateDevice まで進むか。進んだら、そのときの Interface / Version が、runtime の選んだ DDI の版になる。CreateDevice はまだ E_NOTIMPL を返すので、D3D11CreateDevice は失敗のままでよい。
+
+v103 の結果（profile 2）：変わらない。GetSupportedVersions で 7 つとも渡ったが、runtime は GetCaps 128 / 129 のあと CloseAdapter し、CalcPrivateDeviceSize も CreateDevice も呼ばない。D3D11CreateDevice は 0x887A0020。OpenAdapter10_2 で runtime が渡す Interface は 0x000B0011（major 11、minor 17。初期の D3DWDDM2_0 の値）、Version は 0x00060000。版数の一覧が原因ではなさそうなので、次はユーザーモードの D3D11 / DXGI runtime の ETW（Microsoft-Windows-Direct3D11、Microsoft-Windows-DXGI）も一緒に取り、runtime が adapter を捨てる理由を探す（run_etw.ps1 -Um）。
+
+v103 の -Um ETW（v103um）：どのプロセスも UMD の CreateDevice を呼ばない。D3D11 の event には payload が無く、DXGI の JournalEntry には DisplayConfig / VidPnSourceOwner / PRESENT_STATS_DWM2 のエラーしか出ない。runtime が adapter を捨てる理由は ETW からは読めなかった。
+
+v103kmt（epiprobe に KMT QueryAdapterInfo と D3D11CreateDevice の feature level 別の試行を足した）：
+
+- KMT から見た adapter：ADAPTERTYPE 0x10B（Render、Display、ACG）、WDDM_2_0_CAPS 3、GPU MMU caps flags 4 / VA 36 bit、DRIVERVERSION 0x8FC（2.3）、segment 32 MB、WDDM_1_3_CAPS 0x10。おかしな値は無い。
+- D3D11CreateDevice は 11_1〜9_1、11_0、10_0、9_1 のどれでも 0x887A0020。DEBUG フラグ付きは 0x887A002D（SDK Layers が無いだけ）。
+
+#### 9.21.88 v104 / v105：UMD caps の切り分け（umd.cfg）
+
+v104 から、UMD は OpenAdapter10_2 で `C:\ProgramData\Epinephrine\umd.cfg`（`[umd]`、値は C 表記）を読む。これで driver package を作り直さずに、caps を切り替えて試せる。
+
+- `Shader`：D3D11DDI_SHADER_CAPS.Caps
+- `Threading`：D3D11DDI_THREADING_CAPS.Caps
+- `Pipeline`：3DPIPELINESUPPORT の mask
+- `Versions`：GetSupportedVersions が返す一覧
+  - 0 = WDDM 2.3〜2.0、1.3、11.1、11.0
+  - 1 = WDDM 1.3 だけ（rosumd と同じ）
+  - 2 = 11.1、11.0
+  - 3 = WDDM 2.0 だけ
+- `Options`（v105 から）：D3D11_OPTIONS の bit 0 OutputMergerLogicOp、bit 1 AssignDebugBinarySupport
+
+切り分けはスクラッチの bisect_umd.ps1 で行った。W-1 を profile 2 で 1 回 on にし、cfg ごとに epiprobe を走らせ、最後に off に戻す。DriverVer は 20.0.2.104 と 20.0.2.105。KMD は v103 のまま。
+
+結果：
+
+- `Shader` に bit 0x2（D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X）が無いと、runtime は GetCaps 129（SHADER）の直後に CloseAdapter する。
+  - 0、0x1（doubles）、0x4（debuggable）では止まる。0x2、0x7 では先へ進む。
+  - 10_x の pipeline level を返す UMD に、CS 4.x を求めているように見える。
+- bit 0x2 があると、runtime は次の順に GetCaps を聞く。
+  - Versions=1 の場合：131 D3D11_OPTIONS、132 ARCHITECTURE_INFO、134 SHADER_MIN_PRECISION、136 D3D11_OPTIONS1 のあと、CalcPrivateDeviceSize と CreateDevice を呼ぶ。
+  - Versions=0 の場合：さらに 143 OPTIONS2、152 OPTIONS3、145 MEMORY_ARCHITECTURE（P=0x77 では 151 も）を聞く。
+- Versions=1 での CreateDevice の Interface は 0x000B0010（WDDM 1.3）、Version は 0x00010000、Flags は 0x6。
+- CreateDevice は E_NOTIMPL を返すので、D3D11CreateDevice は 0x80004001 になる。これは想定どおりで、W-1c-1 の目的（runtime が UMD に何を求めるか）はここで達した。
+- Options=0（OutputMergerLogicOp なし）でも、P=0x77（11_1 なし）なら先へ進んだ。
+
+決めたこと：W-1c-2 は rosumd と同じく WDDM 1.3 の UMD DDI で始める。UMD の既定値は Shader=0x7、Options=0x3、Versions=1 にする（rosumd と同じ答え）。v105 の電話上の UMD は Versions の既定値がまだ 0 なので、次の deploy で 1 になる。
+
+
 ## 参照
 
 - 本家 Linux（master）：`drivers/gpu/drm/msm/adreno/{a6xx_gmu.c, a6xx_gmu.xml, a6xx_gpu.c, a6xx_hfi.c, a6xx_hfi.h, a6xx_catalog.c, adreno_gpu.c}`、`drivers/iommu/arm/arm-smmu/{arm-smmu.h, arm-smmu.c}`、`drivers/iommu/io-pgtable-arm.c`、`drivers/clk/qcom/{gpucc-sc7280.c, gcc-sc7280.c}`、`arch/arm64/boot/dts/qcom/{kodiak.dtsi, sm7325-nothing-spacewar.dts}`
