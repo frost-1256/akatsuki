@@ -7424,6 +7424,103 @@ v119 / v120（KMD、MDSS INTF の VSync 割り込み）：
 
 次（ユーザーの決定、2026-11-15）：Draw は CPU で実装しない。目標 B の本来の道（W-2 以降、Turnip で GPU に描かせる）に進む。
 
+#### 9.21.95 W-2 の仕様：WDDM の GpuMmu の page table を、Adreno の SMMU が読める形にする
+
+目的：
+
+- VidMm が作る GPU の仮想アドレス空間（GpuMmu）を、GPU（SMMU の context bank）がそのまま辿れるようにする。
+- W-3（CP による投入）と W-6（Turnip による描画）は、この上で動く。
+
+いまの形（v122）：
+
+- GpuMmu は emulated である。PageTableUpdateMode は DXGK_PAGETABLEUPDATE_CPU_VIRTUAL。
+- 3 段、各段 256 entry（index 8 bit）、VA 36 bit。
+- page table は segment 0（system memory）にあり、entry は DXGK_PTE（16 byte）をそのまま書いている。
+- CPU の worker（EpiVaMap）がこれを辿って、paging の FILL / TRANSFER を CPU で行う。
+
+W-2 は 2 つに分ける。
+
+**W-2a（私、DXGK 側のみ。GX は使わない。電話の試験は W-1 と同じ）：** page table の中身を ARMv8 の stage 1（VMSAv8-64、4 KB granule）の descriptor にする。
+
+段の形：
+
+- VA は 36 bit のまま（T0SZ = 28）。
+- 段 0（root）は L1：index 6 bit、64 entry、512 byte。段 1 は L2、段 2 は L3 で、どちらも index 9 bit、512 entry、4096 byte。
+- DXGK_PAGE_TABLE_LEVEL_DESC は段ごとに PageTableIndexBitCount と PageTableSizeInBytes を返す（6 / 512、9 / 4096、9 / 4096）。alignment は大きさと同じ。GetRootPageTableSize は 64 を返す。
+
+entry の形（UPDATE_PAGE_TABLE で DXGK_PTE から変換し、8 byte で書く）：
+
+- 物理アドレスは、DXGK_PTE の Segment と PageAddress から作る：
+  - segment 0：PageAddress がそのまま PFN。
+  - aperture：W->Aperture[] の PFN。
+  - video memory：W->VidMemPa + offset。
+- Valid = 0 は invalid descriptor（0）にする。Zero = 1 は、読み出し専用の 0 の page（driver が 1 page 持つ）にする。
+- L1 / L2 の Valid：table descriptor（bit[1:0] = 0b11、next-level table address）。
+- L3 の Valid：page descriptor。
+  - bit[1:0] = 0b11、AF = 1、SH = outer shareable（0b10）。
+  - AttrIndx は、SMMU が MAIR で Normal non-cacheable に割り当てた番号（W-2b で決める）。
+  - AP[2] = ReadOnly。AP[1] = 1（unprivileged 可）。
+  - UXN / PXN = NoExecute。nG = 0。
+- LargePage（64 KB）は使わない（LeafPageTableSizeFor64KPagesInBytes 0 のまま）。
+
+CPU の worker：
+
+- EpiVaMap は descriptor を辿る。物理アドレスが VidMem の範囲にあれば W->VidMem から、そうでなければ PFN を map して読む。
+- これで、descriptor の形がまちがっていれば、W-2a の時点で paging の FILL / TRANSFER の失敗（VaWalkFail）として出る。GPU なしで形を確かめられる。
+
+キャッシュ（W-2b の前に決める）：
+
+- 現在、VidMem は MmCached の連続メモリで、page table は VidMm が渡す CpuVirtual（cached）に書いている。SMMU の table walk と GPU は、CPU のキャッシュとコヒーレントでない前提で考える。
+- 案 1：VidMem を MmWriteCombined（Normal NC）で取る。page table の書き込みの後は、descriptor を書いた範囲を clean する。
+- 案 2：page table を PageTableSegmentId で VidMem segment に置き、WC の mapping から書く。
+- どちらにするかは W-2a の実装で決める。案 2 のほうが、SMMU 側から見たときに単純である。
+
+試験（W-2a）：
+
+- run_etw -Um を v122 と同じ手順で行う。
+- 合格の条件：PtBad 0、VaWalkFail 0、PagingError が v122（3）より増えない、DWM の Present と flip が v122 と同じ。
+- 追加の trace：段ごとの PTE の数、Zero の数、PA の種類（sysmem / aperture / vidmem）ごとの数。
+
+**W-2b（ユーザー、SMMU と CP。GX あり。再起動の後に行う）：** GPU が WDDM の page table を辿る。
+
+- SMMU CB0 の TCR / MAIR を W-2a の形に合わせる：T0SZ 28、4 KB granule、walk は non-cacheable。AttrIndx の番号を W-2a に伝える。
+- TTBR0 を、WDDM の root（SetRootPageTable で KMD が受け取る物理アドレス）に向ける。
+- process が変わるときの TTBR0 の切り替え方法を決める：
+  - CP_SMMU_TABLE_UPDATE を ring に置く（Turnip / msm と同じ）か、
+  - SMMU の register を CPU から書くか。
+  - TLB の無効化も、どちらの方法でもあわせて必要になる。
+- 確かめ方の案：
+  - P-2 の仕組みの IB で、WDDM の allocation の GPU VA に CP_MEM_WRITE で値を書く。
+  - KMD はその allocation を CPU から読んで、値を照合する。
+  - その際、SMMU の fault（FSR / FAR）が 0 であることも確かめる。
+- KMD が渡す API（私が書く）：
+  - 現在の root の物理アドレスと世代番号を返す。
+  - FLUSH_TLB の paging operation の回数と、最後の root を返す。
+
+決めてもらうこと（ユーザー）：
+
+1. VA 36 bit / 3 段の形でよいか（SMMU の T0SZ と合わせる）。
+2. TTBR0 の切り替えを CP の packet で行うか、CPU で行うか。
+3. W-2a の実装を先に進めてよいか（GPU を使わない変更）。
+
+W-2a の実装と結果（v123、trace version 15）：
+
+- 決定（ユーザーは「最善の方法で」）：
+  - VA は 36 bit・3 段のままにする。
+  - TTBR0 の切り替えは CP の packet（CP_SMMU_TABLE_UPDATE）で行う。
+  - キャッシュの扱いは W-2b で決める。
+- descriptor のビットは epi_smmu.cxx の page と同じにした：
+  - page：AttrIndx 0（MAIR 0x44 の Normal NC）、NS、AP[1] = 1、outer shareable、AF、nG。ReadOnly は AP[2]、NoExecute は PXN と UXN。
+  - table：NSTable。
+- Zero の PTE は、EPI_WDDM の中の 0 の page（page aligned）を読み出し専用で指す。
+- 結果：
+  - PtBad 0、PtPaBad 0、WalkBadDesc 0。
+  - descriptor は table 28、page 30402、invalid 1234 個を書いた。page の向き先は sysmem 7642、vidmem 22788。
+  - VIRTUAL_FILL 12 回（60768 KB）と VIRTUAL_TRANSFER 4 回（20256 KB）は、CPU がこの descriptor を辿って行った。DWM の Present / flip は v122 と同じに動いた（PresentFlip 8、Flips 11）。
+- 残り：
+  - VaWalkFail 1（VA 0xA10000、leaf が空）と PagingError 2。v116 以降、毎回少数出ているもので、W-2a で増えてはいない。
+  - ScanMaxUs が 237669 だった（v122 は 8316）。1 回だけの遅れか、まだ分からない。
+
 
 ## 参照
 

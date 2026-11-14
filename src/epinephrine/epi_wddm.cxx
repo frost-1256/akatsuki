@@ -53,7 +53,7 @@ typedef struct _EPI_DMA_SUB
 // Paging buffer records (written by EpiWddmBuildPagingBuffer, run by EpiWddmRunPaging). Bytes includes the
 // header and is a multiple of 8.
 #define EPI_PREC_OP   1          // EPI_PAGING_REC + DXGKARG_BUILDPAGINGBUFFER (FILL, TRANSFER, FILL/TRANSFER_VIRTUAL)
-#define EPI_PREC_PTE  2          // EPI_PTE_REC + DXGK_PTE[Repeat ? 1 : Count]
+#define EPI_PREC_PTE  2          // EPI_PTE_REC + DXGK_PTE[Repeat ? 1 : Count], converted to descriptors when run
 typedef struct _EPI_PAGING_REC
 {
     ULONG Kind;
@@ -63,7 +63,7 @@ typedef struct _EPI_PAGING_REC
 typedef struct _EPI_PTE_REC
 {
     EPI_PAGING_REC H;
-    DXGK_PTE*      Table;        // CPU address of the page table (CPU_VIRTUAL update mode)
+    ULONGLONG*     Table;        // CPU address of the page table (CPU_VIRTUAL update mode), 8-byte descriptors
     ULONG          Start, Count;
     ULONG          Repeat, Level;
 } EPI_PTE_REC;
@@ -131,6 +131,7 @@ struct _EPI_WDDM
     PUCHAR           VidMem;
     PHYSICAL_ADDRESS VidMemPa;
     SIZE_T           VidMemSize;
+    ULONGLONG        ZeroPagePa;                          // section 9.21.95: target of Zero PTEs (read only)
     PFN_NUMBER       Aperture[EPI_WDDM_APERTURE_PAGES];   // DMA buffers are used by CPU address; GpuMmu PTEs use it
     ULONG            Profile;                             // EPI_WDDM_PROFILE_*
     DXGK_WDDMVERSION WddmVersion;
@@ -172,6 +173,9 @@ struct _EPI_WDDM
     // Diagnostics
     EPI_WDDM_TRACE T;
     volatile LONG  Changes;
+    // Section 9.21.95: the page behind Zero PTEs. The structure is larger than a page, so ExAllocatePool2 returns
+    // it page aligned, and this member is page aligned inside it.
+    DECLSPEC_ALIGN(PAGE_SIZE) UCHAR ZeroPage[PAGE_SIZE];
 };
 
 // ---- diagnostics helpers (any IRQL) ----
@@ -405,32 +409,94 @@ static VOID EpiUnmapPage(_Inout_ EPI_WDDM* W, ULONG Slot, _In_ PUCHAR Va, BOOLEA
     if (Mapped) { MmUnmapLockedPages(Va, W->MapMdl[Slot]); }
 }
 
+// Section 9.21.95: maps the page of a physical address (the video memory segment through its own mapping).
+// Returns the page start.
+static PUCHAR EpiMapPa(_Inout_ EPI_WDDM* W, ULONG Slot, ULONGLONG Pa, _Out_ BOOLEAN* pMapped)
+{
+    const ULONGLONG base = (ULONGLONG)W->VidMemPa.QuadPart;
+    if (Pa >= base && Pa - base < W->VidMemSize) { return EpiMapPage(W, Slot, EPI_WDDM_SEG_VIDMEM, Pa - base, pMapped); }
+    return EpiMapPage(W, Slot, 0, Pa, pMapped);
+}
+
+// Section 9.21.95: the physical address of a DXGK_PTE target. 0 when there is none.
+static ULONGLONG EpiPtePa(_Inout_ EPI_WDDM* W, UINT Segment, ULONGLONG Address)
+{
+    if (Segment == 0) { EPI_COUNT(W, PtSys); return Address; }
+    if (Segment == EPI_WDDM_SEG_VIDMEM)
+    {
+        if (Address >= W->VidMemSize) { return 0; }
+        EPI_COUNT(W, PtVidMem);
+        return (ULONGLONG)W->VidMemPa.QuadPart + Address;
+    }
+    if (Segment == EPI_WDDM_SEG_APERTURE)
+    {
+        const ULONGLONG idx = Address / PAGE_SIZE;
+        if (idx >= EPI_WDDM_APERTURE_PAGES || W->Aperture[idx] == 0) { return 0; }
+        EPI_COUNT(W, PtAperture);
+        return ((ULONGLONG)W->Aperture[idx] << PAGE_SHIFT) | (Address & (PAGE_SIZE - 1));
+    }
+    return 0;
+}
+
+// Section 9.21.95: DXGK_PTE -> stage 1 descriptor. Level 0 is the leaf (page descriptor), the others hold tables.
+static ULONGLONG EpiPteToDesc(_Inout_ EPI_WDDM* W, const DXGK_PTE& e, ULONG Level)
+{
+    if (!e.Valid) { EPI_COUNT(W, PtInvalid); return 0; }
+    if (Level != 0)
+    {   // Page tables are in system memory (PageTableSegmentId 0).
+        const ULONGLONG pa = EpiPtePa(W, (UINT)e.Segment, e.PageTableAddress << PAGE_SHIFT);
+        if (pa == 0) { EPI_COUNT(W, PtPaBad); return 0; }
+        EPI_COUNT(W, PtTable);
+        return (pa & EPI_LPAE_PA_MASK) | EPI_LPAE_VALID | EPI_LPAE_NSTABLE;
+    }
+    ULONGLONG pa;
+    BOOLEAN readOnly = e.ReadOnly ? TRUE : FALSE;
+    if (e.Zero)
+    {
+        EPI_COUNT(W, PtZero);
+        pa = W->ZeroPagePa;
+        readOnly = TRUE;
+    }
+    else
+    {
+        pa = EpiPtePa(W, (UINT)e.Segment, e.PageAddress << PAGE_SHIFT);
+    }
+    if (pa == 0) { EPI_COUNT(W, PtPaBad); return 0; }
+    EPI_COUNT(W, PtPage);
+    ULONGLONG d = (pa & EPI_LPAE_PA_MASK) | EPI_LPAE_VALID | EPI_LPAE_NS | EPI_LPAE_AP_EL0 | EPI_LPAE_SH_OUTER |
+                  EPI_LPAE_AF | EPI_LPAE_NG;   // AttrIndx 0
+    if (readOnly) { d |= EPI_LPAE_AP_RO; }
+    if (e.NoExecute) { d |= EPI_LPAE_PXN | EPI_LPAE_UXN; }
+    return d;
+}
+
 // Walks the root of the submission down to the leaf for Va and maps the data page (slot Slot). Returns the CPU
 // address of Va itself.
 static PUCHAR EpiVaMap(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S, ULONGLONG Va, ULONG Slot,
                        _Out_ BOOLEAN* pMapped)
 {
     *pMapped = FALSE;
-    UINT seg = S->RootSeg;
-    ULONGLONG addr = S->RootOffset;
+    // Section 9.21.95: the root is in system memory (segment 0, SegmentOffset = physical address); every level
+    // below holds physical addresses, as the SMMU walks them.
+    ULONGLONG pa = S->RootOffset;
     LONG level = EPI_PT_LEVELS - 1;
-    if ((Va >> EPI_GPUVA_BITS) == 0 && !(seg == 0 && addr == 0))
+    if ((Va >> EPI_GPUVA_BITS) == 0 && S->RootSeg == 0 && pa != 0)
     {
         for (; level >= 0; --level)
         {
-            const ULONG idx = (ULONG)(Va >> (PAGE_SHIFT + EPI_PT_INDEX_BITS * (ULONG)level)) & (EPI_PT_ENTRIES - 1);
+            const ULONG idx = (ULONG)(Va >> EPI_PT_SHIFT_AT(level)) & (EPI_PT_ENTRIES_AT(level) - 1);
             BOOLEAN m = FALSE;
-            PUCHAR table = EpiMapPage(W, 2, seg, addr, &m);
+            PUCHAR table = EpiMapPa(W, 2, pa, &m);
             if (table == NULL) { EPI_COUNT(W, VaMapFail); break; }
-            const DXGK_PTE e = reinterpret_cast<const DXGK_PTE*>(table)[idx];
+            const ULONGLONG e = reinterpret_cast<const ULONGLONG*>(table + (pa & (PAGE_SIZE - 1)))[idx];
             EpiUnmapPage(W, 2, table, m);
-            if (!e.Valid || e.Zero) { break; }
-            seg = (UINT)e.Segment;
-            addr = e.PageAddress << PAGE_SHIFT;
+            if (e == 0) { break; }
+            if ((e & 3) != EPI_LPAE_VALID) { EPI_COUNT(W, WalkBadDesc); break; }
+            pa = e & EPI_LPAE_PA_MASK;
         }
         if (level < 0)
         {
-            PUCHAR page = EpiMapPage(W, Slot, seg, addr, pMapped);
+            PUCHAR page = EpiMapPa(W, Slot, pa, pMapped);
             if (page != NULL) { return page + (Va & (PAGE_SIZE - 1)); }
             EPI_COUNT(W, VaMapFail);
         }
@@ -491,8 +557,17 @@ static VOID EpiRunTransferVirtual(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S
 static VOID EpiRunPteUpdate(_Inout_ EPI_WDDM* W, _In_ const EPI_PTE_REC* R)
 {
     const DXGK_PTE* src = reinterpret_cast<const DXGK_PTE*>(R + 1);
-    DXGK_PTE* dst = R->Table + R->Start;
-    for (ULONG i = 0; i < R->Count; ++i) { dst[i] = R->Repeat ? src[0] : src[i]; }
+    ULONGLONG* dst = R->Table + R->Start;
+    if (R->Repeat)
+    {
+        const ULONGLONG d = EpiPteToDesc(W, src[0], R->Level);
+        for (ULONG i = 0; i < R->Count; ++i) { dst[i] = d; }
+    }
+    else
+    {
+        for (ULONG i = 0; i < R->Count; ++i) { dst[i] = EpiPteToDesc(W, src[i], R->Level); }
+    }
+    KeMemoryBarrier();
     InterlockedExchangeAdd(&EPI_T(W, PtEntries), (LONG)R->Count);
 }
 
@@ -809,7 +884,7 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW)
     W->Dxgk = Bdd->GetDxgkInterface();
     W->Pdo = Bdd->EpiPdo();
     W->Vsync = Bdd->EpiVsyncMut();
-    W->T.Version = 14;
+    W->T.Version = 15;
     W->T.Mode = g_EpiWddmMode;
     W->Profile = g_EpiWddmProfile;
     W->WddmVersion = EpiWddmVersionFor(W->Profile);
@@ -847,6 +922,9 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW)
     }
     RtlZeroMemory(W->VidMem, W->VidMemSize);
     W->VidMemPa = MmGetPhysicalAddress(W->VidMem);
+    W->ZeroPagePa = (ULONGLONG)MmGetPhysicalAddress(W->ZeroPage).QuadPart;   // ExAllocatePool2 zeroed it
+    W->T.ZeroPagePaLow = (ULONG)W->ZeroPagePa;
+    W->T.ZeroPagePaHigh = (ULONG)(W->ZeroPagePa >> 32);
     W->T.VidMemBytes = (ULONG)W->VidMemSize;
     W->T.VidMemPaLow = W->VidMemPa.LowPart;
     W->T.VidMemPaHigh = (ULONG)W->VidMemPa.HighPart;
@@ -1121,11 +1199,11 @@ NTSTATUS APIENTRY EpiWddmQueryAdapterInfo(IN_CONST_HANDLE hAdapter, IN_CONST_PDX
         if (level >= EPI_PT_LEVELS) { EpiFail(W, EpiDdiQueryAdapterInfo, STATUS_INVALID_PARAMETER); return STATUS_INVALID_PARAMETER; }
         if (p->OutputDataSize < sizeof(DXGK_PAGE_TABLE_LEVEL_DESC)) { EPI_QAI_SMALL(W); }
         DXGK_PAGE_TABLE_LEVEL_DESC* l = static_cast<DXGK_PAGE_TABLE_LEVEL_DESC*>(p->pOutputData);
-        l->PageTableIndexBitCount = EPI_PT_INDEX_BITS;
+        l->PageTableIndexBitCount = EPI_PT_INDEX_BITS_AT(level);
         l->PageTableSegmentId = 0;                         // system memory (CPU_VIRTUAL: not a local segment)
         l->PagingProcessPageTableSegmentId = 0;
-        l->PageTableSizeInBytes = EPI_PT_BYTES;
-        l->PageTableAlignmentInBytes = EPI_PT_BYTES;
+        l->PageTableSizeInBytes = EPI_PT_BYTES_AT(level);
+        l->PageTableAlignmentInBytes = EPI_PT_BYTES_AT(level);
         return STATUS_SUCCESS;
     }
     case DXGKQAITYPE_UMDRIVERPRIVATE:
@@ -1890,8 +1968,9 @@ NTSTATUS APIENTRY EpiWddmBuildPagingBuffer(IN_CONST_HANDLE hAdapter, IN_PDXGKARG
         const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE* u = &p->UpdatePageTable;
         EPI_COUNT(W, PtUpdates);
         if (W->Profile != EPI_WDDM_PROFILE_GPUMMU || u->PageTableAddress.CpuVirtual == NULL ||
-            u->pPageTableEntries == NULL || u->StartIndex > EPI_PT_ENTRIES ||
-            u->NumPageTableEntries > EPI_PT_ENTRIES - u->StartIndex)
+            u->pPageTableEntries == NULL || u->PageTableLevel >= EPI_PT_LEVELS ||
+            u->StartIndex > EPI_PT_ENTRIES_AT(u->PageTableLevel) ||
+            u->NumPageTableEntries > EPI_PT_ENTRIES_AT(u->PageTableLevel) - u->StartIndex)
         {
             EPI_COUNT(W, PtBad);
             break;
@@ -1902,7 +1981,7 @@ NTSTATUS APIENTRY EpiWddmBuildPagingBuffer(IN_CONST_HANDLE hAdapter, IN_PDXGKARG
         EPI_PTE_REC* r = reinterpret_cast<EPI_PTE_REC*>(pos);
         r->H.Kind = EPI_PREC_PTE;
         r->H.Bytes = bytes;
-        r->Table = static_cast<DXGK_PTE*>(u->PageTableAddress.CpuVirtual);
+        r->Table = static_cast<ULONGLONG*>(u->PageTableAddress.CpuVirtual);
         r->Start = u->StartIndex;
         r->Count = u->NumPageTableEntries;
         r->Repeat = u->Flags.Repeat ? 1 : 0;
@@ -2227,8 +2306,8 @@ SIZE_T APIENTRY EpiWddmGetRootPageTableSize(IN_CONST_HANDLE hAdapter, INOUT_PDXG
 {
     EPI_WDDM* W = EpiW(hAdapter);
     if (W != NULL) { EpiDdi(W, EpiDdiGetRootPageTableSize); }
-    p->NumberOfPte = EPI_PT_ENTRIES;   // three levels: the root has a fixed size
-    return EPI_PT_BYTES;
+    p->NumberOfPte = EPI_PT_ENTRIES_AT(EPI_PT_LEVELS - 1);   // the root has a fixed size (L1, 64 entries)
+    return EPI_PT_BYTES_AT(EPI_PT_LEVELS - 1);
 }
 
 VOID APIENTRY EpiWddmSetRootPageTable(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_SETROOTPAGETABLE p)

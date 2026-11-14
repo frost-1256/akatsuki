@@ -30,14 +30,31 @@
 #define EPI_WDDM_PROFILE_V26         1             // WDDM 2.6, QUERYSEGMENT4, physical addressing (as COS ships)
 #define EPI_WDDM_PROFILE_GPUMMU      2             // WDDM 2.6 with GpuMmu emulated by the CPU engine
 
-// Emulated GpuMmu (profile 2). Driver-private page tables: every entry is the DXGK_PTE that VidMm passed, stored
-// as is (16 bytes). This is not the format of the GPU SMMU; the real page tables come with W-3.
-// Level 0 is the leaf, level 2 the root. All levels: 256 entries, one 4 KB page, in system memory (segment 0).
+// GpuMmu (profile 2), section 9.21.95 W-2a: the page tables are ARMv8 stage 1 (VMSAv8-64, 4 KB granule)
+// descriptors, the format the adreno SMMU walks (T0SZ 28). The CPU engine walks the same tables.
+// Level 0 is the leaf (L3), level 1 is L2, level 2 is the root (L1). VA 36 bit = 12 + 9 + 9 + 6.
+// L3 / L2: 512 entries, 4096 bytes. Root: 64 entries, 512 bytes. All in system memory (segment 0).
 #define EPI_GPUVA_BITS               36
 #define EPI_PT_LEVELS                3
-#define EPI_PT_INDEX_BITS            8
-#define EPI_PT_ENTRIES               (1u << EPI_PT_INDEX_BITS)
-#define EPI_PT_BYTES                 (EPI_PT_ENTRIES * 16u)
+#define EPI_PT_LEAF_BITS             9
+#define EPI_PT_ROOT_BITS             6
+#define EPI_PT_INDEX_BITS_AT(l)      ((l) == EPI_PT_LEVELS - 1 ? EPI_PT_ROOT_BITS : EPI_PT_LEAF_BITS)
+#define EPI_PT_ENTRIES_AT(l)         (1u << EPI_PT_INDEX_BITS_AT(l))
+#define EPI_PT_BYTES_AT(l)           (EPI_PT_ENTRIES_AT(l) * 8u)
+#define EPI_PT_SHIFT_AT(l)           (12u + EPI_PT_LEAF_BITS * (ULONG)(l))
+// Descriptor bits, as epi_smmu.cxx builds its own pages: AttrIndx 0 = Normal non-cacheable (MAIR 0x44), NS,
+// outer shareable, AF, nG; table descriptors set NSTable.
+#define EPI_LPAE_VALID               3ULL
+#define EPI_LPAE_NS                  (1ULL << 5)
+#define EPI_LPAE_AP_EL0              (1ULL << 6)      // AP[1]: unprivileged access
+#define EPI_LPAE_AP_RO               (1ULL << 7)      // AP[2]: read only
+#define EPI_LPAE_SH_OUTER            (2ULL << 8)
+#define EPI_LPAE_AF                  (1ULL << 10)
+#define EPI_LPAE_NG                  (1ULL << 11)
+#define EPI_LPAE_PXN                 (1ULL << 53)
+#define EPI_LPAE_UXN                 (1ULL << 54)
+#define EPI_LPAE_NSTABLE             (1ULL << 63)
+#define EPI_LPAE_PA_MASK             0x0000FFFFFFFFF000ULL
 #define EPI_PAGING_OPS               26            // DXGK_OPERATION_* counted per value (0..25)
 
 // Allocation private data (DXGK_ALLOCATIONINFO.pPrivateDriverData). Written by GetStandardAllocationDriverData;
@@ -167,6 +184,11 @@ typedef struct _EPI_WDDM_TRACE
     ULONG FlipMpo, FlipMpo2;  // flips that came through ...WithMultiPlaneOverlay / ...WithMultiPlaneOverlay2
     ULONG FlipMpoNoPlane;     // no enabled plane: nothing to show
     ULONG FlipMpoLastPlanes;  // PlaneCount of the last one
+    // Version 15 (section 9.21.95 W-2a): stage 1 descriptors written by UPDATE_PAGE_TABLE
+    ULONG PtTable, PtPage, PtInvalid, PtZero;   // table / page / invalid descriptors, Zero PTEs (zero page)
+    ULONG PtSys, PtAperture, PtVidMem, PtPaBad; // where descriptors point; PtPaBad: no physical address
+    ULONG WalkBadDesc;                          // EpiVaMap met a descriptor that is not 0b11
+    ULONG ZeroPagePaLow, ZeroPagePaHigh;
 } EPI_WDDM_TRACE;
 
 typedef struct _EPI_WDDM EPI_WDDM;
