@@ -1218,8 +1218,11 @@ NTSTATUS APIENTRY EpiWddmCreateAllocation(IN_CONST_HANDLE hAdapter, INOUT_PDXGKA
         info->Flags.Value = 0;
         // ROS: shared allocations (including the primary) are not CPU visible unless they live only in an
         // aperture segment; allocations that are flipped are not cached.
-        info->Flags.CpuVisible = (desc.Flags & (EPI_ALLOC_SHARED | EPI_ALLOC_PRIMARY)) ? 0 : 1;
-        info->Flags.Cached = info->Flags.CpuVisible;
+        // Section 9.21.91: the CPU-emulated UMD writes its presented surfaces with Lock2 and asks for EPI_ALLOC_CPUVIS;
+        // those stay uncached (they are flipped).
+        const BOOLEAN sharedOrPrimary = (desc.Flags & (EPI_ALLOC_SHARED | EPI_ALLOC_PRIMARY)) ? TRUE : FALSE;
+        info->Flags.CpuVisible = (!sharedOrPrimary || (desc.Flags & EPI_ALLOC_CPUVIS)) ? 1 : 0;
+        info->Flags.Cached = sharedOrPrimary ? 0 : 1;
         info->HintedBank.Value = 0;
         info->MaximumRenamingListLength = 0;
         info->pAllocationUsageHint = NULL;

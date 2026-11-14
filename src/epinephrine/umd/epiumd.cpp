@@ -68,7 +68,7 @@ static void EpiLog(_In_z_ _Printf_format_string_ const char* Fmt, ...)
 //   Threading D3D11DDI_THREADING_CAPS.Caps       (default 0)
 //   Pipeline  D3D11DDI_3DPIPELINESUPPORT_CAPS    (default 9_1 to 11_1 = 0x7F)
 //   Versions  0 = WDDM 2.3..2.0, 1.3, 11.1, 11.0; 1 = WDDM 1.3 only (rosumd, default); 2 = 11.1, 11.0;
-//             3 = WDDM 2.0 only
+//             3 = WDDM 2.0 only (the CPU-emulated device of section 9.21.91, epiumd_dev20.inc)
 // v105 (9.21.88): the runtime calls CalcPrivateDeviceSize / CreateDevice only when Shader has bit 0x2
 // (D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X); W-1c-2 starts on the WDDM 1.3 DDI.
 struct EPI_UMD_CFG
@@ -117,14 +117,16 @@ template <int T, int I> static UINT_PTR APIENTRY EpiStub() { return EpiStubHit(T
 
 static_assert(sizeof(D3DWDDM1_3DDI_DEVICEFUNCS) == EPI_DEV_SLOTS * sizeof(void*), "WDDM 1.3 device table");
 static_assert(sizeof(DXGI1_3_DDI_BASE_FUNCTIONS) == EPI_DXGI_SLOTS * sizeof(void*), "DXGI 1.3 table");
+static_assert(sizeof(D3DWDDM2_0DDI_DEVICEFUNCS) == EPI_DEV20_SLOTS * sizeof(void*), "WDDM 2.0 device table");
+static_assert(sizeof(DXGI1_4_DDI_BASE_FUNCTIONS) == EPI_DXGI14_SLOTS * sizeof(void*), "DXGI 1.4 table");
 
 static const SIZE_T c_PrivateObjectSize = 256;   // every CalcPrivate*Size answer; the stubs never touch the storage
 
 static UINT_PTR EpiStubHit(int Table, int Index)
 {
-    EPI_STUB_SLOT& s = (Table == 0) ? g_DevSlots[Index] : g_DxgiSlots[Index];
+    EPI_STUB_SLOT& s = c_StubTables[Table][Index];
     const LONG n = InterlockedIncrement(&s.Hits);
-    if (n <= 2) { EpiLog("DDI %s %s #%ld", Table == 0 ? "dev" : "dxgi", s.Name, n); }
+    if (n <= 2) { EpiLog("DDI %s %s #%ld", c_StubTableNames[Table], s.Name, n); }
     return s.ReturnsSize ? c_PrivateObjectSize : 0;
 }
 
@@ -136,8 +138,16 @@ struct EPI_UMD_DEVICE
     const D3DDDI_DEVICECALLBACKS* Kt;
     D3D10DDI_HRTCORELAYER hRtCoreLayer;
     const D3D11DDI_CORELAYER_DEVICECALLBACKS* Um;
+    const D3DWDDM2_0DDI_CORELAYER_DEVICECALLBACKS* Um20;   // WDDM 2.0 interface only (section 9.21.91)
     DXGI_DDI_BASE_CALLBACKS* Dxgi;
+    int DevTable, DxgiTable;                                // stub tables in use (0 / 1 or 2 / 3)
+    HANDLE hContext;                                        // WDDM 2.0: virtual context
+    D3DKMT_HANDLE hPagingQueue, hPagingFence;
+    volatile LONG Resources, Allocations;
 };
+
+// Counts a call of a DDI that is implemented (not a stub) in the hit table of the device's interface.
+#define EPI_HIT(hDevice, Name)                                                                                       do {                                                                                                                 const EPI_UMD_DEVICE* d_ = static_cast<const EPI_UMD_DEVICE*>((hDevice).pDrvPrivate);                            InterlockedIncrement((d_ != NULL && d_->DevTable == 2) ? &g_Dev20Slots[EpiDev20_##Name].Hits                                                                            : &g_DevSlots[EpiDev_##Name].Hits);                   } while (0)
 
 static void EpiLogHits(const char* Tag, EPI_STUB_SLOT* Slots, int Count)
 {
@@ -159,23 +169,21 @@ static void EpiLogHits(const char* Tag, EPI_STUB_SLOT* Slots, int Count)
 // Answers taken from rosumd (RosUmdDevice::CheckFormatSupport / CheckCounterInfo / CheckMultisampleQualityLevels).
 static void APIENTRY EpiCheckFormatSupport(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT* pSupport)
 {
-    UNREFERENCED_PARAMETER(hDevice);
     UNREFERENCED_PARAMETER(Format);
     *pSupport = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE | D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET |
                 D3D10_DDI_FORMAT_SUPPORT_BLENDABLE | D3D11_1DDI_FORMAT_SUPPORT_VERTEX_BUFFER |
                 D3D11_1DDI_FORMAT_SUPPORT_UAV_WRITES | D3D11_1DDI_FORMAT_SUPPORT_SHADER_GATHER;
-    InterlockedIncrement(&g_DevSlots[EpiDev_CheckFormatSupport].Hits);
+    EPI_HIT(hDevice, CheckFormatSupport);
 }
 
 static void APIENTRY EpiCheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT SampleCount,
                                                       UINT Flags, UINT* pNumQualityLevels)
 {
-    UNREFERENCED_PARAMETER(hDevice);
     UNREFERENCED_PARAMETER(Format);
     UNREFERENCED_PARAMETER(SampleCount);
     UNREFERENCED_PARAMETER(Flags);
     *pNumQualityLevels = 0;
-    InterlockedIncrement(&g_DevSlots[EpiDev_CheckMultisampleQualityLevels].Hits);
+    EPI_HIT(hDevice, CheckMultisampleQualityLevels);
 }
 
 static void APIENTRY EpiCheckCounterInfo(D3D10DDI_HDEVICE hDevice, D3D10DDI_COUNTER_INFO* pInfo)
@@ -197,14 +205,20 @@ static void APIENTRY EpiCheckDirectFlipSupport(D3D10DDI_HDEVICE hDevice, D3D10DD
     EpiLog("DDI dev CheckDirectFlipSupport -> FALSE");
 }
 
+static void EpiDestroyContext20(EPI_UMD_DEVICE* d);
+
 static void APIENTRY EpiDestroyDevice(D3D10DDI_HDEVICE hDevice)
 {
     EPI_UMD_DEVICE* d = static_cast<EPI_UMD_DEVICE*>(hDevice.pDrvPrivate);
-    EpiLog("DestroyDevice magic=0x%08X", d != NULL ? d->Magic : 0);
-    EpiLogHits("dev", g_DevSlots, EPI_DEV_SLOTS);
-    EpiLogHits("dxgi", g_DxgiSlots, EPI_DXGI_SLOTS);
-    if (d != NULL) { d->Magic = 0; }
+    if (d == NULL) { return; }
+    EpiLog("DestroyDevice magic=0x%08X resources %ld allocations %ld", d->Magic, d->Resources, d->Allocations);
+    EpiLogHits(c_StubTableNames[d->DevTable], c_StubTables[d->DevTable], c_StubTableSlots[d->DevTable]);
+    EpiLogHits(c_StubTableNames[d->DxgiTable], c_StubTables[d->DxgiTable], c_StubTableSlots[d->DxgiTable]);
+    if (d->DevTable == 2) { EpiDestroyContext20(d); }
+    d->Magic = 0;
 }
+
+#include "epiumd_dev20.inc"
 
 static SIZE_T APIENTRY EpiCalcPrivateDeviceSize(D3D10DDI_HADAPTER hAdapter, const D3D10DDIARG_CALCPRIVATEDEVICESIZE* p)
 {
@@ -216,10 +230,12 @@ static SIZE_T APIENTRY EpiCalcPrivateDeviceSize(D3D10DDI_HADAPTER hAdapter, cons
 
 static HRESULT APIENTRY EpiCreateDevice(D3D10DDI_HADAPTER hAdapter, D3D10DDIARG_CREATEDEVICE* p)
 {
-    if (p->Interface != D3DWDDM1_3_DDI_INTERFACE_VERSION)
+    const BOOL wddm20 = (p->Interface == D3DWDDM2_0_DDI_INTERFACE_VERSION) ? TRUE : FALSE;
+    if (p->Interface != D3DWDDM1_3_DDI_INTERFACE_VERSION && !wddm20)
     {
-        // Only the WDDM 1.3 table is filled (umd.cfg Versions other than 1 can make the runtime pick another).
-        EpiLog("CreateDevice Interface=0x%08X Version=0x%08X -> E_NOTIMPL (only WDDM 1.3)", p->Interface, p->Version);
+        // WDDM 1.3 (stub device, 9.21.89) and WDDM 2.0 (CPU-emulated device, 9.21.91) only; umd.cfg Versions 0 / 2
+        // can make the runtime pick another one.
+        EpiLog("CreateDevice Interface=0x%08X Version=0x%08X -> E_NOTIMPL (only WDDM 1.3 / 2.0)", p->Interface, p->Version);
         return E_NOTIMPL;
     }
     EPI_UMD_DEVICE* d = static_cast<EPI_UMD_DEVICE*>(p->hDrvDevice.pDrvPrivate);
@@ -231,6 +247,20 @@ static HRESULT APIENTRY EpiCreateDevice(D3D10DDI_HADAPTER hAdapter, D3D10DDIARG_
     d->hRtCoreLayer = p->hRTCoreLayer;
     d->Um = p->p11UMCallbacks;
     d->Dxgi = p->DXGIBaseDDI.pDXGIBaseCallbacks;
+    if (wddm20)
+    {
+        d->Um20 = p->pWDDM2_0UMCallbacks;
+        d->DevTable = 2;
+        d->DxgiTable = 3;
+        EpiFillDevice20(p->pWDDM2_0DeviceFuncs);
+        EpiFillDxgi14(p->DXGIBaseDDI.pDXGIDDIBaseFunctions5);
+        EpiCreateContext20(d);
+        EpiLog("CreateDevice Interface=0x%08X Version=0x%08X Flags=0x%08X -> S_OK (WDDM 2.0 CPU device, %d + %d DDIs)",
+               p->Interface, p->Version, *reinterpret_cast<const UINT*>(&p->Flags), EPI_DEV20_SLOTS, EPI_DXGI14_SLOTS);
+        return S_OK;
+    }
+    d->DevTable = 0;
+    d->DxgiTable = 1;
 
     memcpy(p->pWDDM1_3DeviceFuncs, c_DevStubs, sizeof(c_DevStubs));
     D3DWDDM1_3DDI_DEVICEFUNCS* f = p->pWDDM1_3DeviceFuncs;

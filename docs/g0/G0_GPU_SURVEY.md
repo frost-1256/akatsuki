@@ -7257,6 +7257,53 @@ WDDM 2.0 virtual mode について調べたこと（MS Learn「GPU virtual memor
   - pfnAllocateCb の D3DDDI_ALLOCATIONINFO2（Primary、VidPnSourceId）。private data に EPI_ALLOC_DESC を入れる。KMD の制限は SizeBytes が 32 MB 以下、shared / primary では CpuVisible = 0。
   - Map は pfnLock2Cb / pfnUnlock2Cb、Present は DXGI の pfnPresentCb に hContext を付ける。
 
+#### 9.21.91 v109：W-1c-2 段 B、WDDM 2.0 DDI の CPU device（机上のみ、未実機）
+
+9.21.90 の結論どおり、UMD に D3DWDDM2_0 の device を足した。umd.cfg の Versions=3 で使う。既定は Versions=1 のままなので、何もしなければ v106 の stub device と同じ動きになる。
+
+generator（tools/gen_umd_stubs.py）：
+
+- 表を 4 つにした：WDDM 1.3（164）、DXGI 1.3（18）、WDDM 2.0（168）、DXGI 1.4（21）。
+- D3DWDDM2_0DDI_DEVICEFUNCS は、d3d10umddi.h の中で D3D11DDI_MINOR_HEADER_VERSION ごとに 3 回定義されている（< 6、< 9、それ以外）。今のヘッダーで有効な最後の定義を使う。最初の定義（175 slot）を使うと static_assert で止まる。
+
+UMD の WDDM 2.0 device（src/epinephrine/umd/epiumd_dev20.inc）：
+
+- GPU はまだ使わない。resource の中身はすべて CPU から見えるメモリに置き、Clear / Copy / CopyRegion / UpdateSubresourceUP / Map を CPU で行う。
+- 表示または共有に使う resource（BIND_PRESENT、pPrimaryDesc、MISC_SHARED）は KMD の allocation にする：
+  - pfnAllocateCb に D3DDDI_ALLOCATIONINFO2 を渡す。中身は EPI_ALLOC_DESC で、Primary と VidPnSourceId も付ける。
+  - resource の private data は EPI_UMD_SHARED_DESC で、OpenResource のときに読む。
+  - MakeResident してから、paging fence を CPU で待つ。
+  - Lock2 で map し、resource が生きている間は map したままにする。
+- それ以外の resource は HeapAlloc に置く。
+- CreateDevice で pfnCreateContextVirtualCb（node 0、3D）と pfnCreatePagingQueueCb を呼ぶ。DestroyDevice で壊す。
+- DXGI：
+  - Present / Present1 は、pfnPresentCb に hSrcAllocation / hDstAllocation / hContext / pDXGIContext を渡す。
+  - RotateResourceIdentities は、中身（メモリ、hAlloc、hKMResource）を rosumd と同じ向きに回す。
+- Draw と shader は、記録だけの stub のまま（W-6）。
+- 1.3 の device（Versions=1）は v106 のまま。
+
+KMD（v109）：
+
+- EPI_ALLOC_CPUVIS（0x10）を足した。UMD がこれを立てると、shared / primary の allocation も CpuVisible になる。flip するので Cached にはしない。
+- vidmem segment はもともと CpuVisible なので、Lock2 で CPU から書ける。flip されると、KMD の scanout がその vidmem を UEFI framebuffer に写す（9.21.78）。
+
+epiprobe：
+
+- D3D11CreateDevice の最初の成功の後に、次の確認を足した：
+  - default の texture と shared の texture（64×32 BGRA）を Clear して、staging に Copy し、Map して画素を読む。
+  - 最後の画素を UpdateSubresource で書き換えて、もう一度読む。
+  - dynamic buffer を WRITE_DISCARD で Map して書き、staging に Copy して読む。
+- 結果は "D3D11 res <名前> ok|FAIL" の形で出る（run_etw の probe filter に入る）。
+
+v109 は build、sign、desk test まで通した。DriverVer は 20.0.2.109。実機ではまだ動かしていない。v108 で pnputil が止まった原因を先に読む（run_w1 -Action check で WddmTrace を見る）。
+
+試験の手順（電話が Windows で起きてから）：
+
+1. run_w1 -Action check で、v108 が止まったときの trace を読む。
+2. v109 を deploy する。
+3. 1 回目は Versions=1 のまま run_w1 on と epiprobe を回し、v108 の停止が直ったかを見る（-Watchdog 240 付き）。
+4. 2 回目は bisect_umd で Versions=3 にして、epiprobe の "D3D11 res" の行と umd.log の AllocateCb / Lock2 / CreateContextVirtual を見る。
+
 ## 参照
 
 - 本家 Linux（master）：`drivers/gpu/drm/msm/adreno/{a6xx_gmu.c, a6xx_gmu.xml, a6xx_gpu.c, a6xx_hfi.c, a6xx_hfi.h, a6xx_catalog.c, adreno_gpu.c}`、`drivers/iommu/arm/arm-smmu/{arm-smmu.h, arm-smmu.c}`、`drivers/iommu/io-pgtable-arm.c`、`drivers/clk/qcom/{gpucc-sc7280.c, gcc-sc7280.c}`、`arch/arm64/boot/dts/qcom/{kodiak.dtsi, sm7325-nothing-spacewar.dts}`

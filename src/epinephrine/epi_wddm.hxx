@@ -47,6 +47,7 @@
 #define EPI_ALLOC_SHADOW    0x2
 #define EPI_ALLOC_STAGING   0x4
 #define EPI_ALLOC_SHARED    0x8
+#define EPI_ALLOC_CPUVIS    0x10          // UMD (section 9.21.91): CPU visible even if shared / primary (CPU-emulated UMD)
 typedef struct _EPI_ALLOC_DESC
 {
     ULONG          Magic;
