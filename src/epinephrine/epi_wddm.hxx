@@ -159,6 +159,14 @@ typedef struct _EPI_WDDM_TRACE
     ULONG ApFill, ApXfer;     // paging FILL / TRANSFER with an aperture side
     ULONG ApScan, ApScanFail; // scanout from an aperture primary: copied / map failed
     ULONG WatchWrites;
+    // Version 13
+    ULONG PresentNoDma;       // section 9.21.94: presents on virtual contexts come without a DMA buffer
+    ULONG PresentLastDmaSize;
+    // Version 14 (section 9.21.94): dxgkrnl flips through the multiplane overlay DDIs at DIRQL. A NULL entry there
+    // was the DRIVER_IRQL_NOT_LESS_OR_EQUAL (0xD1, execute address 0 at IRQL 0xB).
+    ULONG FlipMpo, FlipMpo2;  // flips that came through ...WithMultiPlaneOverlay / ...WithMultiPlaneOverlay2
+    ULONG FlipMpoNoPlane;     // no enabled plane: nothing to show
+    ULONG FlipMpoLastPlanes;  // PlaneCount of the last one
 } EPI_WDDM_TRACE;
 
 typedef struct _EPI_WDDM EPI_WDDM;

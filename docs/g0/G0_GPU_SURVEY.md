@@ -7378,6 +7378,53 @@ v116 の結果：
 
 CLOCK_WATCHDOG_TIMEOUT（0x101）が 2 回出た。どちらも電話の再起動の途中で、WDDM の動作中ではなかった（持病）。
 
+#### 9.21.94 v117〜v122：DMA のない Present、Present1 の surface、VSync 割り込みの停止、0xD1 の原因（MPO の DDI）、時計の矩形のノイズ
+
+v117（KMD）：
+
+- GpuMmu の virtual context に来る Present は、DmaSize 0 で DMA buffer もない。v116 ではそこで STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER を返し、DWM の flip の Present が E_FAIL になっていた。
+- いまは DMA buffer がなければ何も書かずに STATUS_SUCCESS を返す。trace version 13 で PresentNoDma と PresentLastDmaSize を数える。
+- 結果：DWM のスワップチェーンは 1 つで安定し、Present 12 回すべて S_OK、Flips 14、ScanCopies 14。
+- v116 で見えた PRESENT_STATS_DWM2 の DEVICE_REMOVED は、DOD から WDDM への adapter の入れ替え（DdiRemoveDevice と DdiStartDevice の間）で出るだけで、問題ではなかった。
+
+v118 / v120（UMD）：
+
+- LogonUI の Present1 は SurfacesToPresent 2 で来る。v117 では surface ごとに PresentCb を呼んでいたため、2 回目を kernel が 0xC0000001 で断り、D3D11 は "Removing device due to driver error"（0x887A0020）で device を作り直し続けた。
+- DXGIDDICB_PRESENT が取る source allocation は 1 つなので、v120 では最初の surface だけを present する。v121 の実機で、"Removing device" が 0 回になったことを確かめた。
+
+v119 / v120（KMD、MDSS INTF の VSync 割り込み）：
+
+- EpiVsyncStart は、boot 時の INTR_EN を BootIntrEn に保存し、frame の割り込みを止めてから INTR_CLEAR を書く。
+- ISR は、HwArmed が 0 のときに来た frame の割り込みを StrayFrames として数え、止める。
+- adapter が D0 を離れるとき、EpiVsyncPowerDown で割り込みを止める。
+- この変更では、電話の再起動のときの DRIVER_IRQL_NOT_LESS_OR_EQUAL（0xD1）は止まらなかった。
+
+0xD1 の原因（minidump の解析。kd は使っていない）：
+
+- bugcheck の引数は 0、0xB、8、0。IRQL 0xB で、アドレス 0 を実行した。
+- 呼び出しの流れ：dxgmms2+0x8DF0 → KeSynchronizeExecution → dxgmms2+0x39070 → dxgkrnl+0x4D9D8 の DDI 呼び出し → NULL。
+- dxgkrnl+0x4D9D8 は `[adapter+0x360]` の DDI を、MiniportDeviceContext（`[adapter+0x118]`）と引数で呼ぶ。この関数は WdLog に DDI の番号 0x1400 を渡す。
+- dxgkrnl の中にある、DDI の番号から名前への switch（0x1C02EA838、番号 0x1389〜0x1429、名前は 0x1E6000 付近の UTF-16 文字列）で、0x1400 は DdiSetVidPnSourceAddressWithMultiPlaneOverlay だった。
+- 同じ表で調べた DIRQL の呼び出しは、次のとおり：
+  - SubmitCommand 0x208、PreemptCommand 0x210、QueryCurrentFence 0x258、SetVidPnSourceAddress 0x278
+  - ResetEngine 0x330、SetVidPnSourceAddressWithMultiPlaneOverlay 0x360、…Overlay2 0x3E0
+  - CancelQueuedFlips 0x588、SetInterruptTargetPresentId 0x590、UpdateFlipQueueLog 0x580
+- adapter の中の DDI 表の並びは DRIVER_INITIALIZATION_DATA の並びと一致しない。そのため、ずらし幅で名前を当てる方法は使えない。
+- v121：DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay と …Overlay2 を登録した。有効な plane のうち LayerIndex が最も小さいものを、SetVidPnSourceAddress と同じ flip の処理（EpiWddmFlipTo）に渡す。trace version 14 で FlipMpo、FlipMpo2、FlipMpoNoPlane、FlipMpoLastPlanes を数える。
+- v121 と v122 の実機では、どちらも 0xD1 は出ず、再起動も通った。ただし MPO の DDI はどちらも呼ばれていない（FlipMpo 0）。この 2 回では、0xD1 の再現条件そのものを確かめられていない。
+
+時計の矩形のノイズ（v121）：
+
+- ロック画面で、時計の位置だけにノイズが出て、ほかは黒かった。
+- v122 の UMD は、Copy、CopyRegion、UpdateSubresourceUP、ClearRtv を、resource の番号（C は作ったもの、O は開いたもの）付きで記録する。
+- DWM の Present1 は dirty rect 2 つ、(345,407)〜(735,623) と (944,2337)〜(974,2359) で来た。DXGI のランタイムは、その外側を前のバッファ（C19）から新しいバッファ（C20）に CopyRegion 7 回で写した。
+- dirty rect の中は、DWM が Draw で描く場所である。CPU device は Draw を実行しないので、そこには video memory に前から残っていた中身が見えていた。
+- v122 は、KMD の allocation を Lock2 した直後に 0 で埋める。描かれていない場所は黒になる。
+- 表示の経路（DWM → flip → scanout → パネル）は最後までつながった。残りは描画（Draw）である。
+
+次（ユーザーの決定、2026-11-15）：Draw は CPU で実装しない。目標 B の本来の道（W-2 以降、Turnip で GPU に描かせる）に進む。
+
+
 ## 参照
 
 - 本家 Linux（master）：`drivers/gpu/drm/msm/adreno/{a6xx_gmu.c, a6xx_gmu.xml, a6xx_gpu.c, a6xx_hfi.c, a6xx_hfi.h, a6xx_catalog.c, adreno_gpu.c}`、`drivers/iommu/arm/arm-smmu/{arm-smmu.h, arm-smmu.c}`、`drivers/iommu/io-pgtable-arm.c`、`drivers/clk/qcom/{gpucc-sc7280.c, gcc-sc7280.c}`、`arch/arm64/boot/dts/qcom/{kodiak.dtsi, sm7325-nothing-spacewar.dts}`

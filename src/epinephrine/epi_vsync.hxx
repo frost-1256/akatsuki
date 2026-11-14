@@ -60,6 +60,9 @@ typedef struct _EPI_VSYNC
     ULONGLONG                StormWindow;   // interrupt time (100 ns) of the current 1 s window
     ULONG                    StormCount;
     BOOLEAN                  FastPoll;      // timer currently at EPI_VSYNC_POLL_100NS
+    volatile LONG            StrayFrames;   // section 9.21.94: frame interrupts while not armed (left enabled by a
+                                            // previous boot or start), disabled and claimed by the ISR
+    ULONG                    BootIntrEn;    // INTF INTR_EN found at start (before it is cleared)
 } EPI_VSYNC;
 
 // Driver-wide switch, read in DriverEntry from the service key (Services\Epinephrine\EpiSoftVsync, DWORD,
@@ -103,3 +106,7 @@ _IRQL_requires_max_(DISPATCH_LEVEL) NTSTATUS EpiVsyncScanLine(_In_ const EPI_VSY
 
 // DxgkDdiInterruptRoutine body (DIRQL). Returns TRUE only for the INTF1 frame interrupt.
 BOOLEAN EpiVsyncIsr(_Inout_ EPI_VSYNC* pV);
+
+// Section 9.21.94: adapter leaves D0 (shutdown, restart, sleep). StopDevice is not called on a restart, so the INTF1
+// frame interrupt would stay enabled into the next boot. ControlInterrupt arms it again after D0.
+_IRQL_requires_max_(DISPATCH_LEVEL) VOID EpiVsyncPowerDown(_Inout_ EPI_VSYNC* pV);

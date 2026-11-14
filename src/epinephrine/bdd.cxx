@@ -289,6 +289,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetPowerState(_In_  ULONG              HardwareUi
     if (HardwareUid == DISPLAY_ADAPTER_HW_ID)
     {
         if (DevicePowerState != PowerDeviceD0) { EpiGpuSessionStop(2); } // P-1: no GPU session across D3
+        if (DevicePowerState != PowerDeviceD0) { EpiVsyncPowerDown(&m_Vsync); }   // section 9.21.94
         if (DevicePowerState == PowerDeviceD0)
         {
 

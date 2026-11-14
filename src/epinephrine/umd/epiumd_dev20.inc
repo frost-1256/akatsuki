@@ -60,8 +60,15 @@ struct EPI_UMD_RESOURCE
     UINT BlockW, BlockBytes;    // texels per block side (1 or 4), bytes per block
     SIZE_T SliceBytes;          // one array slice, all mips
     BOOL Primary, Opened;
+    LONG Id;                    // section 9.21.94: names the resource in the copy log (C = created, O = opened)
     EPI_UMD_BODY B;
 };
+
+// Section 9.21.94: the first copies of each kind, to see which operation puts what on the screen.
+static volatile LONG g_EpiCopyLogs;
+static volatile LONG g_EpiOpenIds;
+static BOOL EpiCopyLogOn() { return InterlockedIncrement(&g_EpiCopyLogs) <= 160; }
+static char EpiResKind(const EPI_UMD_RESOURCE* r) { return r->Opened ? 'O' : 'C'; }
 
 struct EPI_UMD_RTV
 {
@@ -238,6 +245,9 @@ static HRESULT EpiAllocate(EPI_UMD_DEVICE* d, EPI_UMD_RESOURCE* r, const DXGI_DD
     r->B.Data = static_cast<BYTE*>(lk.pData);
     r->B.Bytes = Bytes;
     r->B.Heap = FALSE;
+    // Section 9.21.94: video memory comes back with old contents. Nothing draws yet (no Draw on the CPU device), so
+    // start from zero: what is not written shows black instead of noise.
+    if (r->B.Data != NULL) { memset(r->B.Data, 0, Bytes); }
     return S_OK;
 }
 
@@ -314,6 +324,7 @@ static void APIENTRY EpiCreateResource(D3D10DDI_HDEVICE hDevice, const D3D11DDIA
         if (r->B.Data == NULL) { hr = E_OUTOFMEMORY; }
     }
     const LONG n = InterlockedIncrement(&d->Resources);
+    r->Id = n;
     if (n <= 24 || kmd || FAILED(hr))
     {
         EpiLog("CreateResource #%ld dim %u %ux%ux%u mips %u array %u fmt %u bind 0x%X misc 0x%X usage %u map 0x%X "
@@ -356,6 +367,7 @@ static void APIENTRY EpiOpenResource(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG
     RtlZeroMemory(r, sizeof(*r));
     r->hRt = hRtResource;
     r->Opened = TRUE;
+    r->Id = InterlockedIncrement(&g_EpiOpenIds);
     r->MipLevels = 1;
     r->ArraySize = 1;
     const EPI_UMD_SHARED_DESC* sd = static_cast<const EPI_UMD_SHARED_DESC*>(o->pPrivateDriverData);
@@ -365,8 +377,8 @@ static void APIENTRY EpiOpenResource(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG
     {
         // Not created by this UMD (for example a GDI / DWM standard allocation, EPI_RES_DESC is 4 bytes): the
         // handle is kept for Present, but there is no CPU view.
-        EpiLog("OpenResource allocations %u priv %u hAlloc 0x%X: not an Epinephrine UMD resource", o->NumAllocations,
-               o->PrivateDriverDataSize, r->B.hAlloc);
+        EpiLog("OpenResource O%ld allocations %u priv %u hAlloc 0x%X: not an Epinephrine UMD resource", r->Id,
+               o->NumAllocations, o->PrivateDriverDataSize, r->B.hAlloc);
         r->Magic = EPI_UMD_RES_MAGIC;
         return;
     }
@@ -388,8 +400,8 @@ static void APIENTRY EpiOpenResource(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG
     lk.hAllocation = r->B.hAlloc;
     const HRESULT hr = d->Kt->pfnLock2Cb(d->hRtDevice.handle, &lk);
     if (SUCCEEDED(hr)) { r->B.Data = static_cast<BYTE*>(lk.pData); }
-    EpiLog("OpenResource hAlloc 0x%X %ux%u fmt %u resident 0x%08X lock 0x%08X", r->B.hAlloc, r->Width, r->Height,
-           (UINT)r->Format, (UINT)hrRes, (UINT)hr);
+    EpiLog("OpenResource O%ld hAlloc 0x%X %ux%u fmt %u resident 0x%08X lock 0x%08X", r->Id, r->B.hAlloc, r->Width,
+           r->Height, (UINT)r->Format, (UINT)hrRes, (UINT)hr);
     r->Magic = EPI_UMD_RES_MAGIC;
 }
 
@@ -444,6 +456,11 @@ static void APIENTRY EpiResourceCopy(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURC
     UNREFERENCED_PARAMETER(hDevice);
     EPI_UMD_RESOURCE* dst = EpiRes(hDst);
     EPI_UMD_RESOURCE* src = EpiRes(hSrc);
+    if (dst != NULL && src != NULL && EpiCopyLogOn())
+    {
+        EpiLog("Copy %c%ld <- %c%ld %ux%u data %p <- %p", EpiResKind(dst), dst->Id, EpiResKind(src), src->Id, dst->Width,
+               dst->Height, dst->B.Data, src->B.Data);
+    }
     if (dst == NULL || src == NULL || dst->B.Data == NULL || src->B.Data == NULL) { return; }
     memcpy(dst->B.Data, src->B.Data, dst->B.Bytes < src->B.Bytes ? dst->B.Bytes : src->B.Bytes);
 }
@@ -461,6 +478,13 @@ static void APIENTRY EpiResourceCopyRegion(D3D10DDI_HDEVICE hDevice, D3D10DDI_HR
     if (dst == NULL || src == NULL || !EpiSub(dst, DstSub, &dOff, &dMip) || !EpiSub(src, SrcSub, &sOff, &sMip)) { return; }
     const UINT bw = src->BlockW, bb = src->BlockBytes;
     const D3D10_DDI_BOX box = EpiFullBox(src, sMip, pBox);
+    if (EpiCopyLogOn())
+    {
+        EpiLog("CopyRegion %c%ld sub %u at %u,%u <- %c%ld sub %u box %d,%d-%d,%d data %p <- %p", EpiResKind(dst), dst->Id,
+               DstSub, DstX, DstY, EpiResKind(src), src->Id, SrcSub, box.left, box.top, box.right, box.bottom,
+               dst->B.Data, src->B.Data);
+    }
+    if (dst->B.Data == NULL || src->B.Data == NULL) { return; }
     if (box.right <= box.left || box.bottom <= box.top || box.back <= box.front) { return; }
     const UINT sPitch = EpiRowPitch(src, sMip), dPitch = EpiRowPitch(dst, dMip);
     const SIZE_T sSlice = (SIZE_T)sPitch * EpiRows(src, sMip), dSlice = (SIZE_T)dPitch * EpiRows(dst, dMip);
@@ -484,6 +508,12 @@ static void APIENTRY EpiResourceUpdateSubresourceUP(D3D10DDI_HDEVICE hDevice, D3
     if (r == NULL || pSys == NULL || !EpiSub(r, DstSub, &off, &mip)) { return; }
     const UINT bw = r->BlockW, bb = r->BlockBytes;
     const D3D10_DDI_BOX box = EpiFullBox(r, mip, pBox);
+    if (r->Dim != D3D10DDIRESOURCE_BUFFER && EpiCopyLogOn())
+    {
+        EpiLog("UpdateSubresourceUP %c%ld %ux%u sub %u box %d,%d-%d,%d pitch %u data %p", EpiResKind(r), r->Id, r->Width,
+               r->Height, DstSub, box.left, box.top, box.right, box.bottom, RowPitch, r->B.Data);
+    }
+    if (r->B.Data == NULL) { return; }
     if (box.right <= box.left || box.bottom <= box.top || box.back <= box.front) { return; }
     const UINT pitch = EpiRowPitch(r, mip);
     const SIZE_T slice = (SIZE_T)pitch * EpiRows(r, mip);
@@ -577,6 +607,12 @@ static void APIENTRY EpiClearRtv(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRENDERTARGE
     const EPI_UMD_RTV* v = static_cast<const EPI_UMD_RTV*>(hView.pDrvPrivate);
     if (v == NULL || v->Magic != EPI_UMD_RTV_MAGIC || v->Res == NULL || v->Res->Magic != EPI_UMD_RES_MAGIC) { return; }
     EPI_UMD_RESOURCE* r = v->Res;
+    if (EpiCopyLogOn())
+    {
+        EpiLog("ClearRtv %c%ld %ux%u fmt %u color %.2f %.2f %.2f %.2f data %p", EpiResKind(r), r->Id, r->Width, r->Height,
+               (UINT)v->Format, Color[0], Color[1], Color[2], Color[3], r->B.Data);
+    }
+    if (r->B.Data == NULL) { return; }
     BYTE texel[16];
     UINT size = 0;
     if (!EpiPackColor(v->Format, Color, texel, &size) || size != r->BlockBytes || r->BlockW != 1)
@@ -630,23 +666,39 @@ static HRESULT EpiPresentOne(EPI_UMD_DEVICE* d, EPI_UMD_RESOURCE* Src, DXGI_DDI_
     const HRESULT hr = d->Dxgi->pfnPresentCb(d->hRtDevice.handle, &a);
     if (n <= 16 || FAILED(hr))
     {
-        EpiLog("Present #%ld flags 0x%X src 0x%X (primary %d) dst 0x%X -> 0x%08X", n, Flags.Value, a.hSrcAllocation,
-               Src->Primary, a.hDstAllocation, (UINT)hr);
+        EpiLog("Present #%ld flags 0x%X src %c%ld 0x%X (primary %d) dst 0x%X -> 0x%08X", n, Flags.Value, EpiResKind(Src),
+               Src->Id, a.hSrcAllocation, Src->Primary, a.hDstAllocation, (UINT)hr);
     }
     return hr;
 }
 
 static HRESULT APIENTRY EpiDxgiPresent(DXGI_DDI_ARG_PRESENT* p)
 {
+    static volatile LONG s_N;
+    if (InterlockedIncrement(&s_N) <= 64)
+    {   // Section 9.21.94: which DDI the LogonUI double presents come from
+        EpiLog("DXGI Present src %p dst %p flags 0x%X interval %u", (void*)p->hSurfaceToPresent, (void*)p->hDstResource,
+               p->Flags.Value, (UINT)p->FlipInterval);
+    }
     return EpiPresentOne(EpiDevX(p->hDevice), EpiResX(p->hSurfaceToPresent), p->hDstResource, p->pDXGIContext, p->Flags);
 }
 
 static HRESULT APIENTRY EpiDxgiPresent1(DXGI_DDI_ARG_PRESENT1* p)
 {
     EPI_UMD_DEVICE* d = EpiDevX(p->hDevice);
-    for (UINT i = 0; i < p->SurfacesToPresent; ++i)
+    static volatile LONG s_N;
+    if (InterlockedIncrement(&s_N) <= 64)
     {
-        const HRESULT hr = EpiPresentOne(d, EpiResX(p->phSurfacesToPresent[i].hSurface), p->hDstResource,
+        EpiLog("DXGI Present1 surfaces %u src0 %p dst %p flags 0x%X interval %u dirty %u", p->SurfacesToPresent,
+               p->SurfacesToPresent ? (void*)p->phSurfacesToPresent[0].hSurface : NULL, (void*)p->hDstResource, p->Flags.Value,
+               (UINT)p->FlipInterval, p->DirtyRects);
+    }
+    // Section 9.21.94: DXGIDDICB_PRESENT takes one source allocation (more only through the LDA broadcast fields).
+    // v118: LogonUI sends SurfacesToPresent 2; presenting each with its own PresentCb made the kernel refuse the
+    // second (0xC0000001) and D3D11 removed the device. Only the first surface is presented.
+    if (p->SurfacesToPresent > 0)
+    {
+        const HRESULT hr = EpiPresentOne(d, EpiResX(p->phSurfacesToPresent[0].hSurface), p->hDstResource,
                                          p->pDXGIContext, p->Flags);
         if (FAILED(hr)) { return hr; }
     }
@@ -674,6 +726,12 @@ static HRESULT APIENTRY EpiDxgiSetDisplayMode(DXGI_DDI_ARG_SETDISPLAYMODE* p)
 // the KMD handles the same way).
 static HRESULT APIENTRY EpiDxgiRotate(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES* p)
 {
+    static volatile LONG s_N;
+    if (InterlockedIncrement(&s_N) <= 64)
+    {
+        EpiLog("DXGI Rotate %u: %p %p", p->Resources, p->Resources > 0 ? (void*)p->pResources[0] : NULL,
+               p->Resources > 1 ? (void*)p->pResources[1] : NULL);
+    }
     if (p->Resources < 2) { return S_OK; }
     for (UINT i = 0; i < p->Resources; ++i)
     {

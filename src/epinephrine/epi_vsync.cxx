@@ -152,9 +152,18 @@ static VOID EpiHwDisarm(_Inout_ EPI_VSYNC* v, LONG Reason)
 BOOLEAN EpiVsyncIsr(_Inout_ EPI_VSYNC* v)
 {
     InterlockedIncrement(&v->IsrCalls);
-    if (v->Intf == NULL || !v->HwArmed) { return FALSE; }
+    if (v->Intf == NULL) { return FALSE; }
     const ULONG st = EpiRd(v->Intf, EPI_INTF_INTR_STATUS);
     if ((st & EPI_INTF_INTR_FRAME) == 0) { return FALSE; }
+    if (!v->HwArmed)
+    {
+        // Section 9.21.94: an enabled frame interrupt nobody armed (a level interrupt that is never cleared keeps
+        // the CPU in interrupt dispatch: CLOCK_WATCHDOG_TIMEOUT). Disable and clear it, and claim it.
+        if ((EpiRd(v->Intf, EPI_INTF_INTR_EN) & EPI_INTF_INTR_FRAME) == 0) { return FALSE; }
+        EpiHwDisarmLocked(v);
+        InterlockedIncrement(&v->StrayFrames);
+        return TRUE;
+    }
     v->LastTop = EpiRd(v->Mdss, EPI_MDSS_HW_INTR_STATUS);
     EpiWr(v->Intf, EPI_INTF_INTR_CLEAR, EPI_INTF_INTR_FRAME);
     InterlockedIncrement(&v->IsrFrames);
@@ -204,6 +213,12 @@ static VOID EpiVsyncTimer(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context)
     v->LastFrame = frame;
     BOOLEAN ret = FALSE;
     v->Dxgk->DxgkCbSynchronizeExecution(v->Dxgk->DeviceHandle, EpiVsyncNotifySync, v, 0, &ret);
+}
+
+VOID EpiVsyncPowerDown(_Inout_ EPI_VSYNC* pV)
+{
+    if (pV->Intf == NULL) { return; }
+    EpiHwDisarm(pV, EPI_HWV_OK);
 }
 
 NTSTATUS EpiVsyncControl(_Inout_ EPI_VSYNC* pV, BOOLEAN Enable)
@@ -272,7 +287,8 @@ NTSTATUS EpiVsyncStart(_Out_ EPI_VSYNC* pV, _In_ const EPI_HW_RESOURCES* pRes, _
 
     PHYSICAL_ADDRESS pa;
     pa.QuadPart = pRes->MdpBase.QuadPart + EPI_INTF1_OFF;
-    PVOID intf = MmMapIoSpaceEx(pa, EPI_INTF1_MAP_SIZE, (HwMode ? PAGE_READWRITE : PAGE_READONLY) | PAGE_NOCACHE);
+    // Writable in both modes (section 9.21.94): the frame interrupt enable is cleared below.
+    PVOID intf = MmMapIoSpaceEx(pa, EPI_INTF1_MAP_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
     pa.QuadPart = pRes->MdpBase.QuadPart;
     PVOID mdss = MmMapIoSpaceEx(pa, EPI_MDSS_MAP_SIZE, PAGE_READONLY | PAGE_NOCACHE);
     PEX_TIMER timer = ExAllocateTimer(EpiVsyncTimer, pV, EX_TIMER_HIGH_RESOLUTION);
@@ -285,6 +301,14 @@ NTSTATUS EpiVsyncStart(_Out_ EPI_VSYNC* pV, _In_ const EPI_HW_RESOURCES* pRes, _
     }
     pV->Timer = timer;
     pV->Mdss = static_cast<volatile ULONG*>(mdss);
+    // Section 9.21.94: a restart does not call StopDevice, so the previous boot may have left the frame interrupt
+    // enabled. Clear it before dxgkrnl connects the interrupt (after StartDevice returns).
+    {
+        volatile ULONG* r = static_cast<volatile ULONG*>(intf);
+        pV->BootIntrEn = EpiRd(r, EPI_INTF_INTR_EN);
+        EpiWr(r, EPI_INTF_INTR_EN, pV->BootIntrEn & ~EPI_INTF_INTR_FRAME);
+        EpiWr(r, EPI_INTF_INTR_CLEAR, EPI_INTF_INTR_FRAME);
+    }
     pV->HwMode = HwMode;
     pV->Intf = static_cast<volatile ULONG*>(intf);   // last: the ISR and timer check Intf
     return STATUS_SUCCESS;

@@ -268,6 +268,8 @@ DXGKDDI_RESTARTFROMTIMEOUT             EpiWddmRestartFromTimeout;
 DXGKDDI_ESCAPE                         EpiWddmEscape;
 DXGKDDI_COLLECTDBGINFO                 EpiWddmCollectDbgInfo;
 DXGKDDI_SETVIDPNSOURCEADDRESS          EpiWddmSetVidPnSourceAddress;
+DXGKDDI_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY  EpiWddmSetVidPnSourceAddressMpo;
+DXGKDDI_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY2 EpiWddmSetVidPnSourceAddressMpo2;
 DXGKDDI_SETPALETTE                     EpiWddmSetPalette;
 DXGKDDI_GETNODEMETADATA                EpiWddmGetNodeMetadata;
 DXGKDDI_COMMITVIDPN                    EpiWddmCommitVidPn;
@@ -807,7 +809,7 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW)
     W->Dxgk = Bdd->GetDxgkInterface();
     W->Pdo = Bdd->EpiPdo();
     W->Vsync = Bdd->EpiVsyncMut();
-    W->T.Version = 12;
+    W->T.Version = 14;
     W->T.Mode = g_EpiWddmMode;
     W->Profile = g_EpiWddmProfile;
     W->WddmVersion = EpiWddmVersionFor(W->Profile);
@@ -1651,6 +1653,10 @@ NTSTATUS APIENTRY EpiWddmPresent(IN_CONST_HANDLE hContext, INOUT_PDXGKARG_PRESEN
     // Flips are shown by SetVidPnSourceAddress. Section 9.21.92: dxgkrnl asserts that a present advances
     // pDmaBuffer (v110 ETW "pPresentDdiArg->pDmaBuffer > pDmaBuffer", "DMABufferLength > 0"), so one 8-byte
     // no-op word is written; the CPU engine completes present buffers without work (blt contents: W-5).
+    // Section 9.21.94: DWM's flips on its virtual (GpuMmu) context arrive with no DMA buffer; v116 answered
+    // STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER (0xC01E0001) and every DWM flip failed.
+    InterlockedExchange(&EPI_T(W, PresentLastDmaSize), (LONG)p->DmaSize);
+    if (p->pDmaBuffer == NULL || p->DmaSize == 0) { EPI_COUNT(W, PresentNoDma); return STATUS_SUCCESS; }
     if (p->DmaSize < 8) { return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER; }
     EpiDmaInfo(p->pDmaBufferPrivateData, p->DmaBufferPrivateDataSize, EPI_DMA_PRESENT, p->pDmaBuffer, p->DmaSize);
     *static_cast<ULONGLONG*>(p->pDmaBuffer) = 0;
@@ -2245,28 +2251,70 @@ VOID APIENTRY EpiWddmSetRootPageTable(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKAR
 
 // ---- display DDIs that are new in full mode ----
 
-NTSTATUS APIENTRY EpiWddmSetVidPnSourceAddress(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_SETVIDPNSOURCEADDRESS p)
+// Up to DIRQL: only interlocked writes and KeInsertQueueDpc.
+static VOID EpiWddmFlipTo(EPI_WDDM* W, UINT Source, UINT Segment, PHYSICAL_ADDRESS Address, HANDLE hAllocation)
 {
-    // Up to DIRQL: only interlocked writes and KeInsertQueueDpc.
-    EPI_WDDM* W = EpiW(hAdapter);
-    if (W == NULL) { return STATUS_DEVICE_NOT_READY; }
-    EpiDdi(W, EpiDdiSetVidPnSourceAddress);
-    if (p->VidPnSourceId >= MAX_VIEWS) { return STATUS_INVALID_PARAMETER; }
-    const EPI_ALLOCATION* a = EpiAlloc(p->hAllocation);
+    const EPI_ALLOCATION* a = EpiAlloc(hAllocation);
     if (a == NULL) { EPI_COUNT(W, FlipNoAlloc); }
     InterlockedIncrement(&W->FlipSeq);   // odd: writing
-    W->Flip.Source = p->VidPnSourceId;
-    W->Flip.Segment = p->PrimarySegment;
-    W->Flip.Address = p->PrimaryAddress.QuadPart;
+    W->Flip.Source = Source;
+    W->Flip.Segment = Segment;
+    W->Flip.Address = Address.QuadPart;
     W->Flip.Width = a ? a->Desc.Width : 0;
     W->Flip.Height = a ? a->Desc.Height : 0;
     W->Flip.Pitch = a ? a->Desc.Pitch : 0;
     InterlockedIncrement(&W->FlipSeq);   // even: done
-    InterlockedExchange(&EPI_T(W, LastFlipSeg), (LONG)p->PrimarySegment);
-    InterlockedExchange(&EPI_T(W, LastFlipAddr), (LONG)p->PrimaryAddress.LowPart);
+    InterlockedExchange(&EPI_T(W, LastFlipSeg), (LONG)Segment);
+    InterlockedExchange(&EPI_T(W, LastFlipAddr), (LONG)Address.LowPart);
     EPI_COUNT(W, Flips);
     KeInsertQueueDpc(&W->FlipDpc, NULL, NULL);
+}
+
+NTSTATUS APIENTRY EpiWddmSetVidPnSourceAddress(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_SETVIDPNSOURCEADDRESS p)
+{
+    EPI_WDDM* W = EpiW(hAdapter);
+    if (W == NULL) { return STATUS_DEVICE_NOT_READY; }
+    EpiDdi(W, EpiDdiSetVidPnSourceAddress);
+    if (p->VidPnSourceId >= MAX_VIEWS) { return STATUS_INVALID_PARAMETER; }
+    EpiWddmFlipTo(W, p->VidPnSourceId, p->PrimarySegment, p->PrimaryAddress, p->hAllocation);
     return STATUS_SUCCESS;
+}
+
+// Section 9.21.94: dxgkrnl calls these at DIRQL for flips even though no overlay planes are reported. There is one
+// plane (the primary): show the lowest enabled layer the same way as SetVidPnSourceAddress.
+template <typename PLANE>
+static NTSTATUS EpiWddmFlipPlanes(EPI_WDDM* W, UINT Source, UINT Count, const PLANE* Planes)
+{
+    InterlockedExchange(&EPI_T(W, FlipMpoLastPlanes), (LONG)Count);
+    if (Source >= MAX_VIEWS) { return STATUS_INVALID_PARAMETER; }
+    const PLANE* pick = NULL;
+    for (UINT i = 0; Planes != NULL && i < Count; ++i)
+    {
+        if (Planes[i].Enabled && (pick == NULL || Planes[i].LayerIndex < pick->LayerIndex)) { pick = &Planes[i]; }
+    }
+    if (pick == NULL) { EPI_COUNT(W, FlipMpoNoPlane); return STATUS_SUCCESS; }
+    EpiWddmFlipTo(W, Source, pick->AllocationSegment, pick->AllocationAddress, pick->hAllocation);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY EpiWddmSetVidPnSourceAddressMpo(IN_CONST_HANDLE hAdapter,
+                                                  IN_CONST_PDXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY p)
+{
+    EPI_WDDM* W = EpiW(hAdapter);
+    if (W == NULL) { return STATUS_DEVICE_NOT_READY; }
+    EpiDdi(W, EpiDdiSetVidPnSourceAddress);
+    EPI_COUNT(W, FlipMpo);
+    return EpiWddmFlipPlanes(W, p->VidPnSourceId, p->PlaneCount, p->pPlanes);
+}
+
+NTSTATUS APIENTRY EpiWddmSetVidPnSourceAddressMpo2(IN_CONST_HANDLE hAdapter,
+                                                   IN_CONST_PDXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY2 p)
+{
+    EPI_WDDM* W = EpiW(hAdapter);
+    if (W == NULL) { return STATUS_DEVICE_NOT_READY; }
+    EpiDdi(W, EpiDdiSetVidPnSourceAddress);
+    EPI_COUNT(W, FlipMpo2);
+    return EpiWddmFlipPlanes(W, p->VidPnSourceId, p->PlaneCount, p->pPlanes);
 }
 
 NTSTATUS APIENTRY EpiWddmSetPalette(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_SETPALETTE p)
@@ -2534,6 +2582,8 @@ NTSTATUS EpiWddmDriverEntry(_In_ DRIVER_OBJECT* pDriverObject, _In_ UNICODE_STRI
     d.DxgkDdiGetNodeMetadata = EpiWddmGetNodeMetadata;
     d.DxgkDdiSetPalette = EpiWddmSetPalette;
     d.DxgkDdiSetVidPnSourceAddress = EpiWddmSetVidPnSourceAddress;
+    d.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay = EpiWddmSetVidPnSourceAddressMpo;    // section 9.21.94
+    d.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay2 = EpiWddmSetVidPnSourceAddressMpo2;
     d.DxgkDdiCommitVidPn = EpiWddmCommitVidPn;
 
     // W-1b: the rest of the ROS table (section 9.21.74).
