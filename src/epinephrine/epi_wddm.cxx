@@ -152,6 +152,8 @@ struct _EPI_WDDM
     // Worker
     KEVENT        WorkEvent;
     PKTHREAD      Thread;
+    PKTHREAD      WatchThread;   // section 9.21.93: writes the trace every second even if the worker hangs
+    volatile LONG WatchExit;
     volatile LONG Exit;
     DXGKARGCB_NOTIFY_INTERRUPT_DATA Notify;   // used by the worker only
     // Flip -> CPU scanout. SetVidPnSourceAddress (any IRQL up to DIRQL) writes Flip under the FlipSeq seqlock
@@ -302,15 +304,53 @@ static VOID EpiWddmNotify(_Inout_ EPI_WDDM* W)
     if (!NT_SUCCESS(st)) { EPI_COUNT(W, NotifyFail); }
 }
 
-// One side of a paging TRANSFER: video memory segment or system memory (MDL). Returns NULL when out of range.
+// Section 9.21.93: maps [Offset, Offset + Size) of the aperture segment through its PFN table (MAP_APERTURE_SEGMENT).
+// Returns NULL when out of range or a page is not mapped; otherwise *pMdl and *pBase are freed by EpiUnmapAperture.
+static PUCHAR EpiMapAperture(_In_ EPI_WDDM* W, LONGLONG Offset, SIZE_T Size, _Out_ PMDL* pMdl, _Out_ PVOID* pBase)
+{
+    *pMdl = NULL;
+    *pBase = NULL;
+    const ULONGLONG total = (ULONGLONG)EPI_WDDM_APERTURE_PAGES * PAGE_SIZE;
+    if (Offset < 0 || Size == 0 || (ULONGLONG)Offset > total || Size > total - (ULONGLONG)Offset) { return NULL; }
+    const SIZE_T first = (SIZE_T)Offset / PAGE_SIZE;
+    const SIZE_T inPage = (SIZE_T)Offset % PAGE_SIZE;
+    PMDL mdl = IoAllocateMdl(NULL, (ULONG)(inPage + Size), FALSE, FALSE, NULL);
+    if (mdl == NULL) { return NULL; }
+    const SIZE_T pages = ADDRESS_AND_SIZE_TO_SPAN_PAGES(0, inPage + Size);
+    PPFN_NUMBER pfn = MmGetMdlPfnArray(mdl);
+    for (SIZE_T i = 0; i < pages; ++i)
+    {
+        pfn[i] = W->Aperture[first + i];
+        if (pfn[i] == 0) { IoFreeMdl(mdl); EPI_COUNT(W, ApMapFail); return NULL; }
+    }
+    mdl->MdlFlags |= MDL_PAGES_LOCKED;   // VidMm keeps resident aperture pages locked
+    PVOID va = MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmCached, NULL, FALSE, HighPagePriority | MdlMappingNoExecute);
+    if (va == NULL) { IoFreeMdl(mdl); EPI_COUNT(W, ApMapFail); return NULL; }
+    EPI_COUNT(W, ApMapOk);
+    *pMdl = mdl;
+    *pBase = va;
+    return static_cast<PUCHAR>(va) + inPage;
+}
+
+static VOID EpiUnmapAperture(_In_opt_ PMDL Mdl, _In_opt_ PVOID Base)
+{
+    if (Mdl == NULL) { return; }
+    MmUnmapLockedPages(Base, Mdl);
+    IoFreeMdl(Mdl);
+}
+
+// One side of a paging TRANSFER: video memory segment, aperture segment or system memory (MDL). Returns NULL when
+// out of range. *pApMdl / *pApBase are set for the aperture (EpiUnmapAperture).
 static PUCHAR EpiWddmXferSide(_In_ EPI_WDDM* W, UINT Segment, LONGLONG Address, _In_opt_ MDL* Mdl, UINT MdlOffset,
-                              SIZE_T Size, _Inout_ PMDL* pUnmapMdl, _Inout_ PVOID* pUnmapVa)
+                              SIZE_T Size, _Inout_ PMDL* pUnmapMdl, _Inout_ PVOID* pUnmapVa, _Inout_ PMDL* pApMdl,
+                              _Inout_ PVOID* pApBase)
 {
     if (Segment == EPI_WDDM_SEG_VIDMEM)
     {
         if (Address < 0 || (ULONGLONG)Address > W->VidMemSize || Size > W->VidMemSize - (SIZE_T)Address) { return NULL; }
         return W->VidMem + Address;
     }
+    if (Segment == EPI_WDDM_SEG_APERTURE) { return EpiMapAperture(W, Address, Size, pApMdl, pApBase); }
     if (Segment != 0 || Mdl == NULL) { return NULL; }
     const SIZE_T off = (SIZE_T)MdlOffset * PAGE_SIZE;
     const SIZE_T bytes = MmGetMdlByteCount(Mdl);
@@ -501,6 +541,18 @@ static VOID EpiWddmRunPaging(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
         {
             const LONGLONG addr = op->Fill.Destination.SegmentAddress.QuadPart;
             const SIZE_T size = op->Fill.FillSize;
+            if (op->Fill.Destination.SegmentId == EPI_WDDM_SEG_APERTURE && (size % sizeof(ULONG)) == 0 &&
+                (addr % sizeof(ULONG)) == 0)
+            {   // Section 9.21.93: shared CPU-visible allocations live in the aperture
+                EPI_COUNT(W, ApFill);
+                PMDL apMdl;
+                PVOID apBase;
+                ULONG* p = reinterpret_cast<ULONG*>(EpiMapAperture(W, addr, size, &apMdl, &apBase));
+                if (p == NULL) { EPI_COUNT(W, PagingError); break; }
+                for (SIZE_T i = 0; i < size / sizeof(ULONG); ++i) { p[i] = op->Fill.FillPattern; }
+                EpiUnmapAperture(apMdl, apBase);
+                break;
+            }
             if (op->Fill.Destination.SegmentId != EPI_WDDM_SEG_VIDMEM || addr < 0 || (size % sizeof(ULONG)) != 0 ||
                 (ULONGLONG)addr > W->VidMemSize || size > W->VidMemSize - (SIZE_T)addr || (addr % sizeof(ULONG)) != 0)
             {
@@ -518,16 +570,24 @@ static VOID EpiWddmRunPaging(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
             const SIZE_T size = op->Transfer.TransferSize;
             PMDL unmapMdl[2] = { NULL, NULL };
             PVOID unmapVa[2] = { NULL, NULL };
+            PMDL apMdl[2] = { NULL, NULL };
+            PVOID apBase[2] = { NULL, NULL };
+            if (op->Transfer.Source.SegmentId == EPI_WDDM_SEG_APERTURE ||
+                op->Transfer.Destination.SegmentId == EPI_WDDM_SEG_APERTURE) { EPI_COUNT(W, ApXfer); }
             PUCHAR src = EpiWddmXferSide(W, op->Transfer.Source.SegmentId, op->Transfer.Source.SegmentAddress.QuadPart,
                                          op->Transfer.Source.SegmentId == 0 ? op->Transfer.Source.pMdl : NULL,
-                                         op->Transfer.MdlOffset, size, &unmapMdl[0], &unmapVa[0]);
+                                         op->Transfer.MdlOffset, size, &unmapMdl[0], &unmapVa[0], &apMdl[0], &apBase[0]);
             PUCHAR dst = EpiWddmXferSide(W, op->Transfer.Destination.SegmentId,
                                          op->Transfer.Destination.SegmentAddress.QuadPart,
                                          op->Transfer.Destination.SegmentId == 0 ? op->Transfer.Destination.pMdl : NULL,
-                                         op->Transfer.MdlOffset, size, &unmapMdl[1], &unmapVa[1]);
+                                         op->Transfer.MdlOffset, size, &unmapMdl[1], &unmapVa[1], &apMdl[1], &apBase[1]);
             if (src != NULL && dst != NULL) { RtlCopyMemory(dst, src, size); }
             else { EPI_COUNT(W, PagingError); }
-            for (ULONG i = 0; i < 2; ++i) { if (unmapMdl[i] != NULL) { MmUnmapLockedPages(unmapVa[i], unmapMdl[i]); } }
+            for (ULONG i = 0; i < 2; ++i)
+            {
+                if (unmapMdl[i] != NULL) { MmUnmapLockedPages(unmapVa[i], unmapMdl[i]); }
+                EpiUnmapAperture(apMdl[i], apBase[i]);
+            }
             break;
         }
         case DXGK_OPERATION_VIRTUAL_FILL:
@@ -619,8 +679,17 @@ static VOID EpiWddmScanout(_Inout_ EPI_WDDM* W)
 
     BOOLEAN copied = FALSE;
     const ULONGLONG bytes = (ULONGLONG)pitch * height;
-    if (segment == EPI_WDDM_SEG_VIDMEM && width != 0 && height != 0 && pitch >= width * 4ULL && address >= 0 &&
-        (ULONGLONG)address <= W->VidMemSize && bytes <= W->VidMemSize - (SIZE_T)address)
+    // Section 9.21.93: a shared CPU-visible primary lives in the aperture segment; map it through the PFN table.
+    PMDL apMdl = NULL;
+    PVOID apBase = NULL;
+    PUCHAR apSrc = NULL;
+    if (segment == EPI_WDDM_SEG_APERTURE && width != 0 && height != 0 && pitch >= width * 4ULL && bytes <= MAXULONG)
+    {
+        apSrc = EpiMapAperture(W, address, (SIZE_T)bytes, &apMdl, &apBase);
+        if (apSrc != NULL) { EPI_COUNT(W, ApScan); } else { EPI_COUNT(W, ApScanFail); }
+    }
+    if (apSrc != NULL || (segment == EPI_WDDM_SEG_VIDMEM && width != 0 && height != 0 && pitch >= width * 4ULL &&
+        address >= 0 && (ULONGLONG)address <= W->VidMemSize && bytes <= W->VidMemSize - (SIZE_T)address))
     {
         const LONGLONG t0 = KeQueryPerformanceCounter(NULL).QuadPart;
         KeWaitForSingleObject(&W->ScanLock, Executive, KernelMode, FALSE, NULL);
@@ -630,7 +699,7 @@ static VOID EpiWddmScanout(_Inout_ EPI_WDDM* W)
             const ULONG rows = min(height, m->DispInfo.Height);
             ULONG rowBytes = min(width, m->DispInfo.Width) * 4;
             rowBytes = min(rowBytes, m->DispInfo.Pitch);
-            const PUCHAR src = W->VidMem + address;
+            const PUCHAR src = (apSrc != NULL) ? apSrc : W->VidMem + address;
             PUCHAR dst = static_cast<PUCHAR>(m->FrameBuffer.Ptr);
             for (ULONG y = 0; y < rows; ++y)
             {
@@ -647,6 +716,7 @@ static VOID EpiWddmScanout(_Inout_ EPI_WDDM* W)
             if (us > W->T.ScanMaxUs) { InterlockedExchange(&EPI_T(W, ScanMaxUs), (LONG)us); }
         }
     }
+    EpiUnmapAperture(apMdl, apBase);
     if (copied) { EPI_COUNT(W, ScanCopies); } else { EPI_COUNT(W, ScanSkipped); }
     InterlockedExchange64(&W->Vsync->CrtcAddress, address);
 }
@@ -660,6 +730,7 @@ static VOID EpiWddmWriteTrace(_Inout_ EPI_WDDM* W)
     W->T.VsyncNotifies = (ULONG)W->Vsync->Notifies;
     const EPI_WDDM_TRACE copy = W->T;   // counters may move while copying; one write may be slightly stale
     EpiSetValue(hDiag, L"WddmTrace", REG_BINARY, &copy, sizeof(copy));
+    ZwFlushKey(hDiag);   // section 9.21.93: keep it across a forced reboot
     ZwClose(hDiag);
     ZwClose(hParams);
 }
@@ -674,21 +745,43 @@ static VOID EpiWddmWorker(_In_ PVOID Context)
     {
         LARGE_INTEGER timeout;
         timeout.QuadPart = -10000000LL;   // 1 s
+        W->T.WorkerPhase = 0;
         KeWaitForSingleObject(&W->WorkEvent, Executive, KernelMode, FALSE, &timeout);
         if (W->Exit) { break; }
+        W->T.WorkerLoops++;
+        W->T.WorkerPhase = 1;
         EpiWddmRunQueue(W);
+        W->T.WorkerPhase = 2;
         EpiWddmScanout(W);
         const ULONGLONG now = KeQueryInterruptTime();
-        if (now - lastTrace >= 10000000ULL)
+        if (W->WatchThread == NULL && now - lastTrace >= 10000000ULL)
         {
             lastTrace = now;
             const LONG changes = W->Changes;
             if (changes != written)
             {
                 written = changes;
+                W->T.WorkerPhase = 3;
                 EpiWddmWriteTrace(W);
             }
         }
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+// Section 9.21.93: writes the trace once a second, independent of the worker (a hung worker stops its own writes).
+static KSTART_ROUTINE EpiWddmWatch;
+static VOID EpiWddmWatch(_In_ PVOID Context)
+{
+    EPI_WDDM* W = static_cast<EPI_WDDM*>(Context);
+    while (!W->Exit && !W->WatchExit)
+    {
+        LARGE_INTEGER delay;
+        delay.QuadPart = -10000000LL;   // 1 s
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        if (W->Exit || W->WatchExit) { break; }
+        W->T.WatchWrites++;
+        EpiWddmWriteTrace(W);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -714,7 +807,7 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW)
     W->Dxgk = Bdd->GetDxgkInterface();
     W->Pdo = Bdd->EpiPdo();
     W->Vsync = Bdd->EpiVsyncMut();
-    W->T.Version = 11;
+    W->T.Version = 12;
     W->T.Mode = g_EpiWddmMode;
     W->Profile = g_EpiWddmProfile;
     W->WddmVersion = EpiWddmVersionFor(W->Profile);
@@ -781,6 +874,25 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW)
         }
         ZwClose(hThread);
     }
+    if (NT_SUCCESS(st))
+    {   // Optional: without it the worker writes the trace as before.
+        HANDLE hWatch = NULL;
+        if (NT_SUCCESS(PsCreateSystemThread(&hWatch, THREAD_ALL_ACCESS, &oa, NULL, NULL, EpiWddmWatch, W)))
+        {
+            PKTHREAD t = NULL;
+            if (NT_SUCCESS(ObReferenceObjectByHandle(hWatch, THREAD_ALL_ACCESS, *PsThreadType, KernelMode,
+                                                     reinterpret_cast<PVOID*>(&t), NULL)))
+            {
+                W->WatchThread = t;
+            }
+            else
+            {   // Stop could not wait for it: end it now.
+                InterlockedExchange(&W->WatchExit, 1);
+                ZwWaitForSingleObject(hWatch, FALSE, NULL);
+            }
+            ZwClose(hWatch);
+        }
+    }
     if (!NT_SUCCESS(st))
     {
         MmFreeContiguousMemorySpecifyCache(W->VidMem, W->VidMemSize, MmCached);
@@ -802,6 +914,12 @@ VOID EpiWddmStop(_Inout_ EPI_WDDM** ppW)
     KeWaitForSingleObject(W->Thread, Executive, KernelMode, FALSE, NULL);
     ObDereferenceObject(W->Thread);
     W->Thread = NULL;
+    if (W->WatchThread != NULL)
+    {
+        KeWaitForSingleObject(W->WatchThread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(W->WatchThread);
+        W->WatchThread = NULL;
+    }
     KeRemoveQueueDpc(&W->FlipDpc);
     KeFlushQueuedDpcs();
     EpiWddmWriteTrace(W);
@@ -1222,17 +1340,24 @@ NTSTATUS APIENTRY EpiWddmCreateAllocation(IN_CONST_HANDLE hAdapter, INOUT_PDXGKA
         // those stay uncached (they are flipped).
         const BOOLEAN sharedOrPrimary = (desc.Flags & (EPI_ALLOC_SHARED | EPI_ALLOC_PRIMARY)) ? TRUE : FALSE;
         info->Flags.CpuVisible = (!sharedOrPrimary || (desc.Flags & EPI_ALLOC_CPUVIS)) ? 1 : 0;
-        info->Flags.Cached = sharedOrPrimary ? 0 : 1;
+        // Section 9.21.93 (v112 ETW): "Cached CPUVisible allocations must have an aperture segment in their supported
+        // segment set to be locked" -> uncached; "Shareable can only be used in combination with CpuVisible if the
+        // supported segment set contains exclusively aperture segment" -> shared CPU-visible allocations live only in
+        // the aperture. That includes the shadow surface: v113 ETW shows CDD's CreateDeviceBitmap failing the same
+        // check for it, then DWM's flip is denied (0xC01E0005) and the device is removed.
+        info->Flags.Cached = 0;
+        const BOOLEAN inAperture = (info->Flags.CpuVisible && (desc.Flags & EPI_ALLOC_SHARED)) ? TRUE : FALSE;
+        const UINT segment = inAperture ? EPI_WDDM_SEG_APERTURE : EPI_WDDM_SEG_VIDMEM;
         info->HintedBank.Value = 0;
         info->MaximumRenamingListLength = 0;
         info->pAllocationUsageHint = NULL;
         info->PhysicalAdapterIndex = 0;
         info->PitchAlignedSize = 0;
         info->PreferredSegment.Value = 0;
-        info->PreferredSegment.SegmentId0 = EPI_WDDM_SEG_VIDMEM;
+        info->PreferredSegment.SegmentId0 = segment;
         info->Size = desc.SizeBytes;
-        info->SupportedReadSegmentSet = 1 << (EPI_WDDM_SEG_VIDMEM - 1);
-        info->SupportedWriteSegmentSet = 1 << (EPI_WDDM_SEG_VIDMEM - 1);
+        info->SupportedReadSegmentSet = 1 << (segment - 1);
+        info->SupportedWriteSegmentSet = 1 << (segment - 1);
 
         const LONG live = InterlockedIncrement(&EPI_T(W, AllocLive));
         if (live > (LONG)W->T.AllocMax) { InterlockedExchange(&EPI_T(W, AllocMax), live); }
@@ -1360,7 +1485,9 @@ NTSTATUS APIENTRY EpiWddmGetStandardAllocationDriverData(IN_CONST_HANDLE hAdapte
     case D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE:
     {
         D3DKMDT_SHADOWSURFACEDATA* s = p->pCreateShadowSurfaceData;
-        st = EpiStdSurface(d, EPI_ALLOC_SHADOW | EPI_ALLOC_SHARED, s->Width, s->Height, s->Format);
+        // Section 9.21.92: dxgkrnl requires the shadow surface to be CPU visible (v109 ETW AzureTriage "Driver did
+        // not create CPUVisible allocation for standard allocation type 2", 0xC000000D) and stops the mode set.
+        st = EpiStdSurface(d, EPI_ALLOC_SHADOW | EPI_ALLOC_SHARED | EPI_ALLOC_CPUVIS, s->Width, s->Height, s->Format);
         if (NT_SUCCESS(st)) { s->Pitch = d->Pitch; }
         break;
     }
@@ -1371,9 +1498,30 @@ NTSTATUS APIENTRY EpiWddmGetStandardAllocationDriverData(IN_CONST_HANDLE hAdapte
         if (NT_SUCCESS(st)) { s->Pitch = d->Pitch; }
         break;
     }
+    case D3DKMDT_STANDARDALLOCATION_GDISURFACE:
+    {
+        // Section 9.21.92: dxgkrnl asks for GDI surfaces in WDDM 2.x even without GDI hardware acceleration, and
+        // takes STATUS_NOT_SUPPORTED as an invalid NTSTATUS (v110 ETW AzureTriage "Driver failed to generate
+        // pPrivateDriverData buffer"). Textures and staging surfaces become CPU-visible VidMem allocations; an
+        // existing system-memory surface (no aperture segment for it) and lookup tables are refused.
+        D3DKMDT_GDISURFACEDATA* s = p->pCreateGdiSurfaceData;
+        switch (s->Type)
+        {
+        case D3DKMDT_GDISURFACE_TEXTURE:
+        case D3DKMDT_GDISURFACE_TEXTURE_CPUVISIBLE:
+        case D3DKMDT_GDISURFACE_STAGING:
+        case D3DKMDT_GDISURFACE_STAGING_CPUVISIBLE:
+            st = EpiStdSurface(d, EPI_ALLOC_CPUVIS, s->Width, s->Height, s->Format);
+            if (NT_SUCCESS(st)) { s->Pitch = d->Pitch; }
+            break;
+        default:
+            st = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        break;
+    }
     default:
-        // GDI surfaces are asked for only with GDI hardware acceleration (not offered); ROS does not support them.
-        st = STATUS_NOT_SUPPORTED;
+        st = STATUS_INVALID_PARAMETER;   // not STATUS_NOT_SUPPORTED: dxgkrnl reports that as an invalid NTSTATUS
         break;
     }
     if (!NT_SUCCESS(st)) { EpiFail(W, EpiDdiGetStandardAllocationDriverData, st); }
@@ -1500,9 +1648,13 @@ NTSTATUS APIENTRY EpiWddmPresent(IN_CONST_HANDLE hContext, INOUT_PDXGKARG_PRESEN
     else if (p->Flags.Blt) { EPI_COUNT(W, PresentBlt); }
     else if (p->Flags.ColorFill) { EPI_COUNT(W, PresentColorFill); }
     else { EPI_COUNT(W, PresentOther); }
-    // As in ROS, nothing is written for a present: flips are shown by SetVidPnSourceAddress; blt presents need
-    // the UMD (W-5) and do not occur in W-1a.
+    // Flips are shown by SetVidPnSourceAddress. Section 9.21.92: dxgkrnl asserts that a present advances
+    // pDmaBuffer (v110 ETW "pPresentDdiArg->pDmaBuffer > pDmaBuffer", "DMABufferLength > 0"), so one 8-byte
+    // no-op word is written; the CPU engine completes present buffers without work (blt contents: W-5).
+    if (p->DmaSize < 8) { return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER; }
     EpiDmaInfo(p->pDmaBufferPrivateData, p->DmaBufferPrivateDataSize, EPI_DMA_PRESENT, p->pDmaBuffer, p->DmaSize);
+    *static_cast<ULONGLONG*>(p->pDmaBuffer) = 0;
+    p->pDmaBuffer = static_cast<PUCHAR>(p->pDmaBuffer) + 8;
     return STATUS_SUCCESS;
 }
 

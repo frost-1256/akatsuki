@@ -654,6 +654,22 @@ static HRESULT APIENTRY EpiDxgiPresent1(DXGI_DDI_ARG_PRESENT1* p)
     return S_OK;
 }
 
+// Section 9.21.93: DWM sets its swap chain primary as the scanout surface before it flips. The v115 stub returned
+// S_OK without telling the kernel, so dxgkrnl never sent DWM's flips to the KMD (one SetVidPnSourceAddress, from CDD)
+// and DXGI's present statistics failed with DEVICE_REMOVED.
+static HRESULT APIENTRY EpiDxgiSetDisplayMode(DXGI_DDI_ARG_SETDISPLAYMODE* p)
+{
+    EPI_UMD_DEVICE* d = EpiDevX(p->hDevice);
+    EPI_UMD_RESOURCE* r = EpiResX(p->hResource);
+    if (r == NULL || r->B.hAlloc == 0) { EpiLog("SetDisplayMode: no allocation -> E_INVALIDARG"); return E_INVALIDARG; }
+    D3DDDICB_SETDISPLAYMODE a = {};
+    a.hPrimaryAllocation = r->B.hAlloc;
+    const HRESULT hr = d->Kt->pfnSetDisplayModeCb(d->hRtDevice.handle, &a);
+    EpiLog("SetDisplayMode hAlloc 0x%X sub %u (primary %d) -> 0x%08X attr 0x%X", a.hPrimaryAllocation,
+           p->SubResourceIndex, r->Primary, (UINT)hr, a.PrivateDriverFormatAttribute);
+    return hr;
+}
+
 // "0 <= 1, 1 <= 2, ...": resource i takes the body of resource i + 1, the last one takes the first (rosumd rotates
 // the KMD handles the same way).
 static HRESULT APIENTRY EpiDxgiRotate(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES* p)
@@ -751,4 +767,5 @@ static void EpiFillDxgi14(DXGI1_4_DDI_BASE_FUNCTIONS* f)
     f->pfnPresent = EpiDxgiPresent;
     f->pfnPresent1 = EpiDxgiPresent1;
     f->pfnRotateResourceIdentities = EpiDxgiRotate;
+    f->pfnSetDisplayMode = EpiDxgiSetDisplayMode;
 }

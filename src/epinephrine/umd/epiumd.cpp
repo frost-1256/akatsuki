@@ -350,6 +350,12 @@ static HRESULT APIENTRY EpiGetCaps(D3D10DDI_HADAPTER hAdapter, const D3D10_2DDIA
         if (p->DataSize != sizeof(D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA)) { hr = E_UNEXPECTED; break; }
         memset(p->pData, 0, p->DataSize);
         break;
+    case D3DWDDM2_0DDICAPS_GPUVA_CAPS:
+        // Section 9.21.92: v110 answered 0 bits (default branch) and DWM gave up on the WDDM 2.0 device after
+        // 8 tries (0x8898008D). Same as the KMD's DXGK_GPUMMUCAPS::VirtualAddressBitCount (EPI_GPUVA_BITS 36).
+        if (p->DataSize != sizeof(D3DWDDM2_0DDI_GPUVA_CAPS_DATA)) { hr = E_UNEXPECTED; break; }
+        static_cast<D3DWDDM2_0DDI_GPUVA_CAPS_DATA*>(p->pData)->MaxGPUVirtualAddressBitsPerResource = 36;
+        break;
     default:
         // Unknown types: zero data, success. W-1c-1 only wants to see what is asked.
         if (p->pData != NULL && p->DataSize != 0) { memset(p->pData, 0, p->DataSize); }

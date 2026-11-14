@@ -7304,6 +7304,80 @@ v109 は build、sign、desk test まで通した。DriverVer は 20.0.2.109。�
 3. 1 回目は Versions=1 のまま run_w1 on と epiprobe を回し、v108 の停止が直ったかを見る（-Watchdog 240 付き）。
 4. 2 回目は bisect_umd で Versions=3 にして、epiprobe の "D3D11 res" の行と umd.log の AllocateCb / Lock2 / CreateContextVirtual を見る。
 
+#### 9.21.92 v109〜v112：DWM が Epinephrine の primary で動く。ETW AzureTriage で dxgkrnl の決まりを読む
+
+ETW（DxgKrnl、Direct3D11、DXGI、run_etw -Um）の AzureTriage（event 494）は、dxgkrnl が断った理由を文で出す。v109 以降は、これを読んで直した。
+
+v109：mode set が CommitVidPn の前で止まり、表示まわりがすべて固まった。
+
+- 理由："Driver did not create CPUVisible allocation for standard allocation type 2"（0xC000000D）。shadow surface は CPU から見えないといけない。
+- v110 で shadow surface に EPI_ALLOC_CPUVIS を付けた。
+
+v110（Versions=1）：
+
+- CommitVidPn、flip、scanout、VSync が動き、DWM が Epinephrine を primary にして起動した。
+- DWM は 0xC00001AD（STATUS_FATAL_MEMORY_EXHAUSTION）で落ちた。1.3 の stub device は Map を持たないため。
+
+v110b（Versions=3）：
+
+- DWM は WDDM 2.0 の CPU device を 8 回作ったあと、0x8898008D で落ちた。
+- 理由：GetStandardAllocationDriverData が STATUS_NOT_SUPPORTED を返した（"Driver returned an invalid NTSTATUS code"）。GDI の加速がなくても、GDI surface は求められる。
+
+v111 / v112：
+
+- UMD：GetCaps の D3DWDDM2_0DDICAPS_GPUVA_CAPS で、MaxGPUVirtualAddressBitsPerResource = 36 を返す。
+- KMD：GDI surface（TEXTURE / STAGING と、その CPUVISIBLE 版）を CPU 可視の allocation として作り、Pitch を返す。ほかの型には STATUS_INVALID_PARAMETER を返す（STATUS_NOT_SUPPORTED は使わない）。
+
+v112 の結果：
+
+- KMD の Fail は 0 になった。
+- DWM は buffer を 15 個作り、1080x2400 の BGRA（RT / SR / PRESENT）まで進んだ。
+- 残った理由は次の 2 つ：
+  - DWM の Lock2 が E_INVALIDARG："Cached CPUVisible allocations must have an aperture segment in their supported segment set to be locked."（14 回）
+  - Explorer と TextInputHost の shared allocation（flags 0x18）の AllocateCb が E_INVALIDARG："Shareable can only be used in combination with CpuVisible if the supported segment set contains exclusively aperture segment"（7116 回）
+- D3D11 は "Removing device."（0x887A0005）を出して device を作り直し続けた。
+
+Present の DMA：DmaBufferLength が 0 だと dxgkrnl が assert するので、Present は 8 byte を書いて pDmaBuffer を進める（v113 に入れた）。
+
+#### 9.21.93 v113〜v116：aperture segment、SetDisplayMode。DWM の flip が KMD に届く
+
+v113（KMD）：
+
+- CPU 可視の allocation は、すべて uncached にした（Cached = 0）。
+- shared で CPU 可視の allocation は、aperture segment（segment 1）だけに置く。
+- aperture segment を 4 MB から 256 MB（65536 page）にした。
+- paging の FILL / TRANSFER と CPU scanout は、aperture 側も扱う。aperture の PFN 表（MAP_APERTURE_SEGMENT）から MDL を作ってマップする（EpiMapAperture）。
+
+v113 の結果：
+
+- DWM の 1080x2400 の allocation 6 個が、作成も Lock2 も成功した。Present 16 回はすべて S_OK。
+- Explorer の shared allocation のエラーは 0 になった。PagingError も 0 になった。
+- 残った問題：CDD の CreateDeviceBitmap（shadow surface）が、同じ "Shareable ... exclusively aperture" で 12 回断られた。その後、DWM の flip が STATUS_GRAPHICS_PRESENT_DENIED（0xC01E0005）になり、SetDisplayMode が DEVICE_REMOVED になった。
+
+v114：shadow surface も aperture に置く（v113 では shadow だけ video memory に残していた）。
+
+- 1 回目は StartDevice が 0xC000009A で失敗した。driver の入れ替えを繰り返して物理メモリが細かくなり、32 MB の連続した VidMem が取れなかったため。再起動で直る。
+- 2 回目は WDDM に切り替わった 17 秒後に黒画面で固まった。電源ボタンで再起動した。WddmTrace はワーカーが書くので、固まったときの値は残らなかった。
+
+v115（trace version 12）：
+
+- watch thread が 1 秒ごとに WddmTrace を書いて ZwFlushKey する。強制再起動の後でも値が残る。
+- 新しいカウンタ：WorkerPhase（0 待ち、1 RunQueue、2 Scanout、3 WriteTrace）、WorkerLoops、ApMapOk / ApMapFail、ApFill / ApXfer、ApScan / ApScanFail、WatchWrites。decw1.py は V12 を読む。
+- 結果：固まらなかった（v114 の固まりは毎回は起きない）。ApMap と PagingMap は 0 のまま。GpuMmu では、aperture の allocation も GPU VA（VIRTUAL_FILL / VIRTUAL_TRANSFER）で扱われる。
+- "Shareable" のエラーは消えた。
+- DWM は Present 16 回を S_OK で返したが、KMD の SetVidPnSourceAddress は 1 回（CDD）だけで、DxgkDdiPresent は呼ばれなかった。
+- DXGI の "Failed to get D3DKMT_PROPERTIES_TYPE_PRESENT_STATS_DWM2"（0xC00002B6）のあとに D3D11 の "Removing device." が出た。VidSchMarkDeviceAsError（VidSchErrorDriverFaulted）は、D3D11 が device を外した結果。
+
+v116（UMD）：DXGI の pfnSetDisplayMode が記録だけの stub だった。今は pfnSetDisplayModeCb に primary の hAllocation を渡す。
+
+v116 の結果：
+
+- SetDisplayMode は S_OK になった。DWM の flip が KMD に届く：Flips 9、ScanCopies 9、PresentFlip 4。
+- 残った問題 1：DWM の flip の Present が E_FAIL（0x80004005）になり、DWM はスワップチェーンを作り直し続ける。先に PRESENT_STATS_DWM2 の取得が DEVICE_REMOVED になる。VSync は DXGK_INTERRUPT_CRTC_VSYNC で、PhysicalAddress は最後に scanout した primary（LastFlipAddr 0x1DAC000）。原因はまだ分からない。
+- 残った問題 2：VaWalkFail 11、PagingError 26。VIRTUAL_FILL の VA 0x120000 で、page table を level 0 から辿れない。
+
+CLOCK_WATCHDOG_TIMEOUT（0x101）が 2 回出た。どちらも電話の再起動の途中で、WDDM の動作中ではなかった（持病）。
+
 ## 参照
 
 - 本家 Linux（master）：`drivers/gpu/drm/msm/adreno/{a6xx_gmu.c, a6xx_gmu.xml, a6xx_gpu.c, a6xx_hfi.c, a6xx_hfi.h, a6xx_catalog.c, adreno_gpu.c}`、`drivers/iommu/arm/arm-smmu/{arm-smmu.h, arm-smmu.c}`、`drivers/iommu/io-pgtable-arm.c`、`drivers/clk/qcom/{gpucc-sc7280.c, gcc-sc7280.c}`、`arch/arm64/boot/dts/qcom/{kodiak.dtsi, sm7325-nothing-spacewar.dts}`

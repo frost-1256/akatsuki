@@ -16,7 +16,7 @@
 #define EPI_WDDM_SEG_APERTURE        1
 #define EPI_WDDM_SEG_VIDMEM          2
 #define EPI_WDDM_APERTURE_BASE       0xC0000000ULL
-#define EPI_WDDM_APERTURE_PAGES      1024
+#define EPI_WDDM_APERTURE_PAGES      65536   // 256 MB (section 9.21.93: shared CPU-visible allocations)
 #define EPI_WDDM_VIDMEM_MAX          (128u * 1024 * 1024)
 #define EPI_WDDM_VIDMEM_MIN          (32u * 1024 * 1024)
 #define EPI_WDDM_DMA_BUFFER_SIZE     PAGE_SIZE
@@ -151,6 +151,14 @@ typedef struct _EPI_WDDM_TRACE
     ULONG OpenAllocNull, OpenAllocBadMagic;                  // handle data NULL / not an EPI_ALLOCATION
     ULONG OpenAllocLastPtrLow, OpenAllocLastMagic;           // low 32 bits of the pointer, its first ULONG
     ULONG OpenAllocLastNum, OpenAllocLastFlags, OpenAllocLastPrivSize, OpenAllocLastAllocPrivSize;
+    // Version 12 (section 9.21.93): aperture segment use and a hang locator. A watch thread writes the trace every
+    // second (and flushes the key), so the values survive a display hang that needs a forced reboot.
+    ULONG WorkerPhase;        // 0 waiting, 1 RunQueue, 2 Scanout, 3 WriteTrace
+    ULONG WorkerLoops;
+    ULONG ApMapOk, ApMapFail; // EpiMapAperture results
+    ULONG ApFill, ApXfer;     // paging FILL / TRANSFER with an aperture side
+    ULONG ApScan, ApScanFail; // scanout from an aperture primary: copied / map failed
+    ULONG WatchWrites;
 } EPI_WDDM_TRACE;
 
 typedef struct _EPI_WDDM EPI_WDDM;
