@@ -912,9 +912,18 @@ static VOID EpiW3bNotifyIsr(_Inout_ EPI_WDDM* W, UINT Fence)
     InterlockedExchange(&EPI_T(W, LastDoneFence), (LONG)Fence);
     EPI_COUNT(W, DmaCompleted);
 }
-#define EPI_W3B_NOTIFY(W, Fence) EpiW3bNotifyIsr((W), (Fence))
+#define EPI_W3_NOTIFY(W, Fence) EpiW3bNotifyIsr((W), (Fence))
+// W-3b-2 retires outside the ISR run inside the worker's own adapter synchronization (bdd.cxx withdraws the
+// EpiWddmSyncIsr interface before EpiWddmStop, while a drain may still be needed).
+#define EPI_W3_SYNC(W, Fn, Ctx) EpiW3Sync((W), (Fn), (Ctx))
+#define EPI_W3_WAKE_WORKER(W) KeSetEvent(&(W)->WorkEvent, 0, FALSE)
+static NTSTATUS EpiW3Sync(_In_ EPI_WDDM* W, _In_ PKSYNCHRONIZE_ROUTINE Fn, _In_ PVOID Ctx)
+{
+    BOOLEAN ret = FALSE;
+    return W->Dxgk->DxgkCbSynchronizeExecution(W->Dxgk->DeviceHandle, Fn, Ctx, 0, &ret);
+}
 
-// Section 9.21.96 W-3a / 9.21.97 W-3b-1: mailbox, in-flight slot and EpiW3Fence (shared with tools/smmu_test/w3_test.cxx).
+// Section 9.21.96 W-3a / 9.21.97 W-3b: mailbox, in-flight ring and EpiW3Submit (shared with tools/smmu_test/w3_test.cxx).
 #include "epi_w3_worker.inc"
 
 // DISPATCH_LEVEL, from BASIC_DISPLAY_DRIVER::DpcRoutine after DxgkCbNotifyDpc.
@@ -925,6 +934,7 @@ VOID EpiWddmDpc()
 
 static VOID EpiWddmRunQueue(_Inout_ EPI_WDDM* W)
 {
+    EpiW3Service(W);   // W-3b-2: owner failure / Close / no progress for 1 s drain the in-flight jobs
     for (;;)
     {
         KIRQL irql;
@@ -936,6 +946,7 @@ static VOID EpiWddmRunQueue(_Inout_ EPI_WDDM* W)
             const UINT fence = W->PreemptFence;
             W->PreemptPending = FALSE;
             KeReleaseSpinLock(&W->QueueLock, irql);
+            EpiW3Drain(W);   // W-3b-2: in-flight jobs are executed (CPU) work; report them before the preemption
             RtlZeroMemory(&W->Notify, sizeof(W->Notify));
             W->Notify.InterruptType = DXGK_INTERRUPT_DMA_PREEMPTED;
             W->Notify.DmaPreempted.PreemptionFenceId = fence;
@@ -954,9 +965,9 @@ static VOID EpiWddmRunQueue(_Inout_ EPI_WDDM* W)
         KeReleaseSpinLock(&W->QueueLock, irql);
 
         EpiWddmExecute(W, s);
-        // W-3a opt-in: the CP writes the fence before it is reported (section 9.21.96). W-3b-1: TRUE when the GPU
-        // ISR has already reported it (section 9.21.97).
-        const BOOLEAN byIsr = EpiW3Fence(W, s);
+        // W-3 opt-in (sections 9.21.96 / 9.21.97): TRUE when the job went in flight; a retire (GPU ISR, owner
+        // Complete or drain) reports the fence, not this loop.
+        const BOOLEAN byIsr = EpiW3Submit(W, s);
 
         KeAcquireSpinLock(&W->QueueLock, &irql);
         const BOOLEAN report = (epoch == W->ResetEpoch) ? TRUE : FALSE;   // not after ResetFromTimeout

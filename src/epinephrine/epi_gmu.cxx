@@ -149,6 +149,23 @@ struct GMU_W3B1_TRACE {
     ULONG Version,Bytes,IrqFences,Watchdogs,LastSeq,FenceSeen,Pending,DrainTimeouts;
 };
 static_assert(sizeof(GMU_W3B1_TRACE)==32,"W-3b-1 owner trace ABI v1");
+struct GMU_W3_PIPE_SLOT { EPI_W3_JOB Job; ULONGLONG Begin; };
+struct GMU_W3_PIPE_TRACE {
+    ULONG Version,Bytes,MaxInFlight,InFlight,Watchdogs,LastSeq,FenceSeen;
+    ULONG RingHead,RingTail,RingUsed,MaxRingUsed,RingWaits,DrainTimeouts;
+};
+static_assert(sizeof(GMU_W3_PIPE_TRACE)==52,"W-3b-2 owner trace ABI v1");
+struct GMU_W3_PIPE {
+    GMU_W3_PIPE_TRACE T;
+    GMU_W3_PIPE_SLOT Slots[8];
+    ULONG Head,CompletedSeq;
+    BOOLEAN Initialized,FailureValid;
+    ULONGLONG DrainBegin;
+};
+struct GMU_A1_TIMING {
+    ULONG Version,Bytes,FrameLimitUs,Frame,ElapsedUs,FrameWaitUs,FrameMaxWaitUs,FailFrame,Timeouts;
+};
+static_assert(sizeof(GMU_A1_TIMING)==36,"A-1 timing ABI v1");
 struct GMU_TEST {
     GMU_REGION Regions[EPI_GMU_MAX_REGIONS];
     ULONG Count;
@@ -157,7 +174,9 @@ struct GMU_TEST {
     ULONG SmmuCbar[5][3]; // GX snapshot stages: {stage, query NTSTATUS, CBAR0}
     BOOLEAN W2Pending;
     EPI_W2B_JOB W2Job;
-    BOOLEAN W3b0,W3b1,IrqKeep;
+    BOOLEAN W3b0,W3b1,W3b2,IrqKeep;
+    GMU_W3_PIPE Pipe;
+    GMU_A1_TIMING A1Timing;
     GMU_W3B1_TRACE W3Irq;
     EPI_W3_JOB W3Job; // owner copy: mailbox request may disappear in the DPC
     ULONGLONG W3Begin;
@@ -4009,7 +4028,7 @@ static NTSTATUS GmuA1Pause(ULONG Milliseconds)
 static VOID GmuA1TraceInit(GMU_A1_TRACE* t)
 {
     RtlFillMemory(t,sizeof(*t),0xFF); GmuG2TraceInit(&t->Cp);
-    t->FramesDone=0; t->FenceMaxUs=0; t->FenceTotalUs=0; t->HoldMs=0; t->Checks=0; t->Prepared=0;
+    t->FramesDone=0; t->FenceMaxUs=0; t->FenceTotalUs=0; t->ElapsedMs=0; t->HoldMs=0; t->Checks=0; t->Prepared=0;
     t->GlobalStatus[0]=t->GlobalStatus[1]=STATUS_NOT_FOUND;
     t->BackupStatus=t->HoldStatus=t->RestoreStatus=STATUS_NOT_FOUND;
 }
@@ -4018,6 +4037,21 @@ static BOOLEAN GmuA1CanFollow(const GMU_V1_TRACE* V)
     return V!=NULL && NT_SUCCESS(V->Cp.Status) && V->Cp.Reason==0 && V->Checks==0x3F && V->Cp.WptrAfter==109 &&
            V->DataAfter[0]==0xCAFE0012 && V->DataAfter[1]==0xCAFE0013 && V->DataAfter[2]==0xCAFE0014 &&
            V->RestoreMismatch==0 && NT_SUCCESS(V->RestoreStatus);
+}
+static ULONGLONG GmuA1Now()
+{
+#ifdef EPI_GMU_HOST_TEST
+    return KeQueryInterruptTime();
+#else
+    ULONGLONG qpc=0;
+    return KeQueryInterruptTimePrecise(&qpc);
+#endif
+}
+static const ULONG GmuA1FrameLimitUs=100000; // per WPTR publication, never the whole 241-frame run
+static ULONG GmuA1Us(ULONGLONG Ticks)
+{
+    const ULONGLONG us=Ticks/10+(Ticks%10 ? 1 : 0);
+    return us>0xFFFFFFFFULL ? 0xFFFFFFFFUL : static_cast<ULONG>(us);
 }
 static NTSTATUS GmuA1FrameWait(GMU_TEST* S,volatile ULONG* Cc,const GMU_GX_TRACE* T,GMU_A1_TRACE* G,
                                volatile ULONG* Cp,volatile ULONG* Gpu,volatile ULONG* Shadow,
@@ -4038,16 +4072,24 @@ static NTSTATUS GmuA1FrameWait(GMU_TEST* S,volatile ULONG* Cc,const GMU_GX_TRACE
         C->CxBusy=READ_REGISTER_ULONG(GmuReg(S,0x23B0C));
         if (C->IntStatus&(1UL<<23)) { C->Reason=11; return STATUS_IO_DEVICE_ERROR; }
         if (C->IntStatus&((1UL<<1)|(1UL<<9)|(1UL<<24))) { C->Reason=14; return STATUS_IO_DEVICE_ERROR; }
-        if (KeQueryInterruptTime()-Begin>=1000000) { C->Reason=16; return STATUS_IO_TIMEOUT; }
         const BOOLEAN idle=Frame+1<GmuA1Frames || (!(C->RbbmStatus&~1UL) && !(C->CxBusy&(1UL<<23)));
         if (Data[25]==(0xA1000000UL|Frame) && C->Rptr==target && C->WptrAfter==target && C->ShadowAfter==target && idle)
         { return STATUS_SUCCESS; }
+        // A completed fence wins over a late owner observation (e.g. thread
+        // descheduling). Error checks above still take precedence. Only an
+        // incomplete frame consumes the per-publication 100 ms budget.
+        if (GmuA1Now()-Begin>=static_cast<ULONGLONG>(GmuA1FrameLimitUs)*10)
+        { C->Reason=16; return STATUS_IO_TIMEOUT; }
         KeStallExecutionProcessor(100);
     }
 }
 static NTSTATUS GmuA1Submit(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const GMU_GX_TRACE* T,GMU_A1_TRACE* G,HANDLE Diag,const GMU_D1_TRACE* D)
 {
     GMU_G2_TRACE* C=&G->Cp;
+    GMU_A1_TIMING* timing=&S->A1Timing;
+    RtlZeroMemory(timing,sizeof(*timing)); timing->Version=1; timing->Bytes=sizeof(*timing);
+    timing->FrameLimitUs=GmuA1FrameLimitUs; timing->Frame=timing->FailFrame=0xFFFFFFFF;
+    EpiSetValue(Diag,L"GpuGmuA1Timing",REG_BINARY,timing,sizeof(*timing));
     NTSTATUS st=GmuG2Guard(S,Params,Cc,T,C,0x1B00); if (!NT_SUCCESS(st)) { return st; }
     GMU_REGION* ring=GmuFind(S,GmuG1Iova[1],GmuG1Size[1]);
     GMU_REGION* shadow=GmuFind(S,GmuG1Iova[2],GmuG1Size[2]);
@@ -4182,6 +4224,7 @@ static NTSTATUS GmuA1Submit(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const G
             ULONGLONG firstPublish=0;
             for (ULONG f=0;f<GmuA1Frames;++f)
             {
+                timing->Frame=f; timing->FrameWaitUs=0;
                 // Only coarse progress writes; never flush the registry inside a frame's fence wait.
                 if ((f%16)==0) { st=GmuG2Guard(S,Params,Cc,T,C,0x1B40+f/16); }
                 else if (!GmuG2Live(S,Cc,T,C)) { st=STATUS_INVALID_DEVICE_STATE; }
@@ -4202,23 +4245,33 @@ static NTSTATUS GmuA1Submit(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const G
                 }
                 if (NT_SUCCESS(st))
                 {
-                    const ULONGLONG begin=KeQueryInterruptTime();
+                    const ULONGLONG begin=GmuA1Now();
                     if (!C->Attempted) { firstPublish=begin; }
                     C->Attempted=1; WRITE_REGISTER_ULONG(cp+7,109+9*(f+1)); KeMemoryBarrier(); ++C->WptrWrites;
                     st=GmuA1FrameWait(S,Cc,T,G,cp,gpu,rptr,data,f,begin);
-                    const ULONGLONG end=KeQueryInterruptTime();
-                    const ULONG us=static_cast<ULONG>((end-begin+9)/10);
+                    const ULONGLONG end=GmuA1Now();
+                    const ULONG us=GmuA1Us(end-begin);
                     if (us>G->FenceMaxUs) { G->FenceMaxUs=us; } G->FenceTotalUs+=us;
                     G->ElapsedMs=static_cast<ULONG>((end-firstPublish)/10000);
+                    timing->ElapsedUs=GmuA1Us(end-firstPublish); timing->FrameWaitUs=us;
+                    if (us>timing->FrameMaxWaitUs) { timing->FrameMaxWaitUs=us; }
                     if (NT_SUCCESS(st)) { ++G->FramesDone; }
                 }
                 if (!NT_SUCCESS(st))
                 {
+                    timing->FailFrame=f;
+                    timing->ElapsedUs=C->Attempted ? GmuA1Us(GmuA1Now()-firstPublish) : 0;
+                    G->ElapsedMs=timing->ElapsedUs/1000;
+                    if (C->Reason==16) { ++timing->Timeouts; }
                     G->FailFrame=f; G->FailData25=data[25]; G->FailRptr=C->Rptr; G->FailWptr=C->WptrAfter; break;
                 }
                 st=GmuA1Pause(16);
                 if (!NT_SUCCESS(st))
-                { C->Reason=17; G->FailFrame=f; G->FailData25=data[25]; G->FailRptr=C->Rptr; G->FailWptr=C->WptrAfter; break; }
+                {
+                    timing->FailFrame=f;
+                    timing->ElapsedUs=GmuA1Us(GmuA1Now()-firstPublish); G->ElapsedMs=timing->ElapsedUs/1000;
+                    C->Reason=17; G->FailFrame=f; G->FailData25=data[25]; G->FailRptr=C->Rptr; G->FailWptr=C->WptrAfter; break;
+                }
             }
         }
         volatile ULONG* diagRegs[]={cp+6,cp+7,cp+0x21,cp+0x23,cp+0x24,cp+0x25,
@@ -4341,6 +4394,7 @@ static NTSTATUS GmuA1Submit(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const G
     if (NT_SUCCESS(st) && G->Checks!=0x3F) { C->Reason=13; st=STATUS_IO_DEVICE_ERROR; }
     if (NT_SUCCESS(st)) { C->Reason=0; }
     for (ULONG i=0;i<2;++i) { if (maps[i]!=NULL) { MmUnmapIoSpace(maps[i],PAGE_SIZE); } }
+    EpiSetValue(Diag,L"GpuGmuA1Timing",REG_BINARY,timing,sizeof(*timing));
     return st;
 }
 struct GMU_T1_TRACE {
@@ -7813,6 +7867,8 @@ static NTSTATUS GmuW3Watchdog(GMU_P2_CTX* X)
     s->W3Irq.Pending=0;
     return STATUS_SUCCESS;
 }
+#include "epi_w3_pipeline.inc"
+
 static BOOLEAN GmuW3bLive(PVOID Context)
 {
     GMU_P2_CTX* x=static_cast<GMU_P2_CTX*>(Context);
@@ -7824,6 +7880,7 @@ static VOID GmuW3bDiag(GMU_TEST* S,HANDLE Diag)
     EpiGpuIrqSnapshot(&S->Irq);
     EpiSetValue(Diag,L"GpuWddmIrq",REG_BINARY,&S->Irq,sizeof(S->Irq));
     if (S->W3b1) { EpiSetValue(Diag,L"GpuWddmIrqFence",REG_BINARY,&S->W3Irq,sizeof(S->W3Irq)); }
+    if (S->W3b2) { EpiSetValue(Diag,L"GpuWddmIrqQueue",REG_BINARY,&S->Pipe.T,sizeof(S->Pipe.T)); }
 }
 // One five-DWORD IRQ event, serialized with W-3a/W-2b/heartbeat on the owner.
 static NTSTATUS GmuW3bTrial(GMU_P2_CTX* X,volatile ULONG* Fence)
@@ -8040,7 +8097,8 @@ static NTSTATUS GmuP1Run(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const GMU_
             if (G->BeatsSubmitted>=GmuP1MaxBeats || KeQueryInterruptTime()-g_GmuP1Handover>=6600000000ULL) { EpiGpuSessionSetCause(3); break; }
             // A pending IRQ fence has a 100 ms deadline. Timer wakes only
             // service the watchdog; the ISR/DPC wakes the actual worker.
-            const ULONG waitMs=S->W3Irq.Pending ? 10UL : 100UL;
+            const ULONG waitMs=(S->W3Irq.Pending || (S->W3b2 && S->Pipe.T.RingUsed)) ? 10UL : 100UL;
+            BOOLEAN pipeBusy=FALSE;
             const ULONG woke=p2Open ? EpiGpuSessionWaitRequest(waitMs) : (EpiGpuSessionWait(waitMs) ? 1UL : 0UL);
             if (woke==2) { presentPending=TRUE; }
             if (woke==1) { GmuStep(Params,0x2220); break; }
@@ -8066,11 +8124,13 @@ static NTSTATUS GmuP1Run(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const GMU_
             if (S->W3b1)
             {
                 if (!S->Irq.TrialDone) { continue; } // never issue IRQ jobs before arming
-                st=GmuW3Watchdog(&px);
+                st=S->W3b2 ? GmuW3PipeService(&px) : GmuW3Watchdog(&px);
                 if (!NT_SUCCESS(st)) { EpiGpuSessionSetCause(4); break; }
-                if (S->W3Irq.Pending) { continue; }
+                if (!S->W3b2 && S->W3Irq.Pending) { continue; }
+                pipeBusy=S->W3b2 && (S->Pipe.T.InFlight!=0 || S->Pipe.T.RingUsed!=0 ||
+                    READ_REGISTER_ULONG(cp+0x12A)!=0 || (READ_REGISTER_ULONG(gpu+0x210)&~1UL)!=0);
                 // A stream of ISR/DPC wakes must not starve the heartbeat.
-                if (KeQueryInterruptTime()>=nextBeat)
+                if (!pipeBusy && KeQueryInterruptTime()>=nextBeat)
                 {
                     const ULONG n=G->BeatsSubmitted;
                     st=GmuP1Beat(S,Cc,T,G,W,cp,gpu,rptr,hw,words);
@@ -8082,7 +8142,7 @@ static NTSTATUS GmuP1Run(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const GMU_
                     }
                 }
             }
-            if (S->W3!=NULL)
+            if (S->W3!=NULL && !S->W3b2)
             {
                 EPI_W3_JOB job={};
                 if (EpiW3Take(&job))
@@ -8112,7 +8172,7 @@ static NTSTATUS GmuP1Run(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const GMU_
                     }
                 }
             }
-            if (w2b && EpiW2bTake(&S->W2Job))
+            if (!pipeBusy && w2b && EpiW2bTake(&S->W2Job))
             {
                 S->W2Pending=TRUE;
                 st=GmuG2Guard(S,Params,Cc,T,C,0x2400);
@@ -8122,7 +8182,7 @@ static NTSTATUS GmuP1Run(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const GMU_
                 if (NT_SUCCESS(st)) { EpiW2bComplete(&S->W2Job); S->W2Pending=FALSE; }
                 else { EpiGpuSessionSetCause(4); break; } // job stays pinned until detach
             }
-            if (presentPending)
+            if (!pipeBusy && presentPending)
             {
                 presentPending=FALSE;
                 EPI_P2_VIEW view={};
@@ -8152,6 +8212,14 @@ static NTSTATUS GmuP1Run(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const GMU_
                     EpiGpuSessionSetCause(4);
                 }
             }
+            if (S->W3b2 && NT_SUCCESS(st))
+            {
+                // Legacy users above finish at idle. Start a fresh accounting
+                // window there; otherwise retain every unconsumed ring word.
+                if (!pipeBusy) { S->Pipe.Initialized=FALSE; }
+                st=GmuW3PipeSubmit(&px);
+                if (!NT_SUCCESS(st)) { EpiGpuSessionSetCause(4); break; }
+            }
             if (NT_SUCCESS(st) && KeQueryInterruptTime()-lastDiag>=10000000ULL)
             {
                 lastDiag=KeQueryInterruptTime(); GmuP1Diag(Diag,G);
@@ -8165,7 +8233,14 @@ static NTSTATUS GmuP1Run(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const GMU_
             if (!NT_SUCCESS(disarm)) { S->IrqKeep=TRUE; if (NT_SUCCESS(st)) { st=disarm; } }
             GmuW3bDiag(S,Diag);
         }
-        if (S->W3b1 && S->W3Irq.Pending && !NT_SUCCESS(st))
+        if (S->W3b2 && S->Pipe.FailureValid && !NT_SUCCESS(st))
+        {
+            S->W3Job.Status=st; S->W3->Last=S->W3Job;
+            if (S->W3->Failed++==0) { S->W3->FirstBad=S->W3Job; }
+            if (!S->IrqKeep) { EpiW3Complete(&S->W3Job); } // one failure drains the whole DXGK queue
+            GmuW3Diag(Diag,S->W3,TRUE);
+        }
+        if (!S->W3b2 && S->W3b1 && S->W3Irq.Pending && !NT_SUCCESS(st))
         {
             S->W3Job.Status=st; S->W3->Last=S->W3Job;
             if (S->W3->Failed++==0) { S->W3->FirstBad=S->W3Job; }
@@ -8717,7 +8792,7 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
                      BOOLEAN GxOn, BOOLEAN GxReg, BOOLEAN ClearHalt, BOOLEAN Secvid, BOOLEAN AddrMode, BOOLEAN Hwcg,
                      BOOLEAN GxCfg, BOOLEAN StageE, BOOLEAN StageF, BOOLEAN G1, const UCHAR* Sqe, ULONG SqeLen,
                      BOOLEAN G2, BOOLEAN G3, BOOLEAN G3b, BOOLEAN G3c, BOOLEAN G4, BOOLEAN G5, BOOLEAN G5b,
-                     BOOLEAN Z1,const UCHAR* Zap,ULONG ZapLen,BOOLEAN S1,BOOLEAN R1,BOOLEAN D1,const ULONG* Disp,BOOLEAN V1,BOOLEAN A1,BOOLEAN T1,BOOLEAN W1,BOOLEAN M1,BOOLEAN Q1,BOOLEAN H1,BOOLEAN B1,BOOLEAN P1,BOOLEAN P2,BOOLEAN W2b,BOOLEAN W3a,BOOLEAN W3b0,BOOLEAN W3b1)
+                     BOOLEAN Z1,const UCHAR* Zap,ULONG ZapLen,BOOLEAN S1,BOOLEAN R1,BOOLEAN D1,const ULONG* Disp,BOOLEAN V1,BOOLEAN A1,BOOLEAN T1,BOOLEAN W1,BOOLEAN M1,BOOLEAN Q1,BOOLEAN H1,BOOLEAN B1,BOOLEAN P1,BOOLEAN P2,BOOLEAN W2b,BOOLEAN W3a,BOOLEAN W3b0,BOOLEAN W3b1,BOOLEAN W3b2)
 {
     PAGED_CODE();
     if (KeepCx == NULL) { return EPI_GMU_E_PRECOND; }
@@ -8725,6 +8800,7 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
     if (g_KeptGmu != NULL) { *KeepCx=TRUE; return EPI_GMU_E_TEARDOWN; }
     if (P2 && !P1) { return EPI_GMU_E_PRECOND; }
     if (W2b && !P2) { return EPI_GMU_E_PRECOND; }
+    if (W3b2 && !W3b1) { return EPI_GMU_E_PRECOND; }
     if (W3b1 && !W3b0) { return EPI_GMU_E_PRECOND; }
     if (W3b0 && !W3a) { return EPI_GMU_E_PRECOND; }
     if (W3a && !W2b) { return EPI_GMU_E_PRECOND; }
@@ -8820,6 +8896,7 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
     EpiSetValue(Diag,L"GpuGmuD1",REG_BINARY,NULL,0);
     EpiSetValue(Diag,L"GpuGmuV1",REG_BINARY,NULL,0);
     EpiSetValue(Diag,L"GpuGmuA1",REG_BINARY,NULL,0);
+    EpiSetValue(Diag,L"GpuGmuA1Timing",REG_BINARY,NULL,0);
     EpiSetValue(Diag,L"GpuGmuT1",REG_BINARY,NULL,0);
     EpiSetValue(Diag,L"GpuGmuW1",REG_BINARY,NULL,0);
     EpiSetValue(Diag,L"GpuGmuM1",REG_BINARY,NULL,0);
@@ -8831,6 +8908,7 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
     EpiSetValue(Diag,L"GpuSmmuGpuStreams",REG_BINARY,NULL,0);
     GMU_TEST* s=static_cast<GMU_TEST*>(ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(GMU_TEST),EPI_GMU_TAG));
     if (s==NULL) { ExFreePoolWithTag(p,EPI_GMU_TAG); return EPI_GMU_E_NOMEM; }
+    s->W3b2=W3b2; s->Pipe.T.Version=1; s->Pipe.T.Bytes=sizeof(s->Pipe.T);
     s->W3b1=W3b1; s->W3Irq.Version=1; s->W3Irq.Bytes=sizeof(s->W3Irq);
     s->W3b0=W3b0; s->Irq.Version=1; s->Irq.Bytes=sizeof(s->Irq);
     s->Irq.ArmStatus=s->Irq.DisarmStatus=s->Irq.TrialStatus=STATUS_NOT_FOUND;

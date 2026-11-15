@@ -29,6 +29,13 @@ static bool p2IsOpen=false;
 struct W3ReqRec { ULONG AtWait; EPI_W3_JOB Job; bool Taken=false,Done=false; };
 static std::vector<W3ReqRec*> w3Script;
 static W3ReqRec* w3Mailbox=nullptr;
+static std::vector<W3ReqRec*> w3PipeMailbox;
+static ULONG w3PipeFailSeq=0,w3PipeCloseDrained=0;
+static void ModelW3PipeIrq(ULONG seq) {
+    for(auto r:w3PipeMailbox) if(r->Taken && !r->Done && r->Job.Seq<=seq) {
+        r->Job.Status=STATUS_SUCCESS; r->Job.FenceSeen=seq; r->Done=true;
+    }
+}
 static bool w3Open=false,w3WakePending=false;
 static ULONG w3Opens=0,w3Closes=0,w3Wakes=0,w3Completed=0;
 static ULONG w3IrqCompleted=0;
@@ -42,10 +49,20 @@ static void ModelW3IrqDpc(ULONG seq) {
 VOID EpiGpuSessionWake() { w3WakePending=true; ++w3Wakes; }
 VOID EpiW3Open() { assert(p2IsOpen); w3Open=true; ++w3Opens; }
 BOOLEAN EpiW3Take(EPI_W3_JOB* j) {
+    if(w3PipePeer) {
+        for(auto r:w3PipeMailbox) if(!r->Taken) {r->Taken=true; *j=r->Job; return true;}
+        return false;
+    }
     if(!w3Mailbox || w3Mailbox->Taken) return false;
     w3Mailbox->Taken=true; *j=w3Mailbox->Job; return true;
 }
 VOID EpiW3Complete(const EPI_W3_JOB* j) {
+    if(w3PipePeer) {
+        assert(!irqMockArmed && !NT_SUCCESS(j->Status));
+        ++w3Completed; w3PipeFailSeq=static_cast<ULONG>(j->Seq);
+        for(auto r:w3PipeMailbox) if(!r->Done) {r->Done=true; r->Job.Status=j->Status;}
+        return;
+    }
     if (w3b1Events) { assert(!irqMockArmed); }
     if (!w3Mailbox || j->Seq!=w3Mailbox->Job.Seq) { return; } // already retired by ISR/DPC
     assert(w3Mailbox->Taken && !w3Mailbox->Done);
@@ -53,6 +70,10 @@ VOID EpiW3Complete(const EPI_W3_JOB* j) {
 }
 VOID EpiW3Close() {
     w3Open=false; ++w3Closes;
+    if(w3PipePeer) {
+        assert(!irqMockArmed);
+        for(auto r:w3PipeMailbox) if(!r->Done) {r->Done=true; r->Job.Status=-100; ++w3PipeCloseDrained;}
+    }
     if(w3Mailbox) {w3Mailbox->Job.Status=-100; w3Mailbox->Done=true; w3Mailbox=nullptr;}
 }
 static ULONG p2Opens=0,p2Closes=0,p2Disables=0,p2Presents=0,p2Fails=0,p2Cancelled=0;
@@ -88,8 +109,27 @@ VOID EpiP2Stats(EPI_P2_STATS* Stats)
 ULONG EpiGpuSessionWaitRequest(ULONG Milliseconds)
 {
     assert(p2IsOpen); // the real wait uses the request event, which only exists while the mailbox is open
-    if(w3Open && !w3Mailbox && !w3Script.empty() && w3Script.front()->AtWait<=p1Waits+1) {
+    if(w3PipePeer && w3Open) {
+        ULONG busy=0;
+        for(auto r:w3PipeMailbox) if(!r->Done || !r->Taken) ++busy;
+        while(busy<8 && !w3Script.empty() && w3Script.front()->AtWait<=p1Waits+1) {
+            w3PipeMailbox.push_back(w3Script.front()); w3Script.erase(w3Script.begin());
+            ++busy; EpiGpuSessionWake();
+        }
+    }
+    if(!w3PipePeer && w3Open && !w3Mailbox && !w3Script.empty() && w3Script.front()->AtWait<=p1Waits+1) {
         w3Mailbox=w3Script.front(); w3Script.erase(w3Script.begin()); EpiGpuSessionWake();
+    }
+    if(w3PipePeer && w3WakePending) {
+        // The real wait prioritizes the present event over owner-mailbox wake.
+        for(auto it=p2Script.begin();it!=p2Script.end() && !p2Mailbox;) {
+            if((*it)->AtWait<=p1Waits+1) {p2Mailbox=*it; it=p2Script.erase(it);} else ++it;
+        }
+        if(p2Mailbox) {
+            w3WakePending=false; ++p1Waits;
+            if(p1ReturnTime==0 && p1Handovers && !p1NoReturn) p1ReturnTime=testInterruptTime;
+            return 2;
+        }
     }
     if(w3WakePending) {
         w3WakePending=false; ++p1Waits;
@@ -441,6 +481,9 @@ static void GpuHeapUnitCases() {
 }
 int main(int argc,char** argv) {
     GpuHeapUnitCases();
+    assert(EpiGmuProbe2Valid(0xBFFFFE80,0x1FFFF));
+    assert(EpiGmuWddmProbeValid(2,2,0xBFFFFE80,0x1FFFF));
+    assert(!EpiGmuProbe2Valid(0xBFFFFE80,0x17FFF));
     assert(EpiGmuProbe2Valid(0xBFFFFE80,0xFFFF));
     assert(EpiGmuWddmProbeValid(2,2,0xBFFFFE80,0xFFFF));
     assert(!EpiGmuProbe2Valid(0xBFFFFE80,0xBFFF));
@@ -1998,6 +2041,7 @@ int main(int argc,char** argv) {
             const auto seedA1=[&]() {
                 seedV1(); allowA1Writes=true; a1FenceForever=false; a1BadSq=false; a1BadBg=false; a1Outside=false; a1Odd=true; a1SaveFails=false;
                 a1StopFrame=0xFFFFFFFF; a1WrongFrame=0xFFFFFFFF; a1ErrorFrame=0xFFFFFFFF; a1FenceDrops=0; a1DelayUs=0; a1Fences=3;
+                a1ProgressDelayUs=a1ResumeDelayUs=0; a1ResumeFrame=0xFFFFFFFF; a1ResumeUsed=false;
                 a1Pending=0xFFFFFFFF; a1Due=0; a1Writes.clear(); a1Frames.clear(); a1Progress.clear(); a1Vertices.clear();
                 std::memcpy(cpRing.data()+0x5100/4,GmuV1Ib,sizeof(GmuV1Ib));
                 std::memcpy(cpRing.data()+0x5400/4,GmuV1Fs,sizeof(GmuV1Fs));
@@ -2026,6 +2070,48 @@ int main(int argc,char** argv) {
                 assert(a1Vertices[fr][pass*48+i-48]==GmuA1VertexWord(fr%120,pass!=0,i));
             seedA1(); initA1(); a1DelayUs=200;
             assert(submitA1()==0 && a1.FenceMaxUs==200 && a1.FenceTotalUs==48200 && a1.ElapsedMs==3888);
+            assert(sizeof(a1)==464 && sizeof(probe.A1Timing)==36);
+            assert(probe.A1Timing.FrameMaxWaitUs==200 && probe.A1Timing.ElapsedUs==3888200);
+            assert(std::memcmp(a1TimingSnapshot,&probe.A1Timing,sizeof(probe.A1Timing))==0);
+            // Coarse registry progress can take much longer than 100 ms in
+            // total; it never spends the next frame's publication budget.
+            seedA1(); initA1(); a1DelayUs=200; a1ProgressDelayUs=200000;
+            assert(submitA1()==0 && a1.Checks==0x3F && a1.FramesDone==241);
+            assert(probe.A1Timing.ElapsedUs==6888200 && probe.A1Timing.FrameMaxWaitUs==200);
+            assert(probe.A1Timing.Timeouts==0 && probe.A1Timing.FailFrame==0xFFFFFFFF);
+            // Owner resumes after 150 ms, but the frame already completed.
+            // All 241 frames and unchanged final pixel/fence/idle checks pass.
+            seedA1(); initA1(); a1DelayUs=200; a1ResumeFrame=160; a1ResumeDelayUs=150000;
+            assert(submitA1()==0 && a1ResumeUsed && a1.FramesDone==241 && a1.Checks==0x3F);
+            assert(probe.A1Timing.FrameMaxWaitUs==150000 && a1.FenceMaxUs==150000);
+            assert(probe.A1Timing.ElapsedUs==4038000 && !probe.A1Timing.Timeouts);
+            assert(a1.DataAfter[2]==0xA10000F0 && a1.Cp.Rptr==2278 && a1.Cp.WptrAfter==2278 && a1.Cp.ShadowAfter==2278);
+            // Completion at the deadline wins, while incomplete work still
+            // times out at 100 ms. No whole-run 100 ms/1 s limit is imposed.
+            seedA1(); initA1(); a1DelayUs=100000;
+            assert(submitA1()==0 && a1.FramesDone==241 && a1.FenceMaxUs==100000 && !probe.A1Timing.Timeouts);
+            seedA1(); initA1(); a1DelayUs=100100;
+            assert(submitA1()==STATUS_IO_TIMEOUT && a1.FailFrame==0 && a1.FramesDone==0 && a1.Cp.Reason==16);
+            assert(probe.A1Timing.FrameWaitUs==100000 && probe.A1Timing.ElapsedUs==100000 && probe.A1Timing.Timeouts==1);
+            // Genuine frame-160 stall records both wall time since the first
+            // publication (including progress writes/pacing) and max wait.
+            seedA1(); initA1(); a1DelayUs=200; a1ProgressDelayUs=40000; a1StopFrame=160;
+            assert(submitA1()==STATUS_IO_TIMEOUT && a1.FailFrame==160 && a1.FramesDone==160 && a1.Cp.Reason==16);
+            assert(probe.A1Timing.ElapsedUs==3092000 && probe.A1Timing.FrameWaitUs==100000 && probe.A1Timing.FrameMaxWaitUs==100000);
+            assert(probe.A1Timing.FailFrame==160 && probe.A1Timing.Timeouts==1 && d1Band==bandBefore && a1.RestoreMismatch==0);
+            assert(std::memcmp(a1TimingSnapshot,&probe.A1Timing,sizeof(probe.A1Timing))==0);
+            // A progress-write failure has no frame publication/wait but its
+            // elapsed run time still includes the slow guard that failed.
+            seedA1(); initA1(); a1DelayUs=200; a1ProgressDelayUs=200000; failGmuStep=0x1B41;
+            assert(submitA1()==STATUS_IO_DEVICE_ERROR && a1.FailFrame==16 && a1.FramesDone==16);
+            assert(probe.A1Timing.ElapsedUs==459200 && probe.A1Timing.FrameWaitUs==0 && probe.A1Timing.FrameMaxWaitUs==200);
+            assert(!probe.A1Timing.Timeouts); failGmuStep=0xFFFFFFFF;
+            // A late but completed fence must not conceal a GPU error.
+            seedA1(); initA1(); a1DelayUs=200; a1ResumeFrame=160; a1ResumeDelayUs=150000; a1ErrorFrame=160;
+            assert(submitA1()==STATUS_IO_DEVICE_ERROR && a1.FailFrame==160 && a1.Cp.Reason==14 && !probe.A1Timing.Timeouts);
+            assert(probe.A1Timing.FrameWaitUs==150000 && probe.A1Timing.FrameMaxWaitUs==150000);
+            assert(GmuA1Us(0)==0 && GmuA1Us(1)==1 && GmuA1Us(11)==2 && GmuA1Us(~0ULL)==0xFFFFFFFFUL);
+            std::puts("A-1 timing tests passed: slow progress, late owner, deadline, real stall, failure diagnostics, unchanged success predicate");
             for(ULONG bad=0;bad<5;++bad) {
                 seedA1(); initA1();
                 if(bad==0) a1BadSq=true;
@@ -3154,6 +3240,124 @@ int main(int argc,char** argv) {
                 probe.W3b0=probe.W3b1=false; probe.W3=nullptr; probe.W3Irq={}; w3Active=false;
                 w3Script.clear(); w3Mailbox=nullptr;
             }
+            // W-3b-2 production pipeline with delayed CP (WPTR is independent
+            // of RPTR). Retire only through the cumulative NC fence value.
+            const auto endPipe=[&]() {
+                w3PipePeer=w3PipeShadowHold=false; w3b1Events=irqMockArmed=false;
+                w3IrqNotify=nullptr; w3PipePackets.clear(); w3PipeMailbox.clear();
+                probe.W3b0=probe.W3b1=probe.W3b2=false; probe.W3=nullptr;
+                probe.Pipe={}; probe.W3Irq={}; w3Active=false; *GmuCfgReg(0x38)=0;
+            };
+            const auto prepPipe=[&](ULONG cursor) {
+                endPipe(); prepW3(cursor); probe.W3=&z3; probe.W3b0=probe.W3b1=probe.W3b2=true;
+                probe.Irq.TrialDone=1; w3b1Events=irqMockArmed=w3PipePeer=true;
+                *GmuCfgReg(0x38)=1UL<<20; w3PipeAutoEvery=w3PipePartial=w3PipePosted=0;
+                w3IrqNotify=ModelW3PipeIrq;
+            };
+            for(ULONG cursor:{1363UL,4094UL}) {
+                prepPipe(cursor); W3ReqRec jobs[11]={};
+                for(ULONG i=0;i<8;++i) {jobs[i].Job=fenceJob(i+1); w3PipeMailbox.push_back(&jobs[i]);}
+                const auto begin=testInterruptTime;
+                assert(GmuW3PipeSubmit(&wx)==0 && testInterruptTime==begin);
+                assert(probe.Pipe.T.InFlight==8 && probe.Pipe.T.MaxInFlight==8 && w3PipePosted==8);
+                assert(probe.Pipe.T.RingUsed==40 && *GmuCfgReg(0x806)==cursor);
+                assert(*GmuCfgReg(0x807)==(cursor+40)%4096 && hwork.W2Extra==cursor-1363+40);
+                for(ULONG i=0;i<8;++i) assert(cpRing[(cursor+5*i+4)%4096]==i+1);
+                assert(GmuW3PipeSubmit(&wx)==0 && w3PipePosted==8); // depth bound, no overwrite
+                testInterruptTime=begin+400000; W3PipeComplete(3);
+                assert(GmuW3PipeService(&wx)==0 && probe.Pipe.T.InFlight==5 && z3.Good==3);
+                for(ULONG i=8;i<11;++i) {jobs[i].Job=fenceJob(i+1); w3PipeMailbox.push_back(&jobs[i]);}
+                assert(GmuW3PipeSubmit(&wx)==0 && probe.Pipe.T.InFlight==8 && w3PipePosted==11);
+                testInterruptTime=begin+999999;
+                assert(GmuW3PipeService(&wx)==0 && !probe.Pipe.T.Watchdogs);
+                testInterruptTime=begin+1000000;
+                assert(GmuW3PipeService(&wx)==STATUS_IO_TIMEOUT && probe.W3Job.Seq==4);
+                assert(probe.Pipe.T.Watchdogs==1 && probe.Pipe.T.FenceSeen==3 && probe.Pipe.T.LastSeq==11);
+                endPipe();
+            }
+            // Early fence/RPTR, late shadow: reserve 4095 words, leave one word
+            // empty, refuse Take before room, then resume across ring wrap.
+            prepPipe(4094); w3PipeAutoEvery=1; w3PipeShadowHold=true;
+            for(ULONG seq=1;seq<=819;++seq) {
+                EPI_W3_JOB j=fenceJob(seq);
+                assert(GmuW3PipePost(&wx,&j)==0 && GmuW3PipeService(&wx)==0);
+            }
+            assert(probe.Pipe.T.RingUsed==4095 && probe.Pipe.T.InFlight==0 && z3.Good==819);
+            W3ReqRec afterFull={}; afterFull.Job=fenceJob(820); w3PipeMailbox.push_back(&afterFull);
+            const auto ringFullCopy=cpRing;
+            assert(GmuW3PipeSubmit(&wx)==0 && !afterFull.Taken && cpRing==ringFullCopy);
+            assert(probe.Pipe.T.RingWaits && probe.Pipe.T.MaxRingUsed==4095);
+            *g2Shadow=*GmuCfgReg(0x806); w3PipeShadowHold=false;
+            assert(GmuW3PipeSubmit(&wx)==0 && afterFull.Taken && GmuW3PipeService(&wx)==0);
+            assert(probe.Pipe.T.InFlight==0 && probe.Pipe.T.RingUsed==0 && probe.Pipe.T.LastSeq==820);
+            endPipe();
+            // A written fence cannot hide a stuck shadow or busy CP. These
+            // are drain failures, not the oldest-fence watchdog.
+            for(ULONG stuck=0;stuck<2;++stuck) {
+                prepPipe(1363); w3PipeAutoEvery=1; w3PipeShadowHold=(stuck==0);
+                EPI_W3_JOB j=fenceJob(1); const auto begin=testInterruptTime;
+                assert(GmuW3PipePost(&wx,&j)==0);
+                if(stuck==1) *GmuCfgReg(0x210)=3;
+                assert(GmuW3PipeService(&wx)==0 && !probe.Pipe.T.InFlight);
+                testInterruptTime=begin+1000000;
+                assert(GmuW3PipeService(&wx)==STATUS_IO_TIMEOUT && probe.Pipe.T.DrainTimeouts==1);
+                assert(probe.Pipe.T.Watchdogs==0); endPipe();
+            }
+            // Invalid/noncontiguous sequence cannot write a packet. A corrupt
+            // fence is not mistaken for cumulative completion of valid jobs.
+            prepPipe(1363); EPI_W3_JOB gap=fenceJob(2); const auto noGap=cpRing;
+            assert(GmuW3PipePost(&wx,&gap)==STATUS_INVALID_PARAMETER && cpRing==noGap && !w3PipePosted);
+            gap=fenceJob(1); assert(GmuW3PipePost(&wx,&gap)==0); *w3Fence=2;
+            assert(GmuW3PipeService(&wx)==STATUS_IO_DEVICE_ERROR && probe.Pipe.T.InFlight==1);
+            endPipe();
+            // Main owner loop: batch IRQ retire, hang, partial progress,
+            // stop/cancel, bad job, empty mailbox, and jobs CPU-drained before
+            // Take. Failure Complete is called once and only after disarm.
+            for(ULONG mode=0;mode<9;++mode) {
+                probe.W3=nullptr; w3Active=false; cpSmmu.wddm=false; testFaultFsr=2;
+                prepP2(true); attachW3(); probe.W3=&z3; probe.W3b0=probe.W3b1=probe.W3b2=true;
+                probe.Pipe={}; probe.W3Irq={}; probe.Irq={}; cpSmmu.wddm=true; testFaultFsr=0;
+                w3PipePeer=w3b1Events=true; w3PipePackets.clear(); w3PipeMailbox.clear();
+                w3PipeAutoEvery=(mode==1 || mode==3 || mode==4) ? 0UL : 8UL;
+                w3PipePartial=mode==2 ? 3UL : 0UL; w3PipePosted=w3PipeFailSeq=w3PipeCloseDrained=0;
+                w3IrqNotify=ModelW3PipeIrq; w3Open=w3WakePending=false; w3Completed=0;
+                w3Mailbox=nullptr; w3Script.clear(); irqDisarms=0;
+                p1StopAfter=mode==3 ? 2UL : ((mode==1 || mode==2) ? 30UL : 9UL);
+                W3ReqRec jobs[24]={}; const ULONG count=mode==5 ? 0UL : ((mode==0 || mode==6 || mode==8) ? 24UL : 8UL);
+                for(ULONG i=0;i<count;++i) {
+                    jobs[i].AtWait=1; jobs[i].Job=fenceJob(i+1);
+                    if(mode==4 && i==3) jobs[i].Job.Seq=6;
+                    if(mode==8 && i>=8) jobs[i].AtWait=5;
+                    if(mode==6 && i<8) jobs[i].Done=true; // CPU drain before owner Take
+                    w3Script.push_back(&jobs[i]);
+                }
+                if(mode==7 || mode==8) newReq(mode==7 ? 1UL : 2UL,{{0,0,10,10}});
+                if(mode==7) p1ErrorBeat=7; // six self-test jobs, first heartbeat, then failing P-2
+                const NTSTATUS result=runP2();
+                assert(irqDisarms==1 && !irqMockArmed);
+                if(mode==0 || mode==6 || mode==8) {
+                    assert(result==0 && probe.Pipe.T.MaxInFlight==8 && probe.Pipe.T.InFlight==0);
+                    assert(w3PipePosted==24 && z3.Good==24 && w3Completed==0 && !probe.Pipe.T.Watchdogs);
+                    assert(probe.Pipe.T.LastSeq==24 && probe.Pipe.T.FenceSeen==24 && p1.BeatsDone>=1);
+                } else if(mode==1 || mode==2) {
+                    assert(result==STATUS_IO_TIMEOUT && w3Completed==1 && probe.Pipe.T.Watchdogs==1);
+                    assert(w3PipeFailSeq==(mode==1 ? 1UL : 4UL));
+                    for(const auto& j:jobs) if(j.Taken) assert(j.Done);
+                } else if(mode==3) {
+                    assert(result==0 && w3Completed==0 && probe.Pipe.T.InFlight==8 && !probe.Pipe.T.Watchdogs);
+                    for(ULONG i=0;i<8;++i) assert(jobs[i].Taken && !jobs[i].Done);
+                } else if(mode==4) {
+                    assert(result==STATUS_INVALID_PARAMETER && w3Completed==1 && w3PipeFailSeq==6 && w3PipePosted==3);
+                } else if(mode==7) {
+                    assert(result==STATUS_IO_DEVICE_ERROR && p2Fails==1 && w3PipePosted==0 && w3Completed==0);
+                } else { assert(result==0 && w3PipePosted==0 && w3Completed==0); }
+                if(mode==8) assert(p2Presents==1 && !p2Fails);
+                finalP2(NT_SUCCESS(result) ? EPI_GMU_OK : EPI_GMU_E_CP,false);
+                EpiW3Close(); if(mode==3) assert(w3PipeCloseDrained==8);
+                for(ULONG i=0;i<count;++i) if(jobs[i].Taken) assert(jobs[i].Done);
+                endPipe(); w3Script.clear(); w3Mailbox=nullptr;
+            }
+            std::puts("W-3b-2 owner tests passed: pipeline, oldest deadline, partial/cumulative fences, wrap/space, drain, failure, stop, legacy coexistence");
             w3Fence=nullptr; cpSmmu.wddm=false; testFaultFsr=2;
             allowP1Writes=false; p1Active=false;
             h1Heap=nullptr; h1Active=false; allowH1Writes=false;

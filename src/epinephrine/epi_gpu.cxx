@@ -873,7 +873,8 @@ static ULONG EpiGpuCxTest(HANDLE hParams, HANDLE hDiag, ULONG Flags, ULONG Flags
                                                (Flags2 & EPI_GMU_PROBE2_W2B) ? TRUE : FALSE,
                                                (Flags2 & EPI_GMU_PROBE2_W3A) ? TRUE : FALSE,
                                                (Flags2 & EPI_GMU_PROBE2_W3B0) ? TRUE : FALSE,
-                                               (Flags2 & EPI_GMU_PROBE2_W3B1) ? TRUE : FALSE);
+                                               (Flags2 & EPI_GMU_PROBE2_W3B1) ? TRUE : FALSE,
+                                               (Flags2 & EPI_GMU_PROBE2_W3B2) ? TRUE : FALSE);
         EpiSetDword(hDiag, L"GpuGmuStatus", gmuStatus);
         if (gmuStatus != EPI_GMU_OK) { status = 16; }
         // No further probes after boot, especially when teardown retained the CX window.

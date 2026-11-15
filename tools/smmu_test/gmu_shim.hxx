@@ -135,6 +135,9 @@ static bool allowA1Writes=false,a1FenceForever=false,a1BadSq=false,a1BadBg=false
 static ULONG a1StopFrame=0xFFFFFFFF,a1WrongFrame=0xFFFFFFFF,a1ErrorFrame=0xFFFFFFFF,a1FenceDrops=0,a1DelayUs=0,a1Fences=3;
 static ULONG a1Pending=0xFFFFFFFF;
 static ULONGLONG a1Due=0;
+static ULONG a1ProgressDelayUs=0,a1ResumeFrame=0xFFFFFFFF,a1ResumeDelayUs=0;
+static bool a1ResumeUsed=false;
+static ULONG a1TimingSnapshot[9]={};
 static std::vector<ULONG> a1Writes,a1Frames,a1Progress;
 static std::vector<std::vector<ULONG>> a1Vertices;
 inline ULONG* GmuCfgReg(ULONG reg);
@@ -405,6 +408,11 @@ static ULONGLONG p1StopTime=0,p1ReturnTime=0;
 static std::vector<ULONG> p1Writes;
 static ULONG p1ExtraWords=0;
 static bool w3bTrial=false,w3b1Events=false,w3b1Hang=false;
+static bool w3PipePeer=false,w3PipeShadowHold=false;
+struct W3PipePacket { ULONG Target,Seq; };
+static std::vector<W3PipePacket> w3PipePackets;
+static ULONG w3PipePosted=0,w3PipeAutoEvery=0,w3PipePartial=0;
+static void W3PipeComplete(ULONG through);
 static void (*w3IrqNotify)(ULONG)=nullptr;
 static bool w3Active=false,w3Hang=false,w3WrongFence=false;
 static volatile ULONG* w3Fence=nullptr;
@@ -554,8 +562,22 @@ inline void* GmuMap(PHYSICAL_ADDRESS a,SIZE_T size,ULONG protection) {
     for(ULONG i=0;i<RTL_NUMBER_OF(bases);++i) if(static_cast<ULONGLONG>(a.QuadPart)==bases[i]) return gPages[i];
     assert(false); return nullptr;
 }
+static void W3PipeComplete(ULONG through) {
+    ULONG seen=0;
+    while(!w3PipePackets.empty() && w3PipePackets.front().Seq<=through) {
+        const auto packet=w3PipePackets.front(); w3PipePackets.erase(w3PipePackets.begin());
+        *w3Fence=packet.Seq; seen=packet.Seq;
+        *GmuCfgReg(0x806)=packet.Target;
+        if(!w3PipeShadowHold) *g2Shadow=packet.Target;
+        *GmuCfgReg(0x92A)=0; *GmuCfgReg(0x210)=1;
+    }
+    if(seen && w3IrqNotify) w3IrqNotify(seen);
+}
 inline ULONG GmuMmioRead(volatile ULONG* p) {
     if(D1BandPointer(p)) return *p;
+    if(a1Pending!=0xFFFFFFFF && a1Pending==a1ResumeFrame && !a1ResumeUsed) {
+        testInterruptTime+=static_cast<ULONGLONG>(a1ResumeDelayUs)*10; a1ResumeUsed=true;
+    }
     if(a1Pending!=0xFFFFFFFF && testInterruptTime>=a1Due) A1PeerComplete(a1Pending);
     if(t1Pending && testInterruptTime>=t1Due) T1PeerComplete();
     if(h1Active) H1Drain();
@@ -579,6 +601,21 @@ inline void GmuMmioWrite(volatile ULONG* p,ULONG v) {
     }
     ++gmuWrites;
     assert(p!=GmuCfgReg(0x38)); // MASK is never written, including in G-3c
+    if(w3PipePeer && p==GmuCfgReg(0x807) && g2Ring[*p]==0x70460004) {
+        const ULONG pos=*p,count=(v+4096-pos)%4096;
+        const bool trial=g2Ring[(pos+2)%4096]==0x70300004;
+        assert(count==5 && g2Ring[(pos+1)%4096]==0x80000004);
+        assert(g2Ring[(pos+2)%4096]==(trial ? 0x70300004UL : 0x70300000UL));
+        assert(g2Ring[(pos+3)%4096]==0xFFFFFFFF && w3Fence);
+        const ULONG seq=g2Ring[(pos+4)%4096];
+        *p=v; ++w3Pubs; p1ExtraWords+=5; gPages[2][0x313]=0;
+        if(trial) {
+            w3Fence[1]=seq; *GmuCfgReg(0x806)=v; *g2Shadow=v; return;
+        }
+        w3PipePackets.push_back({v,seq}); ++w3PipePosted;
+        if(w3PipeAutoEvery && w3PipePosted%w3PipeAutoEvery==0) W3PipeComplete(w3PipePartial ? w3PipePartial : seq);
+        return;
+    }
     if(w3Active && (p==GmuCfgReg(0x831) || p==GmuCfgReg(0x801) || p==GmuCfgReg(0x805))) { assert(false); }
     if(w3Active && p==GmuCfgReg(0x807) && g2Ring[*GmuCfgReg(0x806)]==0x70460004) {
         const ULONG pos=*GmuCfgReg(0x806),count=(v+4096-pos)%4096;
@@ -1137,7 +1174,10 @@ inline NTSTATUS GmuDword(HANDLE,const wchar_t* name,ULONG v) {
         if(v==0x1E03 && allowM1Writes) m1Active=true;
         if(v==0x1D03 && allowW1Writes) w1Active=true;
         if(v>=0x1D40 && v<=0x1D4A) w1Progress.push_back(v);
-        if(v>=0x1B40 && v<=0x1B4F) a1Progress.push_back(v);
+        if(v>=0x1B40 && v<=0x1B4F) {
+            a1Progress.push_back(v);
+            testInterruptTime+=static_cast<ULONGLONG>(a1ProgressDelayUs)*10;
+        }
         if(v==0x1931 || v==0x1A31 || v==0x1B31 || v==0x1C31 || v==0x1D31 || v==0x1E31 || v==0x1F31 || v==0x2031 || v==0x2131) d1Restoring=true;
         if(v==g3cMaskChangeStep) *GmuCfgReg(0x38)=1;
         if(v==0x1009) { g3cPolling=true; g3cSample=0; }
@@ -1154,6 +1194,9 @@ static std::vector<std::vector<UCHAR>> w2FaultSnapshots;
 static ULONG failW2FaultSaveAt=0xFFFFFFFF;
 static ULONG failZapQuerySave=0xFFFFFFFF;
 inline NTSTATUS EpiSetValue(HANDLE,const wchar_t* name,ULONG,const void* value,ULONG size) {
+    if(std::wcscmp(name,L"GpuGmuA1Timing")==0 && value && size) {
+        assert(size==sizeof(a1TimingSnapshot)); std::memcpy(a1TimingSnapshot,value,size);
+    }
     if(std::wcscmp(name,L"GpuWddmMmuFault")==0 && value && size) {
         if(w2FaultSnapshots.size()==failW2FaultSaveAt) return STATUS_IO_DEVICE_ERROR;
         const UCHAR* p=static_cast<const UCHAR*>(value); w2FaultSnapshots.emplace_back(p,p+size);

@@ -7928,6 +7928,51 @@ v131 の実機結果（2026-11-15、再起動後 1 回、v131a）：**合格。*
 - 記録：scratchpad の `irq_v131a.bin`、`irqf_v131a.bin`、`trace_v131a.bin`、`fence_v131a.bin`。
 - 次：W-3b-2（同時に GPU に置く job を最大 N 件、N 件の mailbox、CPU engine への戻り）。
 
+W-3b-2 の DXGK 側の実装（v132 / v133 の owner 側と合わせて実機で合格。下記）：
+
+- `epi_w3_worker.inc` を書き直した。W-3b-1 の 1 件の slot と、1 件ずつの request（worker の stack 上の `EPI_W3_REQUEST`）は廃止した。代わりに、最大 8 件（`EPI_W3_DEPTH`）の ring `g_W3Ring` と、窓 `[Head, Tail)` を使う。`EPI_W3_JOB`（64 byte）と Open / Take / Complete / Close の名前と形は変えていない。
+- worker（`EpiW3Submit`、`EpiWddmRunQueue` から呼ぶ）：CPU で仕事を終えてから、job を `Tail` に置いて公開する（`g_W3Lock` の中で slot を書いてから `Tail` を進める）。owner を起こして、待たずに次の submission に進む。TRUE を返した fence は、この loop では報告しない。ring に空きがなければ、空くまで待つ（DPC、owner の失敗、Close で起きる。1 回 1 秒まで）。
+- 退かせ方（retire）：job は必ず `Seq` の順に退く。1 回の retire で退いた中で最も新しい fence を、`DXGK_INTERRUPT_DMA_COMPLETED` で 1 回だけ報告する（それ以前の fence も完了と扱われる）。`Head` を動かすのは ISR と同期した場所だけで、`Tail` を動かすのは worker だけ。ISR は lock なしで窓を読める。
+  - ISR：`EpiGpuIsr` の `FenceSeq`（fence page の Seq32）までを退かせる。`Tail` 以上の値（公開していない Seq）は何も退かせない。退いた後の同じ値や古い値は `W3bIsrDup`、それ以外は `W3bIsrUnknown`。
+  - owner の `EpiW3Complete`（Status が成功で、FenceSeen == Seq）：その Seq までを、worker の adapter の `DxgkCbSynchronizeExecution` の中で退かせる。polling する owner（W-3a の形）向け。IRQ を使う owner は呼ばなくてよい。
+- drain（窓の中を全部まとめて CPU engine で報告する。CPU の仕事は終わっているので常に正しい。`W3Fallback` と `W3bDrainFences` に数える）。行うのは次のとき：
+  - owner の失敗（成功でない Status、または FenceSeen != Seq の Complete）。drain した後に W-3 を無効にする（`W3LastBad` に記録）。
+  - `EpiW3Close`。無効にはしない。その後の fence は、mailbox が閉じているので CPU engine で報告する。
+  - 最も古い job が 1 秒進まないとき（`EpiW3Service`。worker は 1 秒ごとに起きる）。無効にして、`W3LastBad` は Status=STATUS_IO_TIMEOUT にする。同期の中で、その job がまだ最も古いことを確かめてから行う。
+  - preemption（DMA_PREEMPTED を報告する前）と、CPU engine での報告の前。in flight の fence より先に、後の fence を報告しないようにするため。
+- reset（`ResetFromTimeout` / `ResetEngine`）：窓を報告せずに捨てる（abort）。停止（`EpiW3ForgetAfterStop`）でも捨てて、同期の中で `Seq` を 1 に戻す。
+- drain で報告した job を、owner がまだ Take していないことがある（preemption など）。その job は後で Take できる。owner は普段どおり投入してよく、その fence の割り込みは `W3bIsrDup` として無視される。ring の空きは `min(Head, TakeSeq)` から数えるので、Take されていない job は上書きされない。drain の後、ring が Take されていない job で埋まったままなら、owner が止まっていると見なす（無効にする。Status=STATUS_DEVICE_BUSY）。
+- 停止の順番の注意：`bdd.cxx` は `EpiWddmStop` の前に `EpiWddmSetIsrInterface(NULL)` を呼ぶ。そのため、retire の同期には `EpiWddmSyncIsr` ではなく、worker の `W->Dxgk` を使う（`EPI_W3_SYNC`）。
+- trace：v18 のまま。`W3bInFlightMax`（最大 8）と `W3bDrainFences` が入る。`W3SumUs` / `W3MaxUs` は、投入から退くまでの時間（全経路の合計）。`W3bSubmitToIrqSumUs` / `MaxUs` は、ISR で退いた job の分だけ。
+- 確認：`tools/smmu_test/w3_test.cxx` を 17 ケースに書き直した（pipeline、順序どおりの ISR retire と最新の fence だけの報告、Dup / Unknown、polling owner の Complete、誤った fence、owner のエラー、Take していない job への Complete、Close、1 秒の timeout と Expect の確認、ring が満杯で ISR を待つ、満杯のまま進まない、preemption の drain と Take されていない job、owner が止まったとき、reset、adapter がないとき、停止、Seq の 0x7FFFFFFF → 0x80000000）。すべてのホスト試験、ARM64 Release build（警告 0）、stack check（PASS、1904 byte）、ISR の配置検査に合格。
+- v131 の owner（1 件ずつ Take する）でも動く。その場合 `W3bInFlightMax` は ring の上では大きくなるが、GPU に同時に置かれるのは 1 件。
+
+W-3b-2 の owner 側（ユーザー）に必要なこと：
+
+- opt-in の bit を 1 つ足す（案：`EpiGpuProbe2` bit16 = 0x10000、W-3b-1 が前提、全 flags 0x1FFFF）。
+- 前の job の完了を待たずに `EpiW3Take` を続けて呼び、取れた job を順に ring に置く。DXGK 側は最大 8 件まで出す。`Seq` は 1 ずつ増える（drain の後も飛ばない）。
+- watchdog は、GPU に置いた中で最も古い job で判定する。fence page の DWORD0 が 100 ms 以内にその `Seq` に届かなければ失敗とする。
+- 失敗のときは、disarm した後に、失敗した job で `EpiW3Complete` を 1 回呼ぶ（Status は失敗の値）。DXGK 側が、GPU に置いたままの job を含めて全部 CPU engine で報告し、W-3 を無効にする。残りの job に Complete を返す必要はない。
+- 停止のときは `EpiW3Close` だけでよい。GPU に置いたままの job も、DXGK 側が drain で報告する。
+- heartbeat / W-2b / P-2 の packet は、IRQ の job の間に入ってよい（ring は CP の上で直列）。ring の空きは、まだ drain されていない packet の分を空けておくこと。
+
+W-3b-2 の owner 側（v132、ユーザー実装。[W3B2_OWNER.md](W3B2_OWNER.md)）：`EpiGpuProbe2` bit16（`EPI_GMU_PROBE2_W3B2=0x10000`、全 flags 0x1FFFF）。`epi_w3_pipeline.inc` で最大 8 件の job を待たずに続けて投入する。watchdog は最も古い job の投入時刻から 100 ms。ring の空きは RPTR と shadow の小さいほうから数える。失敗のときは disarm の後に Complete を 1 回、停止のときは Close だけ。新しい診断 `EpiDiag/GpuWddmIrqQueue`（52 byte）。
+
+v132 の実機結果（v132a、再起動後 1 回）：**W-3b-2 の前に失敗。** A-1 の自己試験（`Probe2` bit3）のフレーム 160 で、Cp.Reason=16（1 フレームの 100 ms の制限）、STATUS_IO_TIMEOUT、GpuGmuStatus=0xF（E_CP）。CP はフレーム 159 の data[25]=A100009F まで書いていて、RPTR=WPTR=shadow=0x60D（=109+9×160）。INT エラーなし、FSR=0x400 のみ。teardown は安全で KeepCx=0。デバイスは CM_PROB_FAILED_POST_START になり、flags 0 で restart-device して DOD に戻した。原因は未確定（私は当初「241 フレーム全体で 100 ms」と読み違えた。実際の制限はフレームごと）。
+
+A-1 の時間の見直し（v133、ユーザー実装。[A1_TIMING.md](A1_TIMING.md)）：精密な時計（KeQueryInterruptTimePrecise）に替え、完了の確認を timeout の判定より先に行う（owner thread が遅れて起きても、完了していれば成功）。合格の条件は変えていない。新しい診断 `EpiDiag/GpuGmuA1Timing`（36 byte）。
+
+v133 の実機結果（2026-11-15、再起動後 1 回、v133a）：**合格。**
+
+- A-1：241 フレームすべて合格。1 フレームの待ちは最大 411 us（制限 100 ms）、Timeouts 0、全体の時間 7.58 s（16 ms の間隔とレジストリの書き込みを含む）。v132a の失敗は再現しなかった。
+- `WddmTrace` v18（teardown の時点）：`W3Jobs=57`、`W3Good=57`、`W3bIrqFences=57`（すべて ISR の経路）、`W3Fallback=0`、`W3bDrainFences=0`、`W3bIsrDup=0`、`W3bIsrUnknown=1`（試し fence）、**`W3bInFlightMax=4`**。`LastSubmitFence = LastDoneFence = 57`、DMA_COMPLETED の通知は 54 回、GPU の割り込みは 54 回（試しを除く）。57 件の fence に対して割り込みが少ないので、1 回の割り込みで複数の job を退かせたことがある。投入から退くまでの時間は平均 289 us / 最大 1184 us。
+- `GpuWddmIrqQueue`：MaxInFlight 7（owner が完了を確かめていない job の数）、Watchdogs 0、RingWaits 0、DrainTimeouts 0、MaxRingUsed 5。
+- ISR：Calls 6600（GPU 55、VSync 6545）、Neither 0、Both 0、MaxUs 116、storm なし。W-2b は 45/45。TDR なし、System ログに Display / dxgkrnl の事象なし、DWM は同じ pid のまま。
+- teardown（flags 0 を確かめてから 2 回目の restart-device）：DisarmStatus 0、Armed 0、KeepCx 0、InFlight 0、DOD に戻って dev OK。
+- 限界：`MaxRingUsed=5` なので、CP の ring で読まれずに残っていた packet は、いつも 1 つ分（5 words）だけだった。CP は fence の packet を数 us で読み終える。そのため、ドライバの上では複数件が in flight になったが、CP の ring に 2 つ以上の packet が同時に溜まったことは実機ではまだ確かめていない。CP が時間をかける仕事（render の IB、W-5）で確かめる。
+- 記録：scratchpad の `q_v133a.bin`、`a1t_v133a.bin`、`irq_v133a.bin`、`irqf_v133a.bin`、`trace_v133a.bin`、`trace_v133a_stop.bin`、`GpuGmuA1_v132a.bin`。
+- W-3b（§9.21.97）はこれで完了。次は W-3c（paging の中身を CP で実行する）。
+
 ## 参照
 
 - 本家 Linux（master）：`drivers/gpu/drm/msm/adreno/{a6xx_gmu.c, a6xx_gmu.xml, a6xx_gpu.c, a6xx_hfi.c, a6xx_hfi.h, a6xx_catalog.c, adreno_gpu.c}`、`drivers/iommu/arm/arm-smmu/{arm-smmu.h, arm-smmu.c}`、`drivers/iommu/io-pgtable-arm.c`、`drivers/clk/qcom/{gpucc-sc7280.c, gcc-sc7280.c}`、`arch/arm64/boot/dts/qcom/{kodiak.dtsi, sm7325-nothing-spacewar.dts}`
