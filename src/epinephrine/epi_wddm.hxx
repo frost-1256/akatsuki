@@ -229,6 +229,9 @@ static_assert(sizeof(EPI_WDDM_TRACE) == FIELD_OFFSET(EPI_WDDM_TRACE, W3bSubmitTo
 VOID EpiWddmSetIsrInterface(_In_opt_ const DXGKRNL_INTERFACE* Dxgk);
 // Called by BASIC_DISPLAY_DRIVER::InterruptRoutine (DIRQL) after both ISRs ran. T0 = KeQueryInterruptTimePrecise.
 VOID EpiWddmIsrRecord(ULONG MessageNumber, BOOLEAN Gpu, BOOLEAN Vsync, _In_ const EPI_GPU_ISR_RESULT* Result, ULONGLONG T0);
+// Called by BASIC_DISPLAY_DRIVER::DpcRoutine (DISPATCH_LEVEL) after DxgkCbNotifyDpc. W-3b-1: wakes the worker whose
+// fence the ISR reported.
+VOID EpiWddmDpc();
 
 typedef struct _EPI_WDDM EPI_WDDM;
 struct EPI_WDDM_ROOT_STATE {

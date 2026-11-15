@@ -4,11 +4,22 @@
 #include "../../src/epinephrine/epi_gmu.cxx"
 // The IRQ controller has independent tests executing its production source.
 static ULONG irqWaits=0,irqArms=0,irqDisarms=0;
-ULONG EpiGpuIrqExpectedMask() { return 0; }
-VOID EpiGpuIrqSnapshot(EPI_GPU_IRQ_TRACE*) {}
-NTSTATUS EpiGpuIrqTryArm(volatile ULONG*,volatile ULONG*,volatile ULONG*,EPI_GPU_IRQ_LIVE_FN,PVOID,EPI_GPU_IRQ_TRACE*) { ++irqArms; return STATUS_DEVICE_NOT_READY; }
-NTSTATUS EpiGpuIrqDisarm(EPI_GPU_IRQ_TRACE*) { ++irqDisarms; return STATUS_SUCCESS; }
-NTSTATUS EpiGpuIrqWaitDelivery(EPI_GPU_IRQ_TRACE*,ULONG) { ++irqWaits; return STATUS_IO_TIMEOUT; }
+static bool irqMockArmed=false;
+static ULONG irqMockNotReady=0;
+ULONG EpiGpuIrqExpectedMask() { return irqMockArmed ? (1UL<<20) : 0; }
+VOID EpiGpuIrqSnapshot(EPI_GPU_IRQ_TRACE* t) { if (irqMockArmed) t->Armed=1; }
+NTSTATUS EpiGpuIrqTryArm(volatile ULONG* gpu,volatile ULONG*,volatile ULONG*,EPI_GPU_IRQ_LIVE_FN,PVOID,EPI_GPU_IRQ_TRACE* t) {
+    ++irqArms; if (irqMockNotReady) { --irqMockNotReady; return STATUS_DEVICE_NOT_READY; }
+    if (!w3b1Events) return STATUS_DEVICE_NOT_READY;
+    irqMockArmed=true; gpu[0x38]=1UL<<20; t->Armed=1; return STATUS_SUCCESS;
+}
+NTSTATUS EpiGpuIrqDisarm(EPI_GPU_IRQ_TRACE* t) {
+    ++irqDisarms; irqMockArmed=false; *GmuCfgReg(0x38)=0; t->Armed=0; return STATUS_SUCCESS;
+}
+NTSTATUS EpiGpuIrqWaitDelivery(EPI_GPU_IRQ_TRACE* t,ULONG) {
+    ++irqWaits; if (!w3b1Events) return STATUS_IO_TIMEOUT;
+    t->TrialDone=1; return STATUS_SUCCESS;
+}
 // P-2 present-side stubs (the real ones are in epi_gpu.cxx / epi_present.cxx): a scripted mailbox. Every request taken must be
 // completed exactly once, and SourceReleased must come before a successful completion.
 struct P2ReqRec { ULONG AtWait; std::vector<EPI_P2_RECT> Rects; const UCHAR* Src; LONG Pitch; bool Taken=false,Released=false,Done=false; NTSTATUS Status=1; ULONG Chunks=0,MaxInFlight=0,FailReason=0; };
@@ -20,6 +31,14 @@ static std::vector<W3ReqRec*> w3Script;
 static W3ReqRec* w3Mailbox=nullptr;
 static bool w3Open=false,w3WakePending=false;
 static ULONG w3Opens=0,w3Closes=0,w3Wakes=0,w3Completed=0;
+static ULONG w3IrqCompleted=0;
+static bool w3DropIrq=false;
+static void ModelW3IrqDpc(ULONG seq) {
+    if (w3DropIrq) { return; }
+    assert(w3Mailbox && w3Mailbox->Taken && w3Mailbox->Job.Seq==seq);
+    w3Mailbox->Job.Status=STATUS_SUCCESS; w3Mailbox->Job.FenceSeen=seq;
+    w3Mailbox->Done=true; w3Mailbox=nullptr; ++w3IrqCompleted;
+}
 VOID EpiGpuSessionWake() { w3WakePending=true; ++w3Wakes; }
 VOID EpiW3Open() { assert(p2IsOpen); w3Open=true; ++w3Opens; }
 BOOLEAN EpiW3Take(EPI_W3_JOB* j) {
@@ -27,7 +46,9 @@ BOOLEAN EpiW3Take(EPI_W3_JOB* j) {
     w3Mailbox->Taken=true; *j=w3Mailbox->Job; return true;
 }
 VOID EpiW3Complete(const EPI_W3_JOB* j) {
-    assert(w3Mailbox && w3Mailbox->Taken && !w3Mailbox->Done && j->Seq==w3Mailbox->Job.Seq);
+    if (w3b1Events) { assert(!irqMockArmed); }
+    if (!w3Mailbox || j->Seq!=w3Mailbox->Job.Seq) { return; } // already retired by ISR/DPC
+    assert(w3Mailbox->Taken && !w3Mailbox->Done);
     w3Mailbox->Job=*j; w3Mailbox->Done=true; w3Mailbox=nullptr; ++w3Completed;
 }
 VOID EpiW3Close() {
@@ -420,6 +441,9 @@ static void GpuHeapUnitCases() {
 }
 int main(int argc,char** argv) {
     GpuHeapUnitCases();
+    assert(EpiGmuProbe2Valid(0xBFFFFE80,0xFFFF));
+    assert(EpiGmuWddmProbeValid(2,2,0xBFFFFE80,0xFFFF));
+    assert(!EpiGmuProbe2Valid(0xBFFFFE80,0xBFFF));
     assert(EpiGmuProbe2Valid(0xBFFFFE80,0x7FFF));
     assert(EpiGmuWddmProbeValid(1,2,0xBFFFFE80,0x7FFF));
     assert(!EpiGmuWddmProbeValid(1,2,0xBFFFFE80,0x5FFF));
@@ -3005,6 +3029,37 @@ int main(int argc,char** argv) {
                 if(bad==0) assert(p1.Cp.Reason==16 && j.GpuUs>=100000 && j.FenceSeen==0 && z3.Cp.After.Done==0);
                 assert(w3Pubs==1 && hwork.W2Extra==0); w3Active=false; testW2FaultScript=false;
             }
+            // W-3b-1 posts without waiting (even while hung); watchdog is a
+            // separate single observation, IRQ packet addresses only DWORD0.
+            for(ULONG cursor:{1363UL,4094UL}) {
+                prepW3(cursor); probe.W3=&z3; probe.W3b1=true;
+                probe.Irq.TrialDone=1; probe.W3Irq={};
+                w3b1Events=irqMockArmed=true; *GmuCfgReg(0x38)=1UL<<20;
+                EPI_W3_JOB j=fenceJob(1); w3Hang=true; const auto begin=testInterruptTime;
+                assert(GmuW3Run(&wx,&j,&z3)==0 && testInterruptTime==begin);
+                assert(z3.Polls==0 && probe.W3Irq.Pending && probe.W3Irq.IrqFences==1);
+                assert(cpRing[(cursor+1)%4096]==0x80000004 && w3Fence[1]==0);
+                testInterruptTime=begin+999999;
+                assert(GmuW3Watchdog(&wx)==0 && probe.W3Irq.Pending && !probe.W3Irq.Watchdogs);
+                testInterruptTime=begin+1000000;
+                assert(GmuW3Watchdog(&wx)==STATUS_IO_TIMEOUT && probe.W3Irq.Watchdogs==1);
+                probe.W3b1=false; probe.W3=nullptr; w3b1Events=irqMockArmed=false; *GmuCfgReg(0x38)=0;
+                w3Active=false;
+            }
+            // Completion can occur before the owner returns from WPTR write.
+            // No Complete or busy-wait is needed; late RPTR is checked on a
+            // later owner wake, not by spinning on the completion fence.
+            prepW3(4094); probe.W3=&z3; probe.W3b1=true; probe.W3Irq={};
+            probe.Irq.TrialDone=1; w3b1Events=irqMockArmed=true; *GmuCfgReg(0x38)=1UL<<20;
+            EPI_W3_JOB irqJob=fenceJob(1); const auto irqBegin=testInterruptTime;
+            assert(GmuW3Run(&wx,&irqJob,&z3)==0 && testInterruptTime==irqBegin && z3.Polls==0);
+            *GmuCfgReg(0x806)=4094; *g2Shadow=4094;
+            assert(GmuW3Watchdog(&wx)==0 && probe.W3Irq.Pending && !probe.W3Irq.Watchdogs);
+            *GmuCfgReg(0x806)=3; *g2Shadow=3;
+            assert(GmuW3Watchdog(&wx)==0 && !probe.W3Irq.Pending && z3.Good==1 && z3.LastSeq==1);
+            assert(probe.W3Irq.FenceSeen==1 && !probe.W3Irq.Watchdogs && w3Fence[1]==0);
+            probe.W3b1=false; probe.W3=nullptr; w3b1Events=irqMockArmed=false; *GmuCfgReg(0x38)=0;
+            w3Active=false;
             // W-3b-0 actual trial producer: wrapping ring, separate DWORD,
             // IRQ event format, no base rewrite; then W-3a continues at +5.
             for(ULONG cursor:{1363UL,4094UL}) {
@@ -3056,6 +3111,48 @@ int main(int argc,char** argv) {
                 // that boundary here (this fixture calls just GmuP1Run).
                 EpiW3Close(); assert(w3Closes==1);
                 w3Active=false; probe.W3=nullptr; w3Script.clear(); w3Mailbox=nullptr;
+            }
+            // Production owner loop with the existing serialized W-2/P-2 and
+            // heartbeat peers. IRQ/DPC removes the mailbox before owner return;
+            // only failure Complete is allowed, after disarm.
+            for(ULONG mode=0;mode<4;++mode) {
+                probe.W3=nullptr; w3Active=false; cpSmmu.wddm=false; testFaultFsr=2;
+                prepP2(true); attachW3(); probe.W3=&z3; probe.W3b0=probe.W3b1=true;
+                probe.W3Irq={}; probe.Irq={}; cpSmmu.wddm=true; testFaultFsr=0;
+                w3b1Events=true; w3b1Hang=(mode==1 || mode==3); w3DropIrq=(mode==2);
+                w3IrqNotify=ModelW3IrqDpc; w3IrqCompleted=0;
+                w3Open=w3WakePending=false; w3Completed=0; w3Mailbox=nullptr; w3Script.clear();
+                irqArms=irqDisarms=irqWaits=0; irqMockNotReady=(mode==0 ? 2UL : 0UL);
+                p1StopAfter=(mode==1 ? 30UL : (mode==3 ? 2UL : 9UL));
+                W3ReqRec requests[3]={};
+                for(ULONG i=0;i<(mode==0 ? 3UL : 1UL);++i) {
+                    requests[i].AtWait=1; requests[i].Job=fenceJob(i+1); w3Script.push_back(&requests[i]);
+                }
+                const NTSTATUS result=runP2();
+                assert(irqDisarms==1 && !irqMockArmed && *GmuCfgReg(0x38)==0);
+                if(mode==0) {
+                    assert(result==0 && w3IrqCompleted==3 && w3Completed==0 && z3.Good==3);
+                    assert(probe.W3Irq.IrqFences==3 && probe.W3Irq.Watchdogs==0 && z3.Polls==0);
+                    assert(irqArms==3 && w3Pubs==4 && hwork.W2Extra==20 && p1.BeatsDone>=1);
+                    assert(probe.W3Irq.LastSeq==3 && probe.W3Irq.FenceSeen==3);
+                } else if(mode==1) {
+                    assert(result==STATUS_IO_TIMEOUT && probe.W3Irq.Watchdogs==1 && p1Cause==4);
+                    assert(w3Completed==1 && requests[0].Done && requests[0].Job.Status==STATUS_IO_TIMEOUT);
+                    assert(probe.W3Irq.IrqFences==1 && probe.W3Irq.FenceSeen==0);
+                } else if(mode==2) {
+                    // Memory reached Seq but IRQ is missing: owner observation
+                    // must not replace ISR completion with a success Complete.
+                    assert(result==0 && probe.W3Irq.Watchdogs==0 && z3.Good==1);
+                    assert(!w3Completed && !w3IrqCompleted && !requests[0].Done);
+                } else {
+                    assert(result==0 && !probe.W3Irq.Watchdogs && !w3Completed);
+                    assert(probe.W3Irq.Pending && !requests[0].Done);
+                }
+                finalP2(mode==1 ? EPI_GMU_E_CP : EPI_GMU_OK,false);
+                EpiW3Close(); assert(requests[0].Done);
+                w3b1Events=w3b1Hang=false; w3IrqNotify=nullptr; w3DropIrq=false;
+                probe.W3b0=probe.W3b1=false; probe.W3=nullptr; probe.W3Irq={}; w3Active=false;
+                w3Script.clear(); w3Mailbox=nullptr;
             }
             w3Fence=nullptr; cpSmmu.wddm=false; testFaultFsr=2;
             allowP1Writes=false; p1Active=false;

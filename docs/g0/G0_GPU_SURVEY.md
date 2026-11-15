@@ -7895,6 +7895,39 @@ v130 の実機結果（2026-11-15、再起動後 1 回、v130a）：**合格。*
 - 残り：`PagingError=9`、`VaWalkFail=4` は以前から（W-3b とは無関係）。
 - 記録：scratchpad の `irq_v130a.bin`、`irq_v130a_stop.bin`、`trace_v130a.bin`、`fence_v130a.bin`。
 
+W-3b-1 の DXGK 側の実装（v131 の owner 側と合わせて実機で合格。下記）：
+
+- in flight の表は W-3b-1 では 1 件の slot（`epi_w3_worker.inc` の `g_W3bSlot`）。`State` は `Seq` の下位 30 bit と 2 bit の状態（FREE / PENDING / ISR_DONE / WORKER_DONE）を 1 つの LONG にまとめたもの。前の job の割り込みが次の job の slot を取ることはない。
+- worker（`EpiW3Fence`）は job を公開する前に、`g_W3Lock` の中で slot に `W`、`SubmissionFenceId`、投入時刻を書き、`State` を PENDING にする。したがって、CP が fence を書くより前に slot が用意されている。
+- ISR（`EpiWddmIsrRecord` → `EpiW3bIsr`、`EpiGpuIsr` が TRUE のとき）：slot が PENDING で、`Result.FenceSeq` がその `Seq` 以上なら、CAS で ISR_DONE にする。CAS に勝った場合だけ、ISR の中で `DXGK_INTERRUPT_DMA_COMPLETED`（専用の notify block）を `DxgkCbNotifyInterrupt` に渡し、`DxgkCbQueueDpc` を呼ぶ。`LastDoneFence`、`DmaCompleted`、`W3bIrqFences`、投入から ISR までの時間もここで記録する。slot が PENDING でなく、同じ `Seq` だったものは `W3bIsrDup`、それ以外は `W3bIsrUnknown`（W-3b-0 の試し fence もここに数えられる）。
+- DPC（`BASIC_DISPLAY_DRIVER::DpcRoutine` → `EpiWddmDpc` → `EpiW3bDpc`）：slot が ISR_DONE なら、同じ `Seq` の request を mailbox から外し、Status=SUCCESS、FenceSeen=ISR の fence として worker を起こす。owner はこの job の `EpiW3Complete` を呼ばなくてよい。呼んでも無視される。
+- worker は待ちが終わったら、CAS で PENDING → WORKER_DONE を試す。ISR が先に勝っていれば、その fence は報告済みとして扱い（`EpiW3Fence` が TRUE を返す）、`EpiWddmRunQueue` は DMA_COMPLETED を 2 回目は送らない。そうでなければ、今までどおり worker が報告する。CAS に負けた後の ISR は報告しない。
+- `ResetFromTimeout` / `ResetEngine` は slot を PENDING → WORKER_DONE にし、reset の後に ISR が fence を報告しないようにする。
+- 割り込みの来ない owner（W-3a の形）では、slot は毎回 WORKER_DONE で終わる。動きは W-3a と同じ。
+- trace：v18 の `W3bIrqFences`、`W3bIsrDup`、`W3bIsrUnknown`、`W3bLastIrqFence`、`W3bInFlightMax`（W-3b-1 では 1）、`W3bSubmitToIrqSumUs` / `MaxUs` を記録する（driver の load の間の累計）。版は 18 のまま。
+- 確認：`tools/smmu_test/w3_test.cxx` に 9 ケースを追加した（割り込みなし、ISR → DPC、DPC の遅れ、ISR の後の Complete、古い fence、reset の後の割り込み、ISR の後の owner のエラー、job のない ISR、30 bit の折り返し）。すべてのホスト試験に合格。ARM64 Release build、stack check（PASS、1904 byte）、ISR 配置検査にも合格。
+
+W-3b-1 の owner 側（ユーザー）に必要なこと：
+
+- opt-in の bit を 1 つ足す（案：`EpiGpuProbe2` bit15 = 0x8000、W-3b-0 を前提、全 flags 0xFFFF）。
+- W-3 の fence の `CP_EVENT_WRITE` に IRQ ビットを立てる（`70460004 80000004 <IOVA lo> <hi> <Seq32>`）。heartbeat / W-2b / P-2 には立てない。
+- 完了を polling で待たない。watchdog だけ残す：fence page の DWORD0 が 100 ms 以内に `Seq` に届かなければ、今までどおり失敗として扱う。止める前に disarm する。
+- `EpiW3Complete` は任意（診断用）。ISR の経路で job が先に外されていれば無視される。worker は 1 件ずつ進むので、次の job を `EpiW3Take` で受け取れたなら、前の job は終わっている。
+
+W-3b-1 の owner 側（v131、ユーザー実装。診断 ABI は [W3B1_OWNER.md](W3B1_OWNER.md)）：`EpiGpuProbe2` bit15（`EPI_GMU_PROBE2_W3B1=0x8000`、全 flags 0xFFFF、W-3b-0 が前提）。W-3 の job の packet は `70460004 80000004 70300000 FFFFFFFF <Seq32>`。owner は WPTR を進めたら完了を待たずに loop に戻る。外出し中の job があるときは 10 ms ごとに起きて、100 ms の watchdog（fence page の DWORD0）と ring の drain（100 ms）を見る。成功した job でも `EpiW3Complete` は呼ばない。完了は ISR / DPC の経路だけ。失敗のときは MASK=0 → CLEAR → 同期 disarm の後に失敗の Complete を返す。新しい診断 `EpiDiag/GpuWddmIrqFence`（32 byte）。
+
+v131 の実機結果（2026-11-15、再起動後 1 回、v131a）：**合格。**
+
+- 手順：`EpiGpuProbe2=0xFFFF`（他は v130 と同じ）→ `pnputil /restart-device`。約 50 秒で step 0x2247、WDDM mode 2。flags は自動で 0 に戻った。
+- `WddmTrace` v18：`W3Jobs=53`、`W3Good=53`、`W3Fallback=0`、`W3Disabled=0`、**`W3bIrqFences=53`**（すべての fence を ISR が報告）、`W3bIsrDup=0`、`W3bIsrUnknown=1`（W-3b-0 の試し fence）、`W3bLastIrqFence=53`、`W3bInFlightMax=1`。`LastSubmitFence = LastDoneFence = DmaCompleted = 53`、`Resets=0`、`NotifyFail=0`。
+- 時間：投入から ISR まで平均 159 us / 最大 376 us（owner の起床と ring への書き込みを含む）。worker の待ちは平均 261 us / 最大 1007 us。owner は polling しないので `GpuUs` は 0。
+- ISR：`IsrCalls=3860`（GPU 54、VSync 3806）、`IsrNeither=1`、`IsrBoth=1`、`IsrMaxUs=114`。storm なし。GPU と VSync が同じ割り込みで立った 1 回と、どちらも自分のものと答えなかった 1 回がある。線を共有しているなら起こりうる範囲 [U]。
+- `GpuWddmIrqFence`：IrqFences 53、Watchdogs 0、LastSeq 53、FenceSeen 53、Pending 0、DrainTimeouts 0。`GpuWddmIrq`：Isrs 54（試し 1 + job 53）、StormTrips 0。
+- W-2b は 43/43。TDR なし、System ログに Display / dxgkrnl の事象なし、DWM は同じ pid のまま。
+- teardown（flags 0 を確かめてから 2 回目の restart-device）：DisarmStatus 0、Armed 0、KeepCx 0、IrqFences 57 / Watchdogs 0 / Pending 0、DOD に戻って dev OK。
+- 記録：scratchpad の `irq_v131a.bin`、`irqf_v131a.bin`、`trace_v131a.bin`、`fence_v131a.bin`。
+- 次：W-3b-2（同時に GPU に置く job を最大 N 件、N 件の mailbox、CPU engine への戻り）。
+
 ## 参照
 
 - 本家 Linux（master）：`drivers/gpu/drm/msm/adreno/{a6xx_gmu.c, a6xx_gmu.xml, a6xx_gpu.c, a6xx_hfi.c, a6xx_hfi.h, a6xx_catalog.c, adreno_gpu.c}`、`drivers/iommu/arm/arm-smmu/{arm-smmu.h, arm-smmu.c}`、`drivers/iommu/io-pgtable-arm.c`、`drivers/clk/qcom/{gpucc-sc7280.c, gcc-sc7280.c}`、`arch/arm64/boot/dts/qcom/{kodiak.dtsi, sm7325-nothing-spacewar.dts}`

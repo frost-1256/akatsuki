@@ -935,6 +935,7 @@ D3DDDI_VIDEO_PRESENT_SOURCE_ID BASIC_DISPLAY_DRIVER::FindSourceForTarget(D3DDDI_
 VOID BASIC_DISPLAY_DRIVER::DpcRoutine(VOID)
 {
     m_DxgkInterface.DxgkCbNotifyDpc((HANDLE)m_DxgkInterface.DeviceHandle);
+    EpiWddmDpc();   // W-3b-1 (section 9.21.97): wake the WDDM worker after an ISR-reported fence
 }
 
 NTSTATUS BASIC_DISPLAY_DRIVER::ControlInterrupt(DXGK_INTERRUPT_TYPE InterruptType, BOOLEAN EnableInterrupt)

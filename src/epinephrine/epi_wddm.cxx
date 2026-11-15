@@ -254,6 +254,8 @@ NTSTATUS EpiWddmSyncIsr(_In_ EPI_SYNC_ISR_FN Fn, _In_opt_ PVOID Ctx, _Out_opt_ B
     return st;
 }
 
+static BOOLEAN EpiW3bIsr(_In_ const EPI_GPU_ISR_RESULT* R, ULONGLONG Now);   // epi_w3_worker.inc (W-3b-1)
+
 VOID EpiWddmIsrRecord(ULONG MessageNumber, BOOLEAN Gpu, BOOLEAN Vsync, _In_ const EPI_GPU_ISR_RESULT* Result, ULONGLONG T0)
 {
     InterlockedIncrement(&g_EpiIsr.Calls);
@@ -266,6 +268,7 @@ VOID EpiWddmIsrRecord(ULONG MessageNumber, BOOLEAN Gpu, BOOLEAN Vsync, _In_ cons
         InterlockedExchange(&g_EpiIsr.LastFenceSeq, (LONG)Result->FenceSeq);
         InterlockedExchange(&g_EpiIsr.LastInt0, (LONG)Result->Int0);
         InterlockedExchange(&g_EpiIsr.LastError, Result->Error ? 1 : 0);
+        EpiW3bIsr(Result, T0);   // W-3b-1: report the in-flight fence if the fence page shows it written
     }
     if (Vsync) { InterlockedIncrement(&g_EpiIsr.VsyncOurs); }
     if (!Gpu && !Vsync) { InterlockedIncrement(&g_EpiIsr.Neither); }
@@ -893,8 +896,32 @@ static VOID EpiWddmExecute(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
     else { EPI_COUNT(W, RenderDone); }
 }
 
-// Section 9.21.96 W-3a: mailbox and EpiW3Fence (shared with tools/smmu_test/w3_test.cxx).
+// Section 9.21.97 W-3b-1: DMA_COMPLETED reported from the ISR (DIRQL; ISR calls are serialized, so one static
+// notify block is enough; the worker's W->Notify is only used inside DxgkCbSynchronizeExecution).
+static DXGKARGCB_NOTIFY_INTERRUPT_DATA g_W3bNotify;
+static VOID EpiW3bNotifyIsr(_Inout_ EPI_WDDM* W, UINT Fence)
+{
+    InterlockedExchange(&W->LastDoneFence, (LONG)Fence);
+    RtlZeroMemory(&g_W3bNotify, sizeof(g_W3bNotify));
+    g_W3bNotify.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
+    g_W3bNotify.DmaCompleted.SubmissionFenceId = Fence;
+    g_W3bNotify.DmaCompleted.NodeOrdinal = 0;
+    g_W3bNotify.DmaCompleted.EngineOrdinal = 0;
+    W->Dxgk->DxgkCbNotifyInterrupt(W->Dxgk->DeviceHandle, &g_W3bNotify);
+    W->Dxgk->DxgkCbQueueDpc(W->Dxgk->DeviceHandle);
+    InterlockedExchange(&EPI_T(W, LastDoneFence), (LONG)Fence);
+    EPI_COUNT(W, DmaCompleted);
+}
+#define EPI_W3B_NOTIFY(W, Fence) EpiW3bNotifyIsr((W), (Fence))
+
+// Section 9.21.96 W-3a / 9.21.97 W-3b-1: mailbox, in-flight slot and EpiW3Fence (shared with tools/smmu_test/w3_test.cxx).
 #include "epi_w3_worker.inc"
+
+// DISPATCH_LEVEL, from BASIC_DISPLAY_DRIVER::DpcRoutine after DxgkCbNotifyDpc.
+VOID EpiWddmDpc()
+{
+    EpiW3bDpc();
+}
 
 static VOID EpiWddmRunQueue(_Inout_ EPI_WDDM* W)
 {
@@ -927,7 +954,9 @@ static VOID EpiWddmRunQueue(_Inout_ EPI_WDDM* W)
         KeReleaseSpinLock(&W->QueueLock, irql);
 
         EpiWddmExecute(W, s);
-        EpiW3Fence(W, s);   // W-3a opt-in: the CP writes the fence before it is reported (section 9.21.96)
+        // W-3a opt-in: the CP writes the fence before it is reported (section 9.21.96). W-3b-1: TRUE when the GPU
+        // ISR has already reported it (section 9.21.97).
+        const BOOLEAN byIsr = EpiW3Fence(W, s);
 
         KeAcquireSpinLock(&W->QueueLock, &irql);
         const BOOLEAN report = (epoch == W->ResetEpoch) ? TRUE : FALSE;   // not after ResetFromTimeout
@@ -935,7 +964,7 @@ static VOID EpiWddmRunQueue(_Inout_ EPI_WDDM* W)
         InsertTailList(&W->Free, &s->Entry);
         if (report) { InterlockedExchange(&W->LastDoneFence, (LONG)fence); }
         KeReleaseSpinLock(&W->QueueLock, irql);
-        if (report)
+        if (report && !byIsr)
         {
             RtlZeroMemory(&W->Notify, sizeof(W->Notify));
             W->Notify.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
@@ -1015,6 +1044,7 @@ static VOID EpiWddmWriteTrace(_Inout_ EPI_WDDM* W)
     W->T.Writes++;
     W->T.VsyncNotifies = (ULONG)W->Vsync->Notifies;
     EpiWddmCopyIsr(&W->T);
+    EpiW3bCopy(&W->T);
     const EPI_WDDM_TRACE copy = W->T;   // counters may move while copying; one write may be slightly stale
     EpiSetValue(hDiag, L"WddmTrace", REG_BINARY, &copy, sizeof(copy));
     ZwFlushKey(hDiag);   // section 9.21.93: keep it across a forced reboot
@@ -2278,6 +2308,7 @@ NTSTATUS APIENTRY EpiWddmResetFromTimeout(IN_CONST_HANDLE hAdapter)
     W->PreemptPending = FALSE;
     W->ResetEpoch++;
     KeReleaseSpinLock(&W->QueueLock, irql);
+    EpiW3bCancel();   // W-3b-1: an in-flight fence is no longer reported by the ISR
     EPI_COUNT(W, Resets);
     return STATUS_SUCCESS;
 }
@@ -2350,6 +2381,7 @@ NTSTATUS APIENTRY EpiWddmResetEngine(IN_CONST_HANDLE hAdapter, INOUT_PDXGKARG_RE
     const LONG last = EPI_T(W, LastSubmitFence);
     InterlockedExchange(&W->LastDoneFence, last);
     KeReleaseSpinLock(&W->QueueLock, irql);
+    EpiW3bCancel();   // W-3b-1
     p->LastAbortedFenceId = (UINT)last;
     EPI_COUNT(W, EngineResets);
     return STATUS_SUCCESS;

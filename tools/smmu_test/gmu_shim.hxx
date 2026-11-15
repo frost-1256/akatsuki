@@ -404,7 +404,8 @@ static ULONG p1NoFenceBeat=0xFFFFFFFF,p1BadSlotBeat=0xFFFFFFFF,p1ErrorBeat=0xFFF
 static ULONGLONG p1StopTime=0,p1ReturnTime=0;
 static std::vector<ULONG> p1Writes;
 static ULONG p1ExtraWords=0;
-static bool w3bTrial=false;
+static bool w3bTrial=false,w3b1Events=false,w3b1Hang=false;
+static void (*w3IrqNotify)(ULONG)=nullptr;
 static bool w3Active=false,w3Hang=false,w3WrongFence=false;
 static volatile ULONG* w3Fence=nullptr;
 static ULONG w3Pubs=0;
@@ -581,15 +582,17 @@ inline void GmuMmioWrite(volatile ULONG* p,ULONG v) {
     if(w3Active && (p==GmuCfgReg(0x831) || p==GmuCfgReg(0x801) || p==GmuCfgReg(0x805))) { assert(false); }
     if(w3Active && p==GmuCfgReg(0x807) && g2Ring[*GmuCfgReg(0x806)]==0x70460004) {
         const ULONG pos=*GmuCfgReg(0x806),count=(v+4096-pos)%4096;
-        const bool irq=w3bTrial && g2Ring[(pos+1)%4096]==0x80000004;
-        assert(count==5 && g2Ring[(pos+1)%4096]==(irq ? 0x80000004UL : 4UL) && g2Ring[(pos+2)%4096]==(irq ? 0x70300004UL : 0x70300000UL) &&
+        const bool irq=(w3bTrial || w3b1Events) && g2Ring[(pos+1)%4096]==0x80000004;
+        const bool trial=irq && g2Ring[(pos+2)%4096]==0x70300004;
+        assert(count==5 && g2Ring[(pos+1)%4096]==(irq ? 0x80000004UL : 4UL) && g2Ring[(pos+2)%4096]==(trial ? 0x70300004UL : 0x70300000UL) &&
             g2Ring[(pos+3)%4096]==0xFFFFFFFF && w3Fence);
         assert((*GmuCfgReg(0x801)&0x1FFFF)==0x1FFFF);
         ++w3Pubs; *p=v; gPages[2][0x313]=0;
-        if(!w3Hang) {
-            w3Fence[irq ? 1 : 0]=g2Ring[(pos+4)%4096]^(w3WrongFence ? 0x100UL : 0UL);
+        if(!w3Hang && !(irq && !trial && w3b1Hang)) {
+            w3Fence[trial ? 1 : 0]=g2Ring[(pos+4)%4096]^(w3WrongFence ? 0x100UL : 0UL);
             *g2Shadow=v; *GmuCfgReg(0x806)=v; *GmuCfgReg(0x92A)=0; *GmuCfgReg(0x210)=1;
             p1ExtraWords+=5;
+            if (irq && !trial && w3IrqNotify) { w3IrqNotify(g2Ring[(pos+4)%4096]); }
         }
         return;
     }
@@ -609,7 +612,7 @@ inline void GmuMmioWrite(volatile ULONG* p,ULONG v) {
     }
     if(p==GmuCfgReg(0x807) && allowP1Writes && p1Active) {
         const ULONG n=p1Beats,pos=1363+9*n+p1ExtraWords,target=(pos+9)%4096;
-        assert(h1Heap && v==target && *GmuCfgReg(0x802)==0x20B && *GmuCfgReg(0x38)==0);
+        assert(h1Heap && v==target && *GmuCfgReg(0x802)==0x20B && *GmuCfgReg(0x38)==(w3b1Events && *GmuCfgReg(0x38) ? (1UL<<20) : 0UL));
         p1Writes.push_back(v); g2Writes.push_back({0x807,v});
         *p=v; gPages[2][0x313]=0;
         ULONG packet[9]; for(ULONG i=0;i<9;++i) packet[i]=g2Ring[(pos+i)%4096];
@@ -692,7 +695,7 @@ inline void GmuMmioWrite(volatile ULONG* p,ULONG v) {
     }
     if(p==GmuCfgReg(0x807) && allowQ1Writes && q1Active) {
         const ULONG frame=static_cast<ULONG>(q1Frames.size()),target=(3272+9*(frame+1))%4096;
-        assert(frame<121 && v==target && *GmuCfgReg(0x802)==0x20B && *GmuCfgReg(0x38)==0);
+        assert(frame<121 && v==target && *GmuCfgReg(0x802)==0x20B && *GmuCfgReg(0x38)==(w3b1Events && *GmuCfgReg(0x38) ? (1UL<<20) : 0UL));
         q1Writes.push_back(v); g2Writes.push_back({0x807,v});
         if(frame==q1BadSizeFrame) {
             *p=v; *g2Shadow=4096; *GmuCfgReg(0x806)=q1ShadowOnly ? (3272+9*frame)%4096 : 4096;

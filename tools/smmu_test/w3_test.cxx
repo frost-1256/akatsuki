@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-// Host test of the W-3a mailbox and worker side (src/epinephrine/epi_w3_worker.inc, G0_GPU_SURVEY 9.21.96).
-// The real code is included; the GPU owner is simulated inside the worker's wait.
+// Host test of the W-3a mailbox and worker side and the W-3b-1 in-flight slot (src/epinephrine/epi_w3_worker.inc,
+// G0_GPU_SURVEY 9.21.96 / 9.21.97). The real code is included; the GPU owner, the ISR and the DPC are simulated
+// inside the worker's wait.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -16,6 +17,8 @@ using VOID = void;
 using PUCHAR = unsigned char*;
 using KSPIN_LOCK = std::uintptr_t;
 using KIRQL = unsigned char;
+using UCHAR = unsigned char;
+using PVOID = void*;
 #define TRUE true
 #define FALSE false
 #ifndef NULL
@@ -27,6 +30,16 @@ using KIRQL = unsigned char;
 #ifndef _Inout_
 #define _Inout_
 #endif
+#ifndef _Out_
+#define _Out_
+#endif
+#ifndef _In_opt_
+#define _In_opt_
+#endif
+#ifndef _Out_opt_
+#define _Out_opt_
+#endif
+#define __forceinline inline
 #define NT_SUCCESS(s) ((NTSTATUS)(s) >= 0)
 #define STATUS_SUCCESS       ((NTSTATUS)0x00000000L)
 #define STATUS_TIMEOUT       ((NTSTATUS)0x00000102L)
@@ -50,8 +63,12 @@ static ULONGLONG testTime = 1000000;
 using ULONG64 = std::uint64_t;
 inline ULONGLONG KeQueryInterruptTimePrecise(ULONG64* qpc) { *qpc = testTime; return testTime; }
 inline LONG InterlockedExchange(volatile LONG* p, LONG v) { const LONG o = *p; *p = v; return o; }
+inline LONG InterlockedCompareExchange(volatile LONG* p, LONG v, LONG c) { const LONG o = *p; if (o == c) { *p = v; } return o; }
+inline LONG InterlockedIncrement(volatile LONG* p) { return ++*p; }
+inline LONG InterlockedExchangeAdd(volatile LONG* p, LONG v) { const LONG o = *p; *p = o + v; return o; }
 
 #include "../../src/epinephrine/epi_w3.hxx"
+#include "../../src/epinephrine/epi_w3b.hxx"
 
 // Minimal worker-side objects used by the included code.
 #define EPI_DMA_RENDER  1
@@ -60,13 +77,19 @@ inline LONG InterlockedExchange(volatile LONG* p, LONG v) { const LONG o = *p; *
 struct EPI_DMA_SUB { PUCHAR Buffer; ULONG Size, Start, End; UINT Fence; ULONG Kind; BOOLEAN Paging;
                      UINT RootSeg; ULONGLONG RootOffset, RootGeneration; };
 struct EPI_TEST_TRACE { ULONG W3Jobs, W3Good, W3Fallback, W3Disabled, W3SumUs, W3MaxUs, W3GpuSumUs, W3GpuMaxUs, W3Reserved;
-                        EPI_W3_JOB W3Last, W3LastBad; };
+                        EPI_W3_JOB W3Last, W3LastBad;
+                        ULONG W3bIrqFences, W3bIsrDup, W3bIsrUnknown, W3bLastIrqFence, W3bInFlightMax, W3bDrainFences,
+                              W3bSubmitToIrqSumUs, W3bSubmitToIrqMaxUs; };
 struct EPI_WDDM { EPI_TEST_TRACE T; };
 #define EPI_T(W, f) (*(volatile LONG*)&(W)->T.f)
 #define EPI_COUNT(W, f) (++(W)->T.f)
+// ISR-side DMA_COMPLETED reports (W-3b-1).
+static ULONG notifies = 0; static UINT lastNotifyFence = 0; static void* lastNotifyW = nullptr;
+#define EPI_W3B_NOTIFY(W, F) (++notifies, lastNotifyFence = (F), lastNotifyW = (W))
 
 // Simulated owner, run from the worker's first (timed) wait.
-enum class Owner { Good, WrongFence, Error, Nothing, TakeOnly, Close, CompleteThenTimeout, StaleSeq };
+enum class Owner { Good, WrongFence, Error, Nothing, TakeOnly, Close, CompleteThenTimeout, StaleSeq,
+                   IsrDpc, IsrNoDpc, IsrThenComplete, StaleIsr, ResetThenIsr, IsrDpcOwnerError };
 static Owner owner = Owner::Good;
 static ULONG wakes = 0, wakesWithJob = 0, timedWaits = 0, untimedWaits = 0;
 static ULONGLONG lastTakenSeq = 0;
@@ -116,6 +139,34 @@ static void RunOwner(void)
     case Owner::TakeOnly: testTime += 10000000; return;
     default: break;
     }
+    // W-3b-1: the CP wrote the fence and raised the interrupt.
+    EPI_GPU_ISR_RESULT isr = {}; isr.FenceSeq = (ULONG)j.Seq; isr.Int0 = 0x00100000;
+    switch (owner)
+    {
+    case Owner::IsrDpc: { const BOOLEAN ok = EpiW3bIsr(&isr, testTime); assert(ok); (void)ok; EpiW3bDpc(); return; }   // no Complete
+    case Owner::IsrNoDpc: { const BOOLEAN ok = EpiW3bIsr(&isr, testTime); assert(ok); (void)ok; testTime += 10000000; return; }
+    case Owner::IsrThenComplete:
+    {
+        const BOOLEAN ok = EpiW3bIsr(&isr, testTime); assert(ok); (void)ok;
+        j.Status = STATUS_SUCCESS; j.FenceSeen = (ULONG)j.Seq; EpiW3Complete(&j); EpiW3bDpc(); return;
+    }
+    case Owner::StaleIsr:
+    {
+        isr.FenceSeq = (ULONG)j.Seq - 1; const BOOLEAN ok = EpiW3bIsr(&isr, testTime); assert(!ok); (void)ok;
+        j.Status = STATUS_SUCCESS; j.FenceSeen = (ULONG)j.Seq; break;
+    }
+    case Owner::ResetThenIsr:
+    {
+        EpiW3bCancel(); const BOOLEAN ok = EpiW3bIsr(&isr, testTime); assert(!ok); (void)ok;
+        j.Status = STATUS_SUCCESS; j.FenceSeen = (ULONG)j.Seq; break;
+    }
+    case Owner::IsrDpcOwnerError:
+    {
+        const BOOLEAN ok = EpiW3bIsr(&isr, testTime); assert(ok); (void)ok;
+        j.Status = STATUS_IO_TIMEOUT; EpiW3Complete(&j); return;
+    }
+    default: break;
+    }
     EpiW3Complete(&j);
 }
 
@@ -124,6 +175,7 @@ static void Reset(EPI_WDDM* W)
     std::memset(W, 0, sizeof(*W));
     g_W3Open = g_W3Taken = g_W3EverOpened = FALSE; g_W3Request = nullptr; g_W3Seq = 0;
     wakes = wakesWithJob = timedWaits = untimedWaits = 0; owner = Owner::Good;
+    g_W3bSlot = {}; std::memset((void*)&g_W3b, 0, sizeof(g_W3b)); notifies = 0; lastNotifyFence = 0; lastNotifyW = nullptr;
 }
 static EPI_DMA_SUB Sub(UINT fence, bool paging, ULONG kind = EPI_DMA_RENDER, UINT seg = 0, ULONGLONG root = 0x17A99D000ULL)
 {
@@ -220,6 +272,71 @@ int main()
     Reset(W); EpiW3Open();
     { EPI_W3_JOB j = {}; CHECK(!EpiW3Take(&j)); EpiW3Complete(&j); EpiW3Complete(nullptr); }
     CHECK(lockDepth == 0);
+
+    // ---- W-3b-1 (section 9.21.97) ----
+    // 13. No interrupt (W-3a owner): the slot ends WORKER_DONE, the worker reports; a late IRQ is a duplicate.
+    Reset(W); EpiW3Open();
+    { EPI_DMA_SUB s = Sub(110, true); CHECK(!EpiW3Fence(W, &s)); }
+    CHECK(notifies == 0 && W->T.W3Good == 1 && (g_W3bSlot.State & 3) == EPI_W3B_WORKER_DONE && g_W3b.InFlightMax == 1);
+    { EPI_GPU_ISR_RESULT late = {}; late.FenceSeq = 1; CHECK(!EpiW3bIsr(&late, testTime)); }
+    CHECK(notifies == 0 && g_W3b.Dup == 1 && g_W3b.Unknown == 0);
+
+    // 14. ISR reports, DPC wakes the worker without any Complete; the owner's late Complete is ignored.
+    Reset(W); EpiW3Open(); owner = Owner::IsrDpc;
+    { EPI_DMA_SUB s = Sub(120, true); CHECK(EpiW3Fence(W, &s)); }
+    CHECK(notifies == 1 && lastNotifyFence == 120 && lastNotifyW == W && g_W3b.IrqFences == 1 && g_W3b.LastIrqFence == 120);
+    CHECK(W->T.W3Good == 1 && W->T.W3Fallback == 0 && W->T.W3Disabled == 0 && untimedWaits == 0);
+    CHECK(W->T.W3Last.Status == STATUS_SUCCESS && W->T.W3Last.FenceSeen == 1 && g_W3Request == nullptr && !g_W3Taken);
+    CHECK(g_W3b.SumUs == 250 && g_W3b.MaxUs == 250);   // submit -> ISR (simulated 249.5 us)
+    { EPI_W3_JOB late = lastTaken; late.Status = STATUS_SUCCESS; late.FenceSeen = 1; EpiW3Complete(&late); }
+    CHECK(g_W3Request == nullptr && W->T.W3Good == 1);
+    { EPI_GPU_ISR_RESULT dup = {}; dup.FenceSeq = 1; CHECK(!EpiW3bIsr(&dup, testTime)); }   // same fence again
+    CHECK(notifies == 1 && g_W3b.Dup == 1);
+    { EPI_DMA_SUB s = Sub(121, true); CHECK(EpiW3Fence(W, &s)); }                          // next job, Seq 2
+    CHECK(notifies == 2 && lastNotifyFence == 121 && lastTaken.Seq == 2 && W->T.W3Good == 2);
+    EpiW3bCopy(&W->T);
+    CHECK(W->T.W3bIrqFences == 2 && W->T.W3bIsrDup == 1 && W->T.W3bLastIrqFence == 121 && W->T.W3bInFlightMax == 1);
+
+    // 15. ISR reported but the DPC came after the 1 s wait: still reported once, by the ISR; not a fallback.
+    Reset(W); EpiW3Open(); owner = Owner::IsrNoDpc;
+    { EPI_DMA_SUB s = Sub(130, true); CHECK(EpiW3Fence(W, &s)); }
+    CHECK(notifies == 1 && W->T.W3Good == 1 && W->T.W3Disabled == 0 && W->T.W3Last.Status == STATUS_SUCCESS);
+    EpiW3bDpc();   // late DPC: no request any more
+    CHECK(g_W3Request == nullptr && lockDepth == 0);
+
+    // 16. ISR then owner Complete (before the DPC): one report (ISR), the worker does not report.
+    Reset(W); EpiW3Open(); owner = Owner::IsrThenComplete;
+    { EPI_DMA_SUB s = Sub(140, true); CHECK(EpiW3Fence(W, &s)); }
+    CHECK(notifies == 1 && W->T.W3Good == 1 && W->T.W3GpuSumUs == 120);
+
+    // 17. Interrupt with an older fence value: not reported; the worker reports after Complete.
+    Reset(W); EpiW3Open(); owner = Owner::StaleIsr;
+    { EPI_DMA_SUB s = Sub(150, true); CHECK(!EpiW3Fence(W, &s)); }
+    CHECK(notifies == 0 && g_W3b.Unknown == 1 && W->T.W3Good == 1);
+
+    // 18. Reset before the interrupt: the ISR must not report; the worker path decides.
+    Reset(W); EpiW3Open(); owner = Owner::ResetThenIsr;
+    { EPI_DMA_SUB s = Sub(160, true); CHECK(!EpiW3Fence(W, &s)); }
+    CHECK(notifies == 0 && W->T.W3Good == 1);
+
+    // 19. ISR reported, owner then returns an error: the fence was written, so it stays reported (no double report).
+    Reset(W); EpiW3Open(); owner = Owner::IsrDpcOwnerError;
+    { EPI_DMA_SUB s = Sub(170, true); CHECK(EpiW3Fence(W, &s)); }
+    CHECK(notifies == 1 && W->T.W3Good == 1 && W->T.W3Disabled == 0);
+
+    // 20. No job (DOD, before the first job, after stop): ISR results never touch W.
+    Reset(W);
+    { EPI_GPU_ISR_RESULT x = {}; x.FenceSeq = 5; CHECK(!EpiW3bIsr(&x, testTime)); x.FenceSeq = 0; CHECK(!EpiW3bIsr(&x, testTime)); }
+    CHECK(notifies == 0 && g_W3b.Unknown == 2 && g_W3b.Dup == 0);
+    EpiW3bDpc(); EpiW3bCancel();
+    CHECK(g_W3bSlot.State == 0 && lockDepth == 0);
+
+    // 21. 30-bit sequence wrap: Seq 0x40000000 matches FenceSeq 0x40000000; stop clears the slot.
+    Reset(W); EpiW3Open(); owner = Owner::IsrDpc; g_W3Seq = 0x3FFFFFFF;
+    { EPI_DMA_SUB s = Sub(180, true); CHECK(EpiW3Fence(W, &s)); }
+    CHECK(notifies == 1 && lastTaken.Seq == 0x40000000ULL && W->T.W3Good == 1);
+    EpiW3Close(); EpiW3ForgetAfterStop();
+    CHECK(g_W3bSlot.State == EPI_W3B_FREE && g_W3Seq == 0);
 
     std::printf(fails ? "w3_test: %d FAILED\n" : "w3_test: all passed\n", fails);
     return fails ? 1 : 0;
