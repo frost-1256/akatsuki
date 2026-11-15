@@ -42,6 +42,7 @@ static int failAfter = -1;
 static ULONG mmio[0x17000/4], cc[0x9000/4], gmu[0x1000/4];
 static ULONG dropOffset = 0xFFFFFFFF;
 static bool dropAlways = false, syncTimeout = false;
+static bool syncCb1Timeout = false;
 static ULONG mmioWrites = 0, stalls = 0;
 inline bool FailAllocation() { if (failAfter < 0) return false; return failAfter-- == 0; }
 inline void* ExAllocatePool2(int, SIZE_T n, ULONG) {
@@ -64,6 +65,7 @@ inline ULONGLONG KeQueryInterruptTime() {return testInterruptTime;}
 inline void KeStallExecutionProcessor(int us) { ++stalls; testInterruptTime+=static_cast<ULONGLONG>(us)*10; }
 inline ULONG READ_REGISTER_ULONG(volatile ULONG* p) {
     if (p == mmio+(0x107F4/4) && syncTimeout) return 1;
+    if (p == mmio+(0x117F4/4) && syncCb1Timeout) return 1;
     return *p;
 }
 inline void WRITE_REGISTER_ULONG(volatile ULONG* p, ULONG v) {

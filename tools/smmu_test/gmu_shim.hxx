@@ -403,8 +403,44 @@ static ULONG p1StopAfter=0xFFFFFFFF,p1Waits=0,p1Handovers=0,p1Cause=0,p1Beats=0;
 static ULONG p1NoFenceBeat=0xFFFFFFFF,p1BadSlotBeat=0xFFFFFFFF,p1ErrorBeat=0xFFFFFFFF,p1BackwardsBeat=0xFFFFFFFF,p1BadFenceBeat=0xFFFFFFFF;
 static ULONGLONG p1StopTime=0,p1ReturnTime=0;
 static std::vector<ULONG> p1Writes;
+// W-2b transport peer: decode the actual ring and IB, checking parity, roots,
+// address-space selection, switch-back order and high aliases independently.
+static bool w2Active=false,w2Hang=false;
+static ULONGLONG w2UserRoot=0,w2Va=0,w2CurrentRoot=0;
+static ULONG w2Value=0,w2Switches=0,w2Dwords=0;
+inline void W2Execute(ULONG first,ULONG count,bool ring) {
+    for(ULONG p=0;p<count;) {
+        const auto word=[&](ULONG i) {return g2Ring[ring ? (first+i)%4096 : first+i];};
+        const ULONG h=word(p++),op=(h>>16)&0x7F,n=h&0x3FFF;
+        assert((h>>28)==7 && p+n<=count);
+        ULONG nc=n,oc=op,np=0,oparity=0;
+        while(nc) {np^=nc&1;nc>>=1;} while(oc) {oparity^=oc&1;oc>>=1;}
+        assert(((h>>15)&1)==(np^1) && ((h>>23)&1)==(oparity^1));
+        if(op==0x53) {
+            assert(n==4 && ring && word(p+2)==0 && word(p+3)==0);
+            w2CurrentRoot=word(p)|(static_cast<ULONGLONG>(word(p+1))<<32);
+            assert(w2CurrentRoot==(w2Switches%2==0 ? w2UserRoot|(2ULL<<48) : 0x1000080000000ULL)); ++w2Switches;
+        } else if(op==0x3F) {
+            assert(n==3 && ring && word(p)==0x70017E00 && word(p+1)==0xFFFFFFFF);
+            W2Execute(0x7E00/4,word(p+2),false);
+        } else if(op==0x3D) {
+            const ULONGLONG va=word(p)|(static_cast<ULONGLONG>(word(p+1))<<32);
+            assert(n==3 && !ring && va==w2Va && w2CurrentRoot==(w2UserRoot|(2ULL<<48)));
+            w2Value=word(p+2);
+        } else if(op==0x46) {
+            if(n==1) {assert(word(p)==0x31);}
+            else {
+                assert(n==4 && word(p)==4 && word(p+1)==0x70017FC0 && word(p+2)==0xFFFFFFFF);
+                const ULONG value=word(p+3); assert(value==w2Switches);
+                g2Ring[0x7FC0/4]=value;
+            }
+        } else {assert(op==0x26 && n==0);}
+        p+=n;
+    }
+}
 BOOLEAN EpiGpuSessionActive(VOID) { return p1Session; }
-VOID EpiGpuSessionHandover(VOID) { ++p1Handovers; }
+static void (*p1HandoverHook)()=nullptr;
+VOID EpiGpuSessionHandover(VOID) { ++p1Handovers; if(p1HandoverHook) p1HandoverHook(); }
 BOOLEAN EpiGpuSessionWait(ULONG Milliseconds)
 {
     ++p1Waits; KeStallExecutionProcessor(static_cast<int>(Milliseconds*1000));
@@ -491,6 +527,7 @@ inline void GmuSeedGxRegs() {
 }
 static ULONG* hfiMemory=nullptr;
 static std::map<std::wstring,ULONG> diagnostics;
+static std::vector<std::pair<std::wstring,ULONG>> stepHistory;
 inline void* GmuMap(PHYSICAL_ADDRESS a,SIZE_T size,ULONG protection) {
     if(a.QuadPart==0xE1462000) {
         assert((allowD1Writes || allowV1Writes || allowA1Writes || allowT1Writes || allowW1Writes || allowM1Writes || allowQ1Writes || allowH1Writes) && size==0x120000 && protection==(PAGE_READWRITE|PAGE_NOCACHE));
@@ -536,6 +573,20 @@ inline void GmuMmioWrite(volatile ULONG* p,ULONG v) {
     }
     ++gmuWrites;
     assert(p!=GmuCfgReg(0x38)); // MASK is never written, including in G-3c
+    // v128: any CP base write after startup is a regression, even while idle.
+    if(w2Active && (p==GmuCfgReg(0x831) || p==GmuCfgReg(0x801) || p==GmuCfgReg(0x805))) { assert(false); }
+    if(w2Active && p==GmuCfgReg(0x807)) {
+        assert((*GmuCfgReg(0x831)&0x1FFFF)==0x1FFFF && (*GmuCfgReg(0x801)&0x1FFFF)==0x1FFFF &&
+               (*GmuCfgReg(0x805)&0x1FFFF)==0x1FFFF);
+        *p=v; gPages[2][0x313]=0;
+        if(!w2Hang) {
+            const ULONG first=*GmuCfgReg(0x806),count=(v+4096-first)%4096;
+            w2Dwords=count; W2Execute(first,count,true);
+            *g2Shadow=v; *GmuCfgReg(0x806)=v; *GmuCfgReg(0x92A)=0;
+            *GmuCfgReg(0x210)=1;
+        }
+        return;
+    }
     if(p==GmuCfgReg(0x807) && allowP1Writes && p1Active) {
         const ULONG n=p1Beats,pos=1363+9*n,target=(pos+9)%4096;
         assert(h1Heap && v==target && *GmuCfgReg(0x802)==0x20B && *GmuCfgReg(0x38)==0);
@@ -1072,11 +1123,18 @@ inline NTSTATUS GmuDword(HANDLE,const wchar_t* name,ULONG v) {
     if(stepName && v==0x2306) d1Restoring=true; // P-2 self-test: the CPU puts the saved screen values back
     if(stepName && v==dropGxAtStep) gPages[1][0xD0]=0xC0;
     if(stepName && v==failGmuStep) return STATUS_IO_DEVICE_ERROR;
+    if(stepName) stepHistory.push_back({name,v});
     diagnostics[name]=v; return 0;
 }
 static std::vector<std::vector<UCHAR>> zapQuerySnapshots;
+static std::vector<std::vector<UCHAR>> w2FaultSnapshots;
+static ULONG failW2FaultSaveAt=0xFFFFFFFF;
 static ULONG failZapQuerySave=0xFFFFFFFF;
 inline NTSTATUS EpiSetValue(HANDLE,const wchar_t* name,ULONG,const void* value,ULONG size) {
+    if(std::wcscmp(name,L"GpuWddmMmuFault")==0 && value && size) {
+        if(w2FaultSnapshots.size()==failW2FaultSaveAt) return STATUS_IO_DEVICE_ERROR;
+        const UCHAR* p=static_cast<const UCHAR*>(value); w2FaultSnapshots.emplace_back(p,p+size);
+    }
     if(std::wcscmp(name,L"GpuGmuH1")==0 && value && size && h1SaveFails) return STATUS_IO_DEVICE_ERROR;
     if(std::wcscmp(name,L"GpuGmuB1")==0 && value && size && b1SaveFails) return STATUS_IO_DEVICE_ERROR;
     if(std::wcscmp(name,L"GpuGmuQ1")==0 && value && size && q1SaveFails) return STATUS_IO_DEVICE_ERROR;

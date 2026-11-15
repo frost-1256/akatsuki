@@ -8,7 +8,7 @@ static void Baseline() {
     mmio[0]=0x002C0406; mmio[0x20/4]=0x4C017E06; mmio[0x24/4]=0x30000007;
     mmio[0x28/4]=0x5511; mmio[0x3C/4]=0x24;
     cc[0x106C/4]=0x80000000; cc[0x100C/4]=1; gmu[0]=1; gmu[0x340/4]=0xC0;
-    dropOffset=0xFFFFFFFF; dropAlways=false; syncTimeout=false; failAfter=-1;
+    dropOffset=0xFFFFFFFF; dropAlways=false; syncTimeout=false; syncCb1Timeout=false; failAfter=-1;
 }
 static ULONGLONG Walk(EPI_SMMU* c, ULONGLONG a) {
     // Independent descriptor walk using physical addresses, not implementation lookup.
@@ -168,5 +168,59 @@ int main() {
         assert(mmio[0x808/4]==0x88 && mmio[0xC08/4]==0x300);
     }
     assert(EpiSmmuDestroy(c)==0 && allocations.empty());
-    std::puts("SMMU tests passed: descriptors, permissions, boundaries, rollback, faults, TLB timeout, restoration.");
+    // W-2b must isolate the live GMU from per-process TTBR0 changes. Check TG1's
+    // different 4KB encoding as well as all saved CB1 registers and rollback.
+    Baseline(); c=NewMapped(); assert(EpiSmmuConfigureWddm(c)==0);
+    ULONG gmuSaved[RTL_NUMBER_OF(GmuConfigOffsets)];
+    for(ULONG i=0;i<RTL_NUMBER_OF(GmuConfigOffsets);++i) {
+        gmuSaved[i]=0x220+i; mmio[GmuConfigOffsets[i]/4]=gmuSaved[i];
+    }
+    assert(EpiSmmuEnable(c,cc,gmu)==0);
+    assert(mmio[0xC00/4]==1 && mmio[0xC04/4]==0 && mmio[0xC08/4]==0);
+    const ULONG tcr=mmio[0x10030/4];
+    assert((tcr&63)==28 && ((tcr>>16)&63)==32 && ((tcr>>14)&3)==0 && ((tcr>>30)&3)==2);
+    assert(((tcr>>8)&15)==0 && ((tcr>>24)&15)==0 && !(tcr&(1UL<<23)));
+    assert(mmio[0x11030/4]==0x802020 && mmio[0x11000/4]==0x1127);
+    assert(mmio[0x10038/4]==0x44 && mmio[0x11038/4]==0x44);
+    ULONGLONG boot=0; assert(EpiSmmuQueryWddm(c,&boot)==0 && boot==(c->Root.Pa|(1ULL<<48)));
+    assert(mmio[0x10028/4]==static_cast<ULONG>(c->Root.Pa) && mmio[0x1002C/4]==static_cast<ULONG>(boot>>32));
+    assert(EpiSmmuVerifyWddmBoot(c)==0);
+    mmio[0x10028/4]^=0x1000; assert(EpiSmmuVerifyWddmBoot(c)==STATUS_IO_DEVICE_ERROR); mmio[0x10028/4]^=0x1000;
+    for(ULONG format:{0UL,0x200UL,0x400UL,0x600UL}) {
+        mmio[0x11058/4]=format; mmio[0x11060/4]=0xEFE73FD7;
+        mmio[0x11064/4]=0x1F634; mmio[0x11068/4]=0xF001B;
+        assert(EpiSmmuVerifyWddmBoot(c)==0);
+        assert(EpiSmmuQueryBankFault(c,1,&fsr,&far,&syn)==0);
+        assert(fsr==format && far==0x0001F634EFE73FD7ULL && syn==0xF001B);
+        assert((fsr&EPI_SMMU_FSR_FAULT_MASK)==0);
+    }
+    for(ULONG bit:{1UL,2UL,3UL,4UL,5UL,6UL,7UL,8UL,30UL,31UL}) {
+        mmio[0x11058/4]=0x400|(1UL<<bit);
+        assert(EpiSmmuVerifyWddmBoot(c)==STATUS_IO_DEVICE_ERROR);
+    }
+    mmio[0x11058/4]=0x400;
+    assert(EpiSmmuQueryBankFault(c,2,&fsr,&far,&syn)==STATUS_INVALID_PARAMETER);
+    syncCb1Timeout=true;
+    assert(EpiSmmuDisable(c)==STATUS_IO_TIMEOUT && Owner==c && EpiSmmuDestroy(c)==STATUS_DEVICE_BUSY);
+    syncCb1Timeout=false; assert(EpiSmmuDisable(c)==0 && Owner==nullptr);
+    assert(EpiSmmuEnable(c,cc,gmu)==0);
+    mmio[0x10024/4]^=0x30000; assert(EpiSmmuVerifyWddmBoot(c)==STATUS_IO_DEVICE_ERROR); mmio[0x10024/4]^=0x30000;
+    mmio[0x11058/4]=2; assert(EpiSmmuVerifyWddmBoot(c)==STATUS_IO_DEVICE_ERROR); mmio[0x11058/4]=0;
+    // Dropping a CB1 restore must keep both banks disabled and ownership pinned.
+    dropOffset=0x11030; dropAlways=true;
+    assert(EpiSmmuDisable(c)==STATUS_IO_DEVICE_ERROR && Owner==c);
+    assert(mmio[0x10000/4]==0 && mmio[0x11000/4]==0 && EpiSmmuDestroy(c)==STATUS_DEVICE_BUSY);
+    dropOffset=0xFFFFFFFF; assert(EpiSmmuDisable(c)==0 && Owner==nullptr);
+    for(ULONG i=0;i<RTL_NUMBER_OF(GmuConfigOffsets);++i) assert(mmio[GmuConfigOffsets[i]/4]==gmuSaved[i]);
+    const ULONG w2SetupFailures[]={0x1804,0x1004,0x11010,0x11030,0x11020,0x11024,0x11028,0x1102C,0x11038,0x1103C,0x11000};
+    for(ULONG off:w2SetupFailures) {
+        // Choose a nonzero starting value for SCTLR so a dropped disable is visible.
+        if(off==0x11000) { mmio[off/4]=0x1000; }
+        dropOffset=off; dropAlways=false;
+        assert(EpiSmmuEnable(c,cc,gmu)==STATUS_IO_DEVICE_ERROR && Owner==nullptr);
+        mmio[0x11000/4]=0;
+        for(ULONG i=0;i<RTL_NUMBER_OF(GmuConfigOffsets);++i) assert(mmio[GmuConfigOffsets[i]/4]==gmuSaved[i]);
+    }
+    assert(EpiSmmuDestroy(c)==0 && allocations.empty());
+    std::puts("SMMU tests passed: descriptors, rollback, faults, TLB, restoration, W-2b split banks/TTBR1.");
 }

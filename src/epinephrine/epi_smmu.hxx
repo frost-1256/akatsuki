@@ -3,6 +3,9 @@
 // Include after BDD.hxx / ntddk.h. All calls: PASSIVE_LEVEL, serialized by caller.
 // Exclusive adreno SMMU ownership (DSDT v34+, qcsmmu must not own MMU1).
 struct EPI_SMMU;
+// SMMUv2 CB_FSR: MULTI/SS and UUT/ASF/TLBLKF/TLBMCF/EF/PF/AFF/TF.
+// FORMAT[10:9] describes the table format, not a fault (0x400 is normal here).
+#define EPI_SMMU_FSR_FAULT_MASK 0xC00001FEUL
 
 #define EPI_SMMU_READ       0x01UL
 #define EPI_SMMU_WRITE      0x02UL
@@ -17,6 +20,12 @@ NTSTATUS EpiSmmuDestroy(EPI_SMMU* Context); // refuses while hardware may refere
 // Software-only opt-in before Enable. SMR1 ID0/mask0x400 and SMR2 ID1/mask0x400 share CB0.
 // SMR0 remains GMU ID5/mask0x400. Enable/Disable snapshot and restore both GPU SMR/S2CR pairs.
 NTSTATUS EpiSmmuConfigureGpuStreams(EPI_SMMU* Context);
+// W-2b opt-in, before Enable: GMU stream 5 -> CB1; GPU streams -> CB0.
+// CB0: 36-bit TTBR0, high 32-bit TTBR1 aliases of the boot tables, NC walks/MAIR0=44.
+NTSTATUS EpiSmmuConfigureWddm(EPI_SMMU* Context);
+// Software query; returns the boot root/ASID used to return from a WDDM transaction.
+NTSTATUS EpiSmmuQueryWddm(EPI_SMMU* Context, ULONGLONG* BootTtbr);
+NTSTATUS EpiSmmuVerifyWddmBoot(EPI_SMMU* Context);
 struct EPI_SMMU_GPU_STREAMS_TRACE {
     ULONG Configured, SmrOriginal[2], S2crOriginal[2], SmrReadback[2], S2crReadback[2];
     ULONG SmrDisabled[2], SmrRestored[2], S2crRestored[2];
@@ -73,6 +82,8 @@ NTSTATUS EpiSmmuQueryDisableWrites(EPI_SMMU* Context, EPI_SMMU_DISABLE_WRITE* Wr
 // Read-only, valid while enabled, including while CM3 runs. Does not clear faults.
 // Caller keeps CX/branches on and serializes against Disable/CX teardown.
 NTSTATUS EpiSmmuQueryFault(EPI_SMMU* Context, ULONG* Fsr, ULONGLONG* Far, ULONG* Fsynr0);
+// Same raw snapshot for CB0 or (W-2b only) GMU CB1. FAR/FSYNR may retain old values.
+NTSTATUS EpiSmmuQueryBankFault(EPI_SMMU* Context, ULONG Bank, ULONG* Fsr, ULONGLONG* Far, ULONG* Fsynr0);
 // Read-only GR0 snapshot: sGFSR, sGFSYNR0, sGFSYNR1, sGFSYNR2 (byte offsets 0x48/0x50/0x54/0x58).
 // No acknowledgement/clear writes. Values must have room for four ULONGs; unchanged on failure.
 NTSTATUS EpiSmmuQueryGlobalFault(EPI_SMMU* Context, ULONG* Values);

@@ -19,6 +19,10 @@ static const ULONG ConfigOffsets[] = {
     0x1800, 0x1000, Cb+0x10, Cb+0x30, Cb+0x20, Cb+0x24,
     Cb+0x28, Cb+0x2C, Cb+0x38, Cb+0x3C, 0xC00
 };
+static const ULONG GmuConfigOffsets[] = {
+    0x1804, 0x1004, 0x11010, 0x11030, 0x11020, 0x11024,
+    0x11028, 0x1102C, 0x11038, 0x1103C
+};
 struct EPI_TABLE { ULONGLONG* Va; ULONGLONG Pa; };
 struct EPI_LEAVES { EPI_LEAVES* Next; ULONG Key; EPI_TABLE Table; };
 struct EPI_SMMU {
@@ -37,6 +41,8 @@ struct EPI_SMMU {
     EPI_SMMU_DISABLE_WRITE DisableWrites[EPI_SMMU_DISABLE_WRITE_MAX];
     ULONG DisableWriteCount;
     EPI_SMMU_GPU_STREAMS_TRACE Gpu;
+    BOOLEAN Wddm;
+    ULONG GmuOriginal[RTL_NUMBER_OF(GmuConfigOffsets)], GmuSctlr;
 };
 static_assert(RTL_NUMBER_OF(ConfigOffsets)==EPI_SMMU_DISABLE_WRITE_MAX,"SMMU disable diagnostic capacity");
 static PVOID volatile Owner = NULL;
@@ -140,6 +146,19 @@ NTSTATUS EpiSmmuQueryGpuStreams(EPI_SMMU* C,EPI_SMMU_GPU_STREAMS_TRACE* Trace)
     if (!C->Gpu.Configured) { return STATUS_NOT_FOUND; }
     *Trace=C->Gpu; return STATUS_SUCCESS;
 }
+NTSTATUS EpiSmmuConfigureWddm(EPI_SMMU* C)
+{
+    NTSTATUS st=EpiSmmuConfigureGpuStreams(C);
+    if (NT_SUCCESS(st)) { C->Wddm=TRUE; }
+    return st;
+}
+NTSTATUS EpiSmmuQueryWddm(EPI_SMMU* C,ULONGLONG* BootTtbr)
+{
+    if (C==NULL || BootTtbr==NULL) { return STATUS_INVALID_PARAMETER; }
+    if (!C->Wddm || !C->Enabled) { return STATUS_INVALID_DEVICE_STATE; }
+    *BootTtbr=C->Root.Pa | (1ULL<<48);
+    return STATUS_SUCCESS;
+}
 NTSTATUS EpiSmmuMap(EPI_SMMU* C, ULONGLONG Iova, PHYSICAL_ADDRESS Phys, SIZE_T Size, ULONG Flags)
 {
     PAGED_CODE();
@@ -219,6 +238,19 @@ static ULONG ConfigCompareMask(ULONG Offset)
 {
     // Ignore TCR2 bits 0x60 in readback comparisons, both on setup and restore.
     return Offset == Cb+0x10 ? 0xFFFFFF9FUL : 0xFFFFFFFFUL;
+}
+NTSTATUS EpiSmmuVerifyWddmBoot(EPI_SMMU* C)
+{
+    if (C==NULL || !C->Wddm || !C->Enabled || !WindowReady(C,FALSE)) { return STATUS_INVALID_DEVICE_STATE; }
+    volatile ULONG* r=C->Regs;
+    if (READ_REGISTER_ULONG(r+0x10030/4)!=0xA020201C || READ_REGISTER_ULONG(r+0x10038/4)!=0x44 ||
+        READ_REGISTER_ULONG(r+0x10020/4)!=static_cast<ULONG>(C->Root.Pa) ||
+        READ_REGISTER_ULONG(r+0x10024/4)!=(static_cast<ULONG>(C->Root.Pa>>32)|0x10000UL) ||
+        READ_REGISTER_ULONG(r+0x10028/4)!=static_cast<ULONG>(C->Root.Pa) ||
+        READ_REGISTER_ULONG(r+0x1002C/4)!=(static_cast<ULONG>(C->Root.Pa>>32)|0x10000UL) ||
+        (READ_REGISTER_ULONG(r+0x11058/4)&EPI_SMMU_FSR_FAULT_MASK)!=0)
+    { return STATUS_IO_DEVICE_ERROR; }
+    return STATUS_SUCCESS;
 }
 static NTSTATUS Write(EPI_SMMU* C, ULONG Offset, ULONG Value, ULONG Step,
                       ULONG CmpMask = 0xFFFFFFFFUL, ULONG* Readback = NULL, BOOLEAN* Written = NULL)
@@ -318,11 +350,33 @@ static NTSTATUS EpiSmmuDisableImpl(EPI_SMMU* C)
     st = Write(C, 0x800, C->Smr & ~0x80000000UL, 0x520);
     if (!NT_SUCCESS(st)) { return st; }
     st = Write(C, Cb, 0, 0x521); if (!NT_SUCCESS(st)) { return st; }
+    if (C->Wddm)
+    {
+        st=Write(C,0x11000,0,0x560); if (!NT_SUCCESS(st)) { return st; }
+        WRITE_REGISTER_ULONG(C->Regs+0x11610/4,1);
+        WRITE_REGISTER_ULONG(C->Regs+0x117F0/4,0xFFFFFFFFUL);
+        ULONG i=0;
+        for (;i<1000 && (READ_REGISTER_ULONG(C->Regs+0x117F4/4)&1);++i) { KeStallExecutionProcessor(10); }
+        if (i==1000) { return STATUS_IO_TIMEOUT; }
+    }
     C->Enabled = FALSE;
     st = Sync(C, 0x522); if (!NT_SUCCESS(st)) { return st; }
     // Stream invalid, CB disabled, TLB sync complete: remaining config writes cannot start translation.
     // Continue only through MMIO readback mismatches. Persistence failures still stop the sweep.
     NTSTATUS restoreStatus = STATUS_SUCCESS;
+    if (C->Wddm)
+    {
+        for (ULONG i=0;i<RTL_NUMBER_OF(GmuConfigOffsets);++i)
+        {
+            const ULONG off=GmuConfigOffsets[i], value=C->GmuOriginal[i];
+            ULONG mask=off==0x11010 ? 0xFFFFFF9FUL : 0xFFFFFFFFUL;
+            if (off==0x1004 && (value&0x30000)==0) { mask=0; }
+            BOOLEAN written=FALSE;
+            st=Write(C,off,value,0x570+i,mask,NULL,&written);
+            if (!NT_SUCCESS(st) && NT_SUCCESS(restoreStatus)) { restoreStatus=st; }
+            if (!NT_SUCCESS(st) && !written) { return restoreStatus; }
+        }
+    }
     if (C->Gpu.Configured)
     {
         for (ULONG i=0;i<2;++i)
@@ -356,6 +410,7 @@ static NTSTATUS EpiSmmuDisableImpl(EPI_SMMU* C)
     if (!NT_SUCCESS(restoreStatus))
     { if (C->Gpu.Configured) { C->Gpu.RestoreStatus=restoreStatus; } return restoreStatus; }
     st = Write(C, Cb, C->Sctlr, 0x53B); if (!NT_SUCCESS(st)) { return st; }
+    if (C->Wddm) { st=Write(C,0x11000,C->GmuSctlr,0x57A); if (!NT_SUCCESS(st)) { return st; } }
     st = Write(C, 0x800, C->Smr, 0x53C); if (!NT_SUCCESS(st)) { return st; }
     if (C->Gpu.Configured)
     {
@@ -412,13 +467,37 @@ NTSTATUS EpiSmmuEnable(EPI_SMMU* C, volatile ULONG* Cc, volatile ULONG* GmuA)
     for (ULONG i = 0; i < RTL_NUMBER_OF(ConfigOffsets); ++i)
     { C->Original[i] = READ_REGISTER_ULONG(s+ConfigOffsets[i]/4); }
     C->Saved = TRUE;
+    if (C->Wddm)
+    {
+        C->GmuSctlr=READ_REGISTER_ULONG(s+0x11000/4);
+        for (ULONG i=0;i<RTL_NUMBER_OF(GmuConfigOffsets);++i)
+        { C->GmuOriginal[i]=READ_REGISTER_ULONG(s+GmuConfigOffsets[i]/4); }
+    }
     const ULONG values[] = {
-        1, 0x1F300, 0x38011, 0x802020, // VA64, S1, SEP7/AS16/PA36, EPD1/OSH/NC/T0SZ32
+        1, 0x1F300, 0x38011, C->Wddm ? 0xA020201CUL : 0x802020UL,
         static_cast<ULONG>(C->Root.Pa), static_cast<ULONG>(C->Root.Pa>>32) | 0x10000,
-        0, 0x10000, 0x44, 0, 0       // TTBR1 disabled; ASID1, MAIR NC, S2CR CB0
+        C->Wddm ? static_cast<ULONG>(C->Root.Pa) : 0UL,
+        C->Wddm ? static_cast<ULONG>(C->Root.Pa>>32)|0x10000UL : 0x10000UL,
+        0x44, 0, C->Wddm ? 1UL : 0UL // GMU -> CB1 only in W-2b
     };
     KeMemoryBarrier();
     NTSTATUS st = Write(C, Cb, 0, 0x500);
+    if (C->Wddm)
+    {
+        if (NT_SUCCESS(st)) { st=Write(C,0x11000,0,0x580); }
+        const ULONG gmuValues[]={1,0x1F300,0x38011,0x802020,
+            static_cast<ULONG>(C->Root.Pa),static_cast<ULONG>(C->Root.Pa>>32)|0x10000UL,
+            0,0x10000,0x44,0};
+        for (ULONG i=0;NT_SUCCESS(st) && i<RTL_NUMBER_OF(gmuValues);++i)
+        { st=Write(C,GmuConfigOffsets[i],gmuValues[i],0x581+i,GmuConfigOffsets[i]==0x11010 ? 0xFFFFFF9FUL : 0xFFFFFFFFUL); }
+        if (NT_SUCCESS(st))
+        {
+            WRITE_REGISTER_ULONG(s+0x11610/4,1); WRITE_REGISTER_ULONG(s+0x117F0/4,0xFFFFFFFFUL);
+            ULONG i=0;
+            for (;i<1000 && (READ_REGISTER_ULONG(s+0x117F4/4)&1);++i) { KeStallExecutionProcessor(10); }
+            st=i==1000 ? STATUS_IO_TIMEOUT : Write(C,0x11000,0x1127,0x58B,0xFFFFEFFFUL);
+        }
+    }
     for (ULONG i = 0; NT_SUCCESS(st) && i < RTL_NUMBER_OF(values); ++i)
     { st = Write(C, ConfigOffsets[i], values[i], 0x501+i, ConfigCompareMask(ConfigOffsets[i])); }
     if (C->Gpu.Configured) for (ULONG i=0;NT_SUCCESS(st) && i<2;++i)
@@ -446,19 +525,27 @@ NTSTATUS EpiSmmuQueryGlobalFault(EPI_SMMU* C, ULONG* Values)
 }
 NTSTATUS EpiSmmuQueryFault(EPI_SMMU* C, ULONG* Fsr, ULONGLONG* Far, ULONG* Fsynr0)
 {
+    return EpiSmmuQueryBankFault(C,0,Fsr,Far,Fsynr0);
+}
+NTSTATUS EpiSmmuQueryBankFault(EPI_SMMU* C, ULONG Bank, ULONG* Fsr, ULONGLONG* Far, ULONG* Fsynr0)
+{
     PAGED_CODE();
-    if (C == NULL || Fsr == NULL || Far == NULL || Fsynr0 == NULL) { return STATUS_INVALID_PARAMETER; }
+    if (C == NULL || Bank>1 || (Bank==1 && !C->Wddm) || Fsr == NULL || Far == NULL || Fsynr0 == NULL)
+    { return STATUS_INVALID_PARAMETER; }
     *Fsr = 0; *Far = 0; *Fsynr0 = 0;
     if (!C->Enabled || !WindowReady(C, FALSE)) { return STATUS_INVALID_DEVICE_STATE; }
+    const ULONG cb=Cb+Bank*0x1000;
     // Double-read FSR and FAR high to reject an obviously changing snapshot.
     for (ULONG i = 0; i < 3; ++i)
     {
-        ULONG fsr = READ_REGISTER_ULONG(C->Regs+(Cb+0x58)/4);
-        ULONG hi = READ_REGISTER_ULONG(C->Regs+(Cb+0x64)/4);
-        ULONG lo = READ_REGISTER_ULONG(C->Regs+(Cb+0x60)/4);
-        ULONG syn = READ_REGISTER_ULONG(C->Regs+(Cb+0x68)/4);
-        if (hi == READ_REGISTER_ULONG(C->Regs+(Cb+0x64)/4) &&
-            fsr == READ_REGISTER_ULONG(C->Regs+(Cb+0x58)/4))
+        ULONG fsr = READ_REGISTER_ULONG(C->Regs+(cb+0x58)/4);
+        ULONG hi = READ_REGISTER_ULONG(C->Regs+(cb+0x64)/4);
+        ULONG lo = READ_REGISTER_ULONG(C->Regs+(cb+0x60)/4);
+        ULONG syn = READ_REGISTER_ULONG(C->Regs+(cb+0x68)/4);
+        if (hi == READ_REGISTER_ULONG(C->Regs+(cb+0x64)/4) &&
+            lo == READ_REGISTER_ULONG(C->Regs+(cb+0x60)/4) &&
+            syn == READ_REGISTER_ULONG(C->Regs+(cb+0x68)/4) &&
+            fsr == READ_REGISTER_ULONG(C->Regs+(cb+0x58)/4))
         { *Fsr = fsr; *Far = (static_cast<ULONGLONG>(hi)<<32)|lo; *Fsynr0 = syn; return STATUS_SUCCESS; }
     }
     return STATUS_RETRY;

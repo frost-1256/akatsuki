@@ -6,13 +6,14 @@
 // text in LICENSE-ROS-MIT.txt).
 // The VC4 hardware parts, WPP tracing and power components were removed; the rest was adapted to Epinephrine.
 //
-// Touches no GPU, SMMU or GMU register. The render engine is emulated on the CPU (paging buffers only in W-1a)
+// GPU access is confined to opt-in W-2b jobs on the GPU owner thread. The render engine is emulated on the CPU
 // and a flip copies the primary from the video memory segment to the UEFI framebuffer (CPU scanout).
 #pragma once
+#include "epi_w2b.hxx"
 // Include after BDD.hxx.
 
 // Segments (same layout as ROS): 1 = aperture (DMA and paging buffers), 2 = video memory (physically contiguous
-// system memory allocated at StartDevice, CPU visible, cache coherent).
+// system memory allocated at StartDevice, CPU visible, cached; explicit cache handoff for W-2b).
 #define EPI_WDDM_SEG_APERTURE        1
 #define EPI_WDDM_SEG_VIDMEM          2
 #define EPI_WDDM_APERTURE_BASE       0xC0000000ULL
@@ -189,9 +190,20 @@ typedef struct _EPI_WDDM_TRACE
     ULONG PtSys, PtAperture, PtVidMem, PtPaBad; // where descriptors point; PtPaBad: no physical address
     ULONG WalkBadDesc;                          // EpiVaMap met a descriptor that is not 0b11
     ULONG ZeroPagePaLow, ZeroPagePaHigh;
+    // Version 16: W-2b opt-in transactions. Status/checks describe the last job.
+    ULONG W2Attempts, W2Good, W2CacheCleans;
+    EPI_W2B_JOB W2Last;
+    ULONG W2WritesGood;
+    EPI_W2B_JOB W2LastWrite; // retained when later TLB-only jobs overwrite W2Last
+    ULONG W2Disabled; // first failed transaction disables further W-2b jobs on this adapter
 } EPI_WDDM_TRACE;
 
 typedef struct _EPI_WDDM EPI_WDDM;
+struct EPI_WDDM_ROOT_STATE {
+    ULONGLONG RootPa, Generation, FlushCount, LastFlushRootPa;
+};
+// <= DISPATCH_LEVEL, software snapshot under QueueLock. W must remain alive.
+NTSTATUS EpiWddmQueryRoot(EPI_WDDM* W, EPI_WDDM_ROOT_STATE* State);
 
 // DriverEntry for EpiWddmMode 1/2: registers the full driver (DxgkInitialize).
 _IRQL_requires_(PASSIVE_LEVEL)

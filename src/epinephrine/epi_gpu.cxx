@@ -69,6 +69,26 @@ static const EPI_GPU_REG g_EpiGpuCcRegs[] = {
 
 static VOID EpiGpuStep(HANDLE hParams, ULONG Step)
 {
+    if (Step==0xFFFF)
+    {
+        // Persist the last real positions BEFORE replacing the probe step with
+        // the return sentinel. Repeated disabled starts must not erase history.
+        const PCWSTR current[]={L"EpiGpuProbeStep",L"GpuSessionStep"};
+        const PCWSTR last[]={L"EpiGpuProbeLastStep",L"GpuSessionLastStep"};
+        for (ULONG i=0;i<RTL_NUMBER_OF(current);++i)
+        {
+            const ULONG previous=EpiQueryDword(hParams,current[i],0xFFFFFFFF);
+            if (previous==0xFFFFFFFF || previous==0xFFFF) { continue; }
+            if (!NT_SUCCESS(EpiSetDword(hParams,last[i],previous))) { return; }
+        }
+        // 3FF (CX exit) / 22FF (session exit) legitimately repeat each run.
+        // A count and uptime distinguish a fresh archive from a stale value.
+        const ULONG count=EpiQueryDword(hParams,L"EpiGpuProbeLastStepCount",0)+1;
+        const ULONGLONG time=KeQueryInterruptTime();
+        if (!NT_SUCCESS(EpiSetDword(hParams,L"EpiGpuProbeLastStepCount",count))) { return; }
+        if (!NT_SUCCESS(EpiSetValue(hParams,L"EpiGpuProbeLastStepTime",REG_QWORD,&time,sizeof(time)))) { return; }
+        if (!NT_SUCCESS(ZwFlushKey(hParams))) { return; } // keep the real step if saving failed
+    }
     EpiSetDword(hParams, L"EpiGpuProbeStep", Step);
     ZwFlushKey(hParams);
 }
@@ -848,7 +868,8 @@ static ULONG EpiGpuCxTest(HANDLE hParams, HANDLE hDiag, ULONG Flags, ULONG Flags
                                                (Flags2 & EPI_GMU_PROBE2_H1) ? TRUE : FALSE,
                                                (Flags2 & EPI_GMU_PROBE2_B1) ? TRUE : FALSE,
                                                (Flags2 & EPI_GMU_PROBE2_P1) ? TRUE : FALSE,
-                                               (Flags2 & EPI_GMU_PROBE2_P2) ? TRUE : FALSE);
+                                               (Flags2 & EPI_GMU_PROBE2_P2) ? TRUE : FALSE,
+                                               (Flags2 & EPI_GMU_PROBE2_W2B) ? TRUE : FALSE);
         EpiSetDword(hDiag, L"GpuGmuStatus", gmuStatus);
         if (gmuStatus != EPI_GMU_OK) { status = 16; }
         // No further probes after boot, especially when teardown retained the CX window.
@@ -954,7 +975,7 @@ static VOID NTAPI EpiGpuCxCallout(PVOID Context)
                               ctx->Cc,ctx->Text,ctx->Fw,&ctx->FwStatus,&ctx->KeepCx);
 }
 
-static VOID EpiGpuProbeRun(_In_ const EPI_HW_RESOURCES* pRes, _In_ PDEVICE_OBJECT Pdo)
+static VOID EpiGpuProbeRun(_In_ const EPI_HW_RESOURCES* pRes, _In_ PDEVICE_OBJECT Pdo,const ULONG* Display=NULL)
 {
     PAGED_CODE();
     HANDLE hParams = NULL;
@@ -1013,7 +1034,13 @@ static VOID EpiGpuProbeRun(_In_ const EPI_HW_RESOURCES* pRes, _In_ PDEVICE_OBJEC
     // bit31 = requires bit29 (0xBFFFFE80, without bit30), one compute invocation/global store after Z-1c succeeds.
     flags = EpiQueryDword(hParams, L"EpiGpuProbe", 0);
     flags2 = EpiQueryDword(hParams,L"EpiGpuProbe2",0);
+    // No step writes (including the return sentinel) for an unarmed probe.
     if (flags == 0 && flags2 == 0) { status = 1; goto done; }
+    if (Display!=NULL && !EpiGmuWddmProbeValid(g_EpiWddmMode,g_EpiWddmProfile,flags,flags2))
+    {
+        status=NT_SUCCESS(EpiGpuClearProbes(hParams)) ? 6UL : 7UL;
+        goto done;
+    }
     if (flags2!=0)
     {
         if (!NT_SUCCESS(EpiGpuClearProbes(hParams))) { status=7; goto done; }
@@ -1080,8 +1107,10 @@ static VOID EpiGpuProbeRun(_In_ const EPI_HW_RESOURCES* pRes, _In_ PDEVICE_OBJEC
     {
         const PCWSTR names[]={L"DispPhysLow",L"DispPhysHigh",L"DispWidth",L"DispHeight",L"DispPitch",L"DispFormat"};
         for (ULONG i=0;i<6;++i) { disp[i]=EpiQueryDword(hDiag,names[i],0xFFFFFFFF); }
-        const BOOLEAN match=EpiGmuD1DisplayMatches(disp) && EpiQueryDword(hDiag,L"DispSnapshotStatus",0xFFFFFFFF)==0;
+        const BOOLEAN match=EpiGmuD1SelectDisplay(Display,disp,
+            EpiQueryDword(hDiag,L"DispSnapshotStatus",0xFFFFFFFF)==0,disp);
         NTSTATUS saved=EpiSetValue(hDiag,L"GpuD1Display",REG_BINARY,disp,sizeof(disp));
+        if (NT_SUCCESS(saved)) { saved=EpiSetDword(hDiag,L"GpuD1DisplaySource",Display!=NULL ? 1UL : 0UL); }
         if (NT_SUCCESS(saved)) { saved=EpiSetDword(hDiag,L"GpuD1Precondition",match ? 0UL : 1UL); }
         if (NT_SUCCESS(saved)) { saved=ZwFlushKey(hDiag); }
         if (!NT_SUCCESS(saved)) { status=7; goto done; }
@@ -1220,11 +1249,14 @@ struct EPI_GPU_SESSION {
     volatile LONG StopCause;          // 1 StopDevice/unload, 2 power, 3 heartbeat limit, 4 failure; first writer wins
     volatile LONG Returned;
     volatile LONGLONG StopTime,ReturnTime;
+    ULONG Display[6];
+    BOOLEAN FreshDisplay;
+    volatile LONG Ready;
 };
 static EPI_GPU_SESSION* volatile g_GpuSession=NULL;
 BOOLEAN EpiGpuSessionActive(VOID) { return g_GpuSession!=NULL; }
 VOID EpiGpuSessionHandover(VOID)
-{ EPI_GPU_SESSION* s=g_GpuSession; if (s!=NULL) { KeSetEvent(&s->HandoverEvent,IO_NO_INCREMENT,FALSE); } }
+{ EPI_GPU_SESSION* s=g_GpuSession; if (s!=NULL) { InterlockedExchange(&s->Ready,1); KeSetEvent(&s->HandoverEvent,IO_NO_INCREMENT,FALSE); } }
 BOOLEAN EpiGpuSessionWait(ULONG Milliseconds)
 {
     EPI_GPU_SESSION* s=g_GpuSession; if (s==NULL) { return TRUE; }
@@ -1292,7 +1324,7 @@ _Function_class_(KSTART_ROUTINE)
 static VOID NTAPI EpiGpuSessionThread(PVOID Context)
 {
     EPI_GPU_SESSION* s=static_cast<EPI_GPU_SESSION*>(Context);
-    EpiGpuProbeRun(&s->Res,s->Pdo);
+    EpiGpuProbeRun(&s->Res,s->Pdo,s->FreshDisplay ? s->Display : NULL);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 // TRUE when there is no session any more (the thread has ended and the structure is freed).
@@ -1322,22 +1354,42 @@ VOID EpiGpuSessionStop(ULONG Cause)
     }
 }
 
-VOID EpiGpuProbe(_In_ const EPI_HW_RESOURCES* pRes, _In_ PDEVICE_OBJECT Pdo)
+static NTSTATUS EpiGpuProbeStart(const EPI_HW_RESOURCES* pRes,PDEVICE_OBJECT Pdo,const ULONG* Display)
 {
     PAGED_CODE();
-    if (g_GpuSession!=NULL && !EpiGpuSessionReap(0)) { return; } // a previous session still owns the GPU
+    if (g_GpuSession!=NULL && !EpiGpuSessionReap(0)) { return STATUS_DEVICE_BUSY; }
     ULONG flags=0,flags2=0;
     {
         HANDLE hp=NULL,hd=NULL;
-        if (!NT_SUCCESS(EpiOpenDiag(Pdo,&hp,&hd))) { return; }
+        const NTSTATUS st=EpiOpenDiag(Pdo,&hp,&hd); if (!NT_SUCCESS(st)) { return st; }
         flags=EpiQueryDword(hp,L"EpiGpuProbe",0); flags2=EpiQueryDword(hp,L"EpiGpuProbe2",0);
         ZwClose(hd); ZwClose(hp);
     }
+    if ((flags2&EPI_GMU_PROBE2_W2B)!=0 &&
+        (Display==NULL || !EpiGmuWddmProbeValid(g_EpiWddmMode,g_EpiWddmProfile,flags,flags2)))
+    {
+        HANDLE hp=NULL,hd=NULL;
+        if (NT_SUCCESS(EpiOpenDiag(Pdo,&hp,&hd)))
+        {
+            EpiGpuClearProbes(hp); EpiSetDword(hd,L"GpuProbeStatus",6);
+            ZwFlushKey(hd); ZwClose(hd); ZwClose(hp);
+        }
+        return STATUS_INVALID_PARAMETER;
+    }
     if (flags==0 || !(flags2&EPI_GMU_PROBE2_P1) || !EpiGmuProbe2Valid(flags,flags2))
-    { EpiGpuProbeRun(pRes,Pdo); return; }
+    {
+        if (Display!=NULL) { return STATUS_INVALID_PARAMETER; }
+        EpiGpuProbeRun(pRes,Pdo); return STATUS_SUCCESS;
+    }
     EPI_GPU_SESSION* s=static_cast<EPI_GPU_SESSION*>(ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(EPI_GPU_SESSION),'ssEE'));
-    if (s==NULL) { EpiGpuProbeRun(pRes,Pdo); return; } // P-1 then reports SessionReason 5 and tears down as before
+    if (s==NULL)
+    {
+        if (Display!=NULL) { return STATUS_INSUFFICIENT_RESOURCES; }
+        EpiGpuProbeRun(pRes,Pdo); return STATUS_INSUFFICIENT_RESOURCES;
+    }
     s->Pdo=Pdo; s->Res=*pRes;
+    s->FreshDisplay=Display!=NULL;
+    if (Display!=NULL) { RtlCopyMemory(s->Display,Display,sizeof(s->Display)); }
     KeInitializeEvent(&s->StopEvent,NotificationEvent,FALSE);
     KeInitializeEvent(&s->HandoverEvent,NotificationEvent,FALSE);
     g_GpuSession=s;
@@ -1346,16 +1398,40 @@ VOID EpiGpuProbe(_In_ const EPI_HW_RESOURCES* pRes, _In_ PDEVICE_OBJECT Pdo)
     if (!NT_SUCCESS(st))
     {
         g_GpuSession=NULL; ExFreePoolWithTag(s,'ssEE');
-        EpiGpuProbeRun(pRes,Pdo); return;
+        if (Display==NULL) { EpiGpuProbeRun(pRes,Pdo); }
+        return st;
     }
     PETHREAD thread=NULL;
     if (NT_SUCCESS(ObReferenceObjectByHandle(th,SYNCHRONIZE,*PsThreadType,KernelMode,reinterpret_cast<PVOID*>(&thread),NULL)))
     { s->Thread=thread; }
     ZwClose(th);
-    if (s->Thread==NULL) { return; } // cannot wait for it; the session stays until unload (never freed under the thread)
+    if (s->Thread==NULL) { EpiGpuSessionRequestStop(1); return STATUS_UNSUCCESSFUL; }
     PVOID objects[2]={&s->HandoverEvent,s->Thread};
     KeWaitForMultipleObjects(2,objects,WaitAny,Executive,KernelMode,FALSE,NULL,NULL);
     InterlockedExchange64(&s->ReturnTime,static_cast<LONGLONG>(KeQueryInterruptTime()));
     InterlockedExchange(&s->Returned,1);
-    EpiGpuSessionReap(0); // the probe ended without a handover: free the session now
+    const BOOLEAN ready=s->Ready!=0;
+    const BOOLEAN ended=EpiGpuSessionReap(0);
+    return ready && !ended ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
+}
+VOID EpiGpuProbe(const EPI_HW_RESOURCES* Res,PDEVICE_OBJECT Pdo)
+{ EpiGpuProbeStart(Res,Pdo,NULL); }
+
+NTSTATUS EpiGpuWddmProbe(const EPI_HW_RESOURCES* Res,PDEVICE_OBJECT Pdo,const ULONG* Display)
+{
+    HANDLE params=NULL,diag=NULL;
+    NTSTATUS st=EpiOpenDiag(Pdo,&params,&diag); if (!NT_SUCCESS(st)) { return st; }
+    const ULONG probe=EpiQueryDword(params,L"EpiGpuProbe",0),probe2=EpiQueryDword(params,L"EpiGpuProbe2",0);
+    const BOOLEAN requested=(probe2&EPI_GMU_PROBE2_W2B)!=0;
+    EpiSetDword(diag,L"GpuWddmRequested",requested ? 1UL : 0UL);
+    EpiSetDword(diag,L"GpuWddmReady",0);
+    if (!requested) { st=STATUS_NOT_FOUND; }
+    else if (Display==NULL || !EpiGmuWddmProbeValid(g_EpiWddmMode,g_EpiWddmProfile,probe,probe2))
+    { st=NT_SUCCESS(EpiGpuClearProbes(params)) ? STATUS_INVALID_PARAMETER : STATUS_IO_DEVICE_ERROR; }
+    else { st=EpiGpuProbeStart(Res,Pdo,Display); }
+    if (requested && !NT_SUCCESS(st)) { EpiGpuClearProbes(params); }
+    EpiSetDword(diag,L"GpuWddmStartStatus",static_cast<ULONG>(st));
+    EpiSetDword(diag,L"GpuWddmReady",requested && NT_SUCCESS(st) ? 1UL : 0UL);
+    ZwFlushKey(diag); ZwClose(diag); ZwClose(params);
+    return st;
 }

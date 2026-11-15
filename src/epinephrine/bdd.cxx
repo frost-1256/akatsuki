@@ -132,6 +132,21 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
             ZwClose(diag); ZwClose(params);
         }
     }
+    if (g_EpiWddmMode != 0)
+    {
+        // W-2b needs its GPU owner in THIS WDDM StartDevice. Use the display
+        // just acquired, never the metadata left by an earlier DOD/WDDM start.
+        const DXGK_DISPLAY_INFORMATION& d=m_CurrentModes[0].DispInfo;
+        const ULONG display[]={d.PhysicAddress.LowPart,static_cast<ULONG>(d.PhysicAddress.HighPart),
+            d.Width,d.Height,d.Pitch,static_cast<ULONG>(d.ColorFormat)};
+        const NTSTATUS gst=EpiGpuWddmProbe(&m_EpiRes,m_DeviceInfo.PhysicalDeviceObject,display);
+        if (gst!=STATUS_NOT_FOUND && !NT_SUCCESS(gst))
+        {
+            EpiGpuSessionStop(1);
+            CleanUp();
+            return gst; // an armed W-2b test must not silently become a CPU-only run
+        }
+    }
     // Epinephrine (WP2b-3b): software VSync from the INTF1 frame counter (read-only). If it cannot start,
     // ControlInterrupt fails and no VSync is reported (dxgkrnl was told at DriverEntry that we have VSync control).
     if (g_EpiSoftVsync)
@@ -219,6 +234,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
         EpiTrace(L"WddmStart mode%u st%X", g_EpiWddmMode, (ULONG)wst);
         if (!NT_SUCCESS(wst))
         {
+            EpiGpuSessionStop(1);
             EpiVsyncStop(&m_Vsync);
             EpiDsiStop(&m_Dsi);
             CleanUp();
@@ -237,8 +253,10 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StopDevice(VOID)
 {
     PAGED_CODE();
 
-    EpiWddmStop(&m_Wddm);   // W-1: worker and CPU scanout first (they read the framebuffer and m_Vsync)
-    EpiGpuSessionStop(1);   // P-1: the GPU worker must be gone before anything is released
+    // Stop the receiver first, while WDDM's borrowed root/data are still alive.
+    // Detach completes/cancels any pending W-2b job before the worker is freed.
+    EpiGpuSessionStop(1);
+    EpiWddmStop(&m_Wddm);
     EpiVsyncStop(&m_Vsync);
     EpiDsiStop(&m_Dsi);
     CleanUp();

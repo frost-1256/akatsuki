@@ -11,7 +11,7 @@
 // W-1b: profiles (EpiWddmProfile); paging operations are recorded as variable-length records and run in order by
 // the worker, including page table updates; the GpuMmu of profile 2 is walked by the CPU (driver-private format).
 //
-// Touches no GPU, SMMU or GMU register.
+// GPU MMIO stays on the GPU owner thread; opt-in W-2b requests borrow this worker's resident root/data.
 
 #include "BDD.hxx"
 #include "epi_wddm.hxx"
@@ -48,6 +48,7 @@ typedef struct _EPI_DMA_SUB
     BOOLEAN    Paging;
     UINT       RootSeg;          // root page table of the context (profile 2), copied at submission
     ULONGLONG  RootOffset;
+    ULONGLONG  RootGeneration;
 } EPI_DMA_SUB;
 
 // Paging buffer records (written by EpiWddmBuildPagingBuffer, run by EpiWddmRunPaging). Bytes includes the
@@ -94,6 +95,7 @@ typedef struct _EPI_WDDM_CONTEXT
     UINT             RootSeg;      // SetRootPageTable (profile 2), under QueueLock
     ULONGLONG        RootOffset;
     UINT             RootEntries;
+    ULONGLONG        RootGeneration;
 } EPI_WDDM_CONTEXT;
 
 typedef struct _EPI_PROCESS
@@ -172,11 +174,74 @@ struct _EPI_WDDM
     KEVENT ScanLock;             // synchronization event used as a PASSIVE_LEVEL mutex: scanout vs CommitVidPn
     // Diagnostics
     EPI_WDDM_TRACE T;
+    EPI_WDDM_ROOT_STATE RootState; // QueueLock; generation increments on every SetRoot
+    ULONGLONG W2TestedGeneration;
     volatile LONG  Changes;
     // Section 9.21.95: the page behind Zero PTEs. The structure is larger than a page, so ExAllocatePool2 returns
     // it page aligned, and this member is page aligned inside it.
     DECLSPEC_ALIGN(PAGE_SIZE) UCHAR ZeroPage[PAGE_SIZE];
 };
+
+// One serialized WDDM worker submits; the GPU owner polls in its P-1/P-2 loop.
+// Holding the worker keeps paging updates/fences behind this job until GPU detach.
+static KSPIN_LOCK g_W2Lock=0;
+static BOOLEAN g_W2Open=FALSE, g_W2Taken=FALSE;
+struct EPI_W2_REQUEST { EPI_W2B_JOB Job; KEVENT Done; };
+static EPI_W2_REQUEST* g_W2Request=NULL;
+VOID EpiW2bOpen()
+{
+    KIRQL irql; KeAcquireSpinLock(&g_W2Lock,&irql);
+    g_W2Open=TRUE; KeReleaseSpinLock(&g_W2Lock,irql);
+}
+BOOLEAN EpiW2bTake(EPI_W2B_JOB* Job)
+{
+    KIRQL irql; KeAcquireSpinLock(&g_W2Lock,&irql);
+    const BOOLEAN take=g_W2Open && g_W2Request!=NULL && !g_W2Taken;
+    if (take) { *Job=g_W2Request->Job; g_W2Taken=TRUE; }
+    KeReleaseSpinLock(&g_W2Lock,irql); return take;
+}
+VOID EpiW2bComplete(const EPI_W2B_JOB* Job)
+{
+    KIRQL irql; KeAcquireSpinLock(&g_W2Lock,&irql);
+    if (g_W2Request!=NULL && g_W2Taken)
+    {
+        g_W2Request->Job=*Job;
+        KeSetEvent(&g_W2Request->Done,0,FALSE);
+        g_W2Request=NULL; g_W2Taken=FALSE;
+    }
+    KeReleaseSpinLock(&g_W2Lock,irql);
+}
+VOID EpiW2bClose()
+{
+    KIRQL irql; KeAcquireSpinLock(&g_W2Lock,&irql);
+    g_W2Open=FALSE;
+    if (g_W2Request!=NULL)
+    {
+        g_W2Request->Job.Status=STATUS_DEVICE_NOT_READY;
+        KeSetEvent(&g_W2Request->Done,0,FALSE);
+        g_W2Request=NULL; g_W2Taken=FALSE;
+    }
+    KeReleaseSpinLock(&g_W2Lock,irql);
+}
+NTSTATUS EpiWddmQueryRoot(EPI_WDDM* W,EPI_WDDM_ROOT_STATE* State)
+{
+    if (W==NULL || State==NULL) { return STATUS_INVALID_PARAMETER; }
+    KIRQL irql; KeAcquireSpinLock(&W->QueueLock,&irql);
+    *State=W->RootState; KeReleaseSpinLock(&W->QueueLock,irql);
+    return State->RootPa!=0 ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+}
+
+// VidMm's CPU_VIRTUAL page tables remain cached. Flush their nonpaged mapping
+// after descriptor writes; never create a conflicting NC alias of it.
+static VOID EpiW2Cache(PVOID Va,ULONG Bytes,BOOLEAN Read)
+{
+    if (Bytes==0) { return; }
+    DECLSPEC_ALIGN(8) UCHAR storage[sizeof(MDL)+2*sizeof(PFN_NUMBER)];
+    PMDL mdl=reinterpret_cast<PMDL>(storage);
+    NT_ASSERT(Bytes<=PAGE_SIZE);
+    MmInitializeMdl(mdl,Va,Bytes); MmBuildMdlForNonPagedPool(mdl);
+    KeFlushIoBuffers(mdl,Read,TRUE); KeMemoryBarrier();
+}
 
 // ---- diagnostics helpers (any IRQL) ----
 
@@ -406,7 +471,7 @@ static PUCHAR EpiMapPage(_Inout_ EPI_WDDM* W, ULONG Slot, UINT Segment, ULONGLON
 
 static VOID EpiUnmapPage(_Inout_ EPI_WDDM* W, ULONG Slot, _In_ PUCHAR Va, BOOLEAN Mapped)
 {
-    if (Mapped) { MmUnmapLockedPages(Va, W->MapMdl[Slot]); }
+    if (Mapped) { MmUnmapLockedPages(reinterpret_cast<PVOID>(reinterpret_cast<ULONG_PTR>(Va)&~(ULONG_PTR)(PAGE_SIZE-1)), W->MapMdl[Slot]); }
 }
 
 // Section 9.21.95: maps the page of a physical address (the video memory segment through its own mapping).
@@ -445,7 +510,7 @@ static ULONGLONG EpiPteToDesc(_Inout_ EPI_WDDM* W, const DXGK_PTE& e, ULONG Leve
     if (Level != 0)
     {   // Page tables are in system memory (PageTableSegmentId 0).
         const ULONGLONG pa = EpiPtePa(W, (UINT)e.Segment, e.PageTableAddress << PAGE_SHIFT);
-        if (pa == 0) { EPI_COUNT(W, PtPaBad); return 0; }
+        if (pa == 0 || pa>=(1ULL<<36) || (pa&(PAGE_SIZE-1))!=0) { EPI_COUNT(W, PtPaBad); return 0; }
         EPI_COUNT(W, PtTable);
         return (pa & EPI_LPAE_PA_MASK) | EPI_LPAE_VALID | EPI_LPAE_NSTABLE;
     }
@@ -461,7 +526,7 @@ static ULONGLONG EpiPteToDesc(_Inout_ EPI_WDDM* W, const DXGK_PTE& e, ULONG Leve
     {
         pa = EpiPtePa(W, (UINT)e.Segment, e.PageAddress << PAGE_SHIFT);
     }
-    if (pa == 0) { EPI_COUNT(W, PtPaBad); return 0; }
+    if (pa == 0 || pa>=(1ULL<<36) || (pa&(PAGE_SIZE-1))!=0) { EPI_COUNT(W, PtPaBad); return 0; }
     EPI_COUNT(W, PtPage);
     ULONGLONG d = (pa & EPI_LPAE_PA_MASK) | EPI_LPAE_VALID | EPI_LPAE_NS | EPI_LPAE_AP_EL0 | EPI_LPAE_SH_OUTER |
                   EPI_LPAE_AF | EPI_LPAE_NG;   // AttrIndx 0
@@ -473,7 +538,7 @@ static ULONGLONG EpiPteToDesc(_Inout_ EPI_WDDM* W, const DXGK_PTE& e, ULONG Leve
 // Walks the root of the submission down to the leaf for Va and maps the data page (slot Slot). Returns the CPU
 // address of Va itself.
 static PUCHAR EpiVaMap(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S, ULONGLONG Va, ULONG Slot,
-                       _Out_ BOOLEAN* pMapped)
+                       _Out_ BOOLEAN* pMapped, ULONGLONG* Leaf=NULL)
 {
     *pMapped = FALSE;
     // Section 9.21.95: the root is in system memory (segment 0, SegmentOffset = physical address); every level
@@ -492,6 +557,7 @@ static PUCHAR EpiVaMap(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S, ULONGLONG
             EpiUnmapPage(W, 2, table, m);
             if (e == 0) { break; }
             if ((e & 3) != EPI_LPAE_VALID) { EPI_COUNT(W, WalkBadDesc); break; }
+            if (level==0 && Leaf!=NULL) { *Leaf=e; }
             pa = e & EPI_LPAE_PA_MASK;
         }
         if (level < 0)
@@ -506,6 +572,62 @@ static PUCHAR EpiVaMap(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S, ULONGLONG
     InterlockedExchange(&EPI_T(W, LastWalkVaHigh), (LONG)(ULONG)(Va >> 32));
     InterlockedExchange(&EPI_T(W, LastWalkLevel), level);
     return NULL;
+}
+
+// Called only by the paging worker, while S's resident root/data are still owned
+// by the submission. No fence is reported until the GPU has returned/detached.
+static VOID EpiW2Transaction(EPI_WDDM* W,const EPI_DMA_SUB* S,ULONGLONG Va)
+{
+    if (W->T.W2Disabled) { return; }
+    KIRQL irql; KeAcquireSpinLock(&g_W2Lock,&irql);
+    const BOOLEAN ready=g_W2Open && g_W2Request==NULL;
+    KeReleaseSpinLock(&g_W2Lock,irql);
+    if (!ready || S->RootSeg!=0 || S->RootOffset==0 || (S->RootOffset&511)!=0 ||
+        S->RootOffset>=(1ULL<<36) || (Va&3)!=0 || Va>=(1ULL<<36)) { return; }
+    BOOLEAN mapped=FALSE; ULONGLONG leaf=0; PUCHAR target=NULL; ULONG saved=0;
+    if (Va!=0)
+    {
+        if (W->W2TestedGeneration==S->RootGeneration) { return; }
+        target=EpiVaMap(W,S,Va,0,&mapped,&leaf);
+        if (target==NULL) { return; }
+        if (leaf&EPI_LPAE_AP_RO) { EpiUnmapPage(W,0,target,mapped); return; }
+        saved=*reinterpret_cast<ULONG*>(target);
+        // Clean the entire containing cache line/page before device ownership.
+        EpiW2Cache(reinterpret_cast<PVOID>(reinterpret_cast<ULONG_PTR>(target)&~(ULONG_PTR)(PAGE_SIZE-1)),PAGE_SIZE,FALSE);
+    }
+    EPI_W2_REQUEST request={}; KeInitializeEvent(&request.Done,NotificationEvent,FALSE);
+    request.Job.RootPa=S->RootOffset; request.Job.Generation=S->RootGeneration;
+    request.Job.GpuVa=Va; request.Job.Pattern=saved^0x57324231UL;
+    request.Job.Status=STATUS_PENDING;
+    KeAcquireSpinLock(&g_W2Lock,&irql);
+    const BOOLEAN queued=g_W2Open && g_W2Request==NULL;
+    if (queued) { g_W2Request=&request; g_W2Taken=FALSE; }
+    KeReleaseSpinLock(&g_W2Lock,irql);
+    if (queued)
+    {
+        EPI_COUNT(W,W2Attempts);
+        // No timeout may release a root still referenced by hardware. The GPU
+        // owner bounds execution and closes pending jobs after SMMU detach.
+        KeWaitForSingleObject(&request.Done,Executive,KernelMode,FALSE,NULL);
+        if (target!=NULL)
+        {
+            EpiW2Cache(reinterpret_cast<PVOID>(reinterpret_cast<ULONG_PTR>(target)&~(ULONG_PTR)(PAGE_SIZE-1)),PAGE_SIZE,TRUE);
+            if (NT_SUCCESS(request.Job.Status) && *reinterpret_cast<volatile ULONG*>(target)==request.Job.Pattern)
+            { request.Job.Checks|=8; }
+            else if (NT_SUCCESS(request.Job.Status)) { request.Job.Status=STATUS_DATA_ERROR; }
+            *reinterpret_cast<ULONG*>(target)=saved;
+            EpiW2Cache(target,sizeof(ULONG),FALSE);
+        }
+        W->T.W2Last=request.Job;
+        if (Va!=0) { W->T.W2LastWrite=request.Job; }
+        if (NT_SUCCESS(request.Job.Status))
+        {
+            EPI_COUNT(W,W2Good);
+            if (Va!=0) { EPI_COUNT(W,W2WritesGood); W->W2TestedGeneration=S->RootGeneration; }
+        }
+        else { InterlockedExchange(&EPI_T(W,W2Disabled),1); }
+    }
+    if (target!=NULL) { EpiUnmapPage(W,0,target,mapped); }
 }
 
 static VOID EpiRunFillVirtual(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S, _In_ const DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL* F)
@@ -568,6 +690,8 @@ static VOID EpiRunPteUpdate(_Inout_ EPI_WDDM* W, _In_ const EPI_PTE_REC* R)
         for (ULONG i = 0; i < R->Count; ++i) { dst[i] = EpiPteToDesc(W, src[i], R->Level); }
     }
     KeMemoryBarrier();
+    EpiW2Cache(R->Table,EPI_PT_BYTES_AT(R->Level),FALSE);
+    EPI_COUNT(W,W2CacheCleans);
     InterlockedExchangeAdd(&EPI_T(W, PtEntries), (LONG)R->Count);
 }
 
@@ -669,7 +793,18 @@ static VOID EpiWddmRunPaging(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
         }
         case DXGK_OPERATION_VIRTUAL_FILL:
             EpiRunFillVirtual(W, S, &op->FillVirtual);
+            if (op->FillVirtual.FillSizeInBytes>=sizeof(ULONG))
+            { EpiW2Transaction(W,S,op->FillVirtual.DestinationVirtualAddress); }
             break;
+        case DXGK_OPERATION_FLUSH_TLB:
+        {
+            EPI_DMA_SUB flush=*S;
+            flush.RootSeg=op->FlushTlb.RootPageTableAddress.SegmentId;
+            flush.RootOffset=op->FlushTlb.RootPageTableAddress.SegmentOffset;
+            if (flush.RootSeg!=S->RootSeg || flush.RootOffset!=S->RootOffset) { flush.RootGeneration=0; }
+            EpiW2Transaction(W,&flush,0);
+            break;
+        }
         case DXGK_OPERATION_VIRTUAL_TRANSFER:
             EpiRunTransferVirtual(W, S, &op->TransferVirtual);
             break;
@@ -884,7 +1019,7 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW)
     W->Dxgk = Bdd->GetDxgkInterface();
     W->Pdo = Bdd->EpiPdo();
     W->Vsync = Bdd->EpiVsyncMut();
-    W->T.Version = 15;
+    W->T.Version = 16;
     W->T.Mode = g_EpiWddmMode;
     W->Profile = g_EpiWddmProfile;
     W->WddmVersion = EpiWddmVersionFor(W->Profile);
@@ -923,6 +1058,7 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW)
     RtlZeroMemory(W->VidMem, W->VidMemSize);
     W->VidMemPa = MmGetPhysicalAddress(W->VidMem);
     W->ZeroPagePa = (ULONGLONG)MmGetPhysicalAddress(W->ZeroPage).QuadPart;   // ExAllocatePool2 zeroed it
+    EpiW2Cache(W->ZeroPage,PAGE_SIZE,FALSE);
     W->T.ZeroPagePaLow = (ULONG)W->ZeroPagePa;
     W->T.ZeroPagePaHigh = (ULONG)(W->ZeroPagePa >> 32);
     W->T.VidMemBytes = (ULONG)W->VidMemSize;
@@ -1780,6 +1916,7 @@ static VOID EpiWddmQueue(_Inout_ EPI_WDDM* W, _In_opt_ HANDLE hContext, _In_opt_
     s->Fence = Fence;
     s->RootSeg = (c != NULL) ? c->RootSeg : 0;
     s->RootOffset = (c != NULL) ? c->RootOffset : 0;
+    s->RootGeneration = (c != NULL) ? c->RootGeneration : 0;
     InsertTailList(&W->Queue, &s->Entry);
     InterlockedExchange(&EPI_T(W, LastSubmitFence), (LONG)Fence);
     KeReleaseSpinLock(&W->QueueLock, irql);
@@ -1949,9 +2086,19 @@ NTSTATUS APIENTRY EpiWddmBuildPagingBuffer(IN_CONST_HANDLE hAdapter, IN_PDXGKARG
     case DXGK_OPERATION_TRANSFER:
     case DXGK_OPERATION_VIRTUAL_FILL:
     case DXGK_OPERATION_VIRTUAL_TRANSFER:
+    case DXGK_OPERATION_FLUSH_TLB:
     {
         if (p->Operation == DXGK_OPERATION_FILL) { EPI_COUNT(W, PagingFill); }
         else if (p->Operation == DXGK_OPERATION_TRANSFER) { EPI_COUNT(W, PagingTransfer); }
+        else if (p->Operation == DXGK_OPERATION_FLUSH_TLB)
+        {
+            EPI_COUNT(W,TlbFlushes);
+            KIRQL irql; KeAcquireSpinLock(&W->QueueLock,&irql);
+            ++W->RootState.FlushCount;
+            W->RootState.LastFlushRootPa=p->FlushTlb.RootPageTableAddress.SegmentId==0 ?
+                p->FlushTlb.RootPageTableAddress.SegmentOffset : 0;
+            KeReleaseSpinLock(&W->QueueLock,irql);
+        }
         const ULONG bytes = EPI_PREC_ALIGN((ULONG)(sizeof(EPI_PAGING_REC) + sizeof(DXGKARG_BUILDPAGINGBUFFER)));
         if (p->DmaSize < bytes) { return EpiPagingNoSpace(W); }
         EPI_PAGING_REC* h = reinterpret_cast<EPI_PAGING_REC*>(pos);
@@ -1990,9 +2137,6 @@ NTSTATUS APIENTRY EpiWddmBuildPagingBuffer(IN_CONST_HANDLE hAdapter, IN_PDXGKARG
         pos += bytes;
         break;
     }
-    case DXGK_OPERATION_FLUSH_TLB:
-        EPI_COUNT(W, TlbFlushes);   // no TLB
-        break;
     case DXGK_OPERATION_DISCARD_CONTENT:
         EPI_COUNT(W, PagingDiscard);
         break;
@@ -2321,6 +2465,8 @@ VOID APIENTRY EpiWddmSetRootPageTable(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKAR
     c->RootSeg = p->Address.SegmentId;
     c->RootOffset = p->Address.SegmentOffset;
     c->RootEntries = p->NumEntries;
+    c->RootGeneration=++W->RootState.Generation;
+    W->RootState.RootPa=p->Address.SegmentId==0 ? p->Address.SegmentOffset : 0;
     KeReleaseSpinLock(&W->QueueLock, irql);
     EPI_COUNT(W, RootSets);
     InterlockedExchange(&EPI_T(W, LastRootSeg), (LONG)p->Address.SegmentId);

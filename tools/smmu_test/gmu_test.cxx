@@ -52,7 +52,20 @@ ULONG EpiGpuSessionWaitRequest(ULONG Milliseconds)
 }
 #include <fstream>
 #include <iterator>
-struct EPI_SMMU { bool enabled, gpuStreams; };
+struct EPI_SMMU { bool enabled, gpuStreams, wddm; };
+NTSTATUS EpiSmmuConfigureWddm(EPI_SMMU* c) { c->gpuStreams=true; c->wddm=true; return 0; }
+NTSTATUS EpiSmmuQueryWddm(EPI_SMMU* c,ULONGLONG* root) {
+    if(!c || !c->wddm) return STATUS_INVALID_DEVICE_STATE;
+    *root=0x1000080000000ULL; return 0;
+}
+static bool w2VerifyFail=false;
+NTSTATUS EpiSmmuVerifyWddmBoot(EPI_SMMU*) { return w2VerifyFail ? STATUS_IO_DEVICE_ERROR : 0; }
+static bool w2MailboxOpen=false;
+static ULONG w2MailboxOpens=0;
+VOID EpiW2bOpen() { assert(p2IsOpen); w2MailboxOpen=true; ++w2MailboxOpens; }
+BOOLEAN EpiW2bTake(EPI_W2B_JOB*) { return FALSE; }
+VOID EpiW2bComplete(const EPI_W2B_JOB*) {}
+VOID EpiW2bClose() { w2MailboxOpen=false; }
 struct TEST_MAP { ULONGLONG Iova; SIZE_T Size; ULONG Flags; ULONGLONG Pa; };
 static std::vector<TEST_MAP> testMaps;
 static ULONGLONG failMapIova=~0ULL;
@@ -93,14 +106,32 @@ NTSTATUS EpiSmmuDisable(EPI_SMMU* c) {
 }
 NTSTATUS EpiSmmuDestroy(EPI_SMMU* c) {assert(!c->enabled); ExFreePoolWithTag(c,0); return 0;}
 static ULONG testFaultFsr=2;
-NTSTATUS EpiSmmuQueryFault(EPI_SMMU*,ULONG* fsr,ULONGLONG* addr,ULONG* syn) {*fsr=testFaultFsr;*addr=0x4000;*syn=0;return 0;}
+NTSTATUS EpiSmmuQueryFault(EPI_SMMU* c,ULONG* fsr,ULONGLONG* addr,ULONG* syn) {*fsr=testFaultFsr;*addr=c && c->wddm ? 0 : 0x4000;*syn=0;return 0;}
+static bool testW2FaultScript=false;
+static EPI_W2B_BANK_FAULT testW2Before[2]={},testW2After[2]={};
+static ULONG testW2BankCalls[2]={},testW2GlobalCalls=0;
+static ULONG testW2GlobalBefore[4]={},testW2GlobalAfter[4]={};
+NTSTATUS EpiSmmuQueryBankFault(EPI_SMMU* c,ULONG bank,ULONG* fsr,ULONGLONG* addr,ULONG* syn) {
+    assert(bank<2);
+    if(!testW2FaultScript) {
+        if(bank==0) return EpiSmmuQueryFault(c,fsr,addr,syn);
+        *fsr=0; *addr=0; *syn=0; return 0;
+    }
+    const auto& raw=testW2BankCalls[bank]++==0 ? testW2Before[bank] : testW2After[bank];
+    *fsr=raw.Fsr; *addr=raw.FarLow|(static_cast<ULONGLONG>(raw.FarHigh)<<32); *syn=raw.Fsynr;
+    return 0;
+}
 static ULONG testGlobalCalls=0;
 static bool testGlobalStable=false; // P-1 compares the global fault registers before/after: stable unless a test says otherwise
 static NTSTATUS testGlobalStatus=STATUS_SUCCESS;
 NTSTATUS EpiSmmuQueryGlobalFault(EPI_SMMU* c,ULONG* values) {
     if(!c || !values) return STATUS_INVALID_PARAMETER;
     ++testGlobalCalls; if(!NT_SUCCESS(testGlobalStatus)) return testGlobalStatus;
-    for(ULONG i=0;i<4;++i) values[i]=(testGlobalStable ? 0x100UL : 0x100*testGlobalCalls)+i;
+    if(testW2FaultScript) {
+        const ULONG* raw=testW2GlobalCalls++==0 ? testW2GlobalBefore : testW2GlobalAfter;
+        for(ULONG i=0;i<4;++i) values[i]=raw[i]; return 0;
+    }
+    for(ULONG i=0;i<4;++i) values[i]=c->wddm ? 0 : (testGlobalStable ? 0x100UL : 0x100*testGlobalCalls)+i;
     return STATUS_SUCCESS;
 }
 NTSTATUS EpiSmmuQueryLastError(EPI_SMMU*,ULONG*,ULONG*,ULONG*,ULONG*) {return STATUS_NOT_FOUND;}
@@ -365,6 +396,16 @@ int main(int argc,char** argv) {
         assert(EpiGmuD1DisplayMatches(disp)); disp[5]=22; assert(EpiGmuD1DisplayMatches(disp));
         for(ULONG i=0;i<6;++i) {const ULONG v=disp[i]; disp[i]=0xFFFFFFFF; assert(!EpiGmuD1DisplayMatches(disp)); disp[i]=v;}
         assert(!EpiGmuD1DisplayMatches(nullptr));
+        const ULONG fresh[]={0xE1000000,0,1080,2400,4320,21};
+        const ULONG stale[]={0x90000000,0,1080,2400,4320,21}; ULONG out[6]={};
+        assert(EpiGmuD1SelectDisplay(fresh,stale,FALSE,out) && out[0]==0xE1000000);
+        assert(!EpiGmuD1SelectDisplay(stale,fresh,TRUE,out) && out[0]==0x90000000);
+        assert(!EpiGmuD1SelectDisplay(nullptr,fresh,FALSE,out));
+        assert(EpiGmuD1SelectDisplay(nullptr,fresh,TRUE,out));
+        for(ULONG mode=0;mode<4;++mode) for(ULONG profile=0;profile<4;++profile)
+            assert(EpiGmuWddmProbeValid(mode,profile,0xBFFFFE80,0x1FFF)==((mode==1 || mode==2) && profile==2));
+        assert(!EpiGmuWddmProbeValid(2,2,0xBFFFFE80,0xFFF));
+        assert(!EpiGmuWddmProbeValid(2,2,0x3FFFFE80,0x1FFF));
     }
     assert(EpiGmuProbe2Valid(0xBFFFFE80,7) && !EpiGmuProbe2Valid(0x3FFFFE80,7));
     // Integer edge classification and six documented sample expectations, independent of the GPU peer.
@@ -411,7 +452,8 @@ int main(int argc,char** argv) {
         assert(model[0]==0x70016400 && model[4095]==0x70BF8003 && model[3095]==0xB1000220);
     }
     assert(EpiGmuProbe2Valid(0xBFFFFE80,127) && !EpiGmuProbe2Valid(0x3FFFFE80,127));
-    for(ULONG invalid:{65UL,95UL,126UL,128UL,254UL,256UL,510UL,512UL,1022UL,1024UL,2046UL,2048UL,4094UL,8191UL}) assert(!EpiGmuProbe2Valid(0xBFFFFE80,invalid));
+    for(ULONG invalid:{65UL,95UL,126UL,128UL,254UL,256UL,510UL,512UL,1022UL,1024UL,2046UL,2048UL,4094UL,4096UL,8190UL,8192UL}) assert(!EpiGmuProbe2Valid(0xBFFFFE80,invalid));
+    assert(EpiGmuProbe2Valid(0xBFFFFE80,8191) && !EpiGmuProbe2Valid(0x3FFFFE80,8191));
     assert(sizeof(GMU_M1_TRACE)==600 && RTL_NUMBER_OF(GmuM1Packet)==177 && RTL_NUMBER_OF(GmuM1Ibs)==18);
     assert(GmuM1Packet[0]==0x70BF8003 && GmuM1Packet[1]==0x70015B80 && GmuM1Packet[176]==0xCAFE001A);
     assert(EpiGmuProbe2Valid(0xBFFFFE80,255) && !EpiGmuProbe2Valid(0x3FFFFE80,255));
@@ -897,6 +939,16 @@ int main(int argc,char** argv) {
             assert(g1.Before[i]==0x300+i && g1.After[i]==g1.Value[i]);
             assert(g1Writes[i].first==g1Dwords[i] && g1Writes[i].second==g1.Value[i]);
         }
+        GmuG1TraceInit(&g1,TRUE,TRUE); g1Writes.clear();
+        assert(GmuG1Registers(&probe,reinterpret_cast<HANDLE>(1),cc,&oob,&g1)==0 && GmuG1BasesMatch(&g1));
+        for(ULONG i:{1UL,3UL,6UL}) {
+            assert(g1.Value[i]==0xFFFFFFFF && g1.After[i]==0xFFFFFFFF);
+            g1.After[i]=0x1FFFF; // hardware may zero reserved high bits
+        }
+        assert(GmuG1BasesMatch(&g1)); g1.After[3]=0; assert(!GmuG1BasesMatch(&g1));
+        GmuG1TraceInit(&g1,TRUE,TRUE); g1Writes.clear(); w2VerifyFail=true;
+        assert(GmuG1Registers(&probe,reinterpret_cast<HANDLE>(1),cc,&oob,&g1)==STATUS_IO_DEVICE_ERROR && g1Writes.empty());
+        w2VerifyFail=false;
         for(ULONG fail=0;fail<7;++fail) {
             GmuG1TraceInit(&g1); g1Writes.clear(); failG1Dword=g1Dwords[fail];
             for(ULONG i=0;i<7;++i) *GmuCfgReg(g1Dwords[i])=0x300+i;
@@ -1842,7 +1894,9 @@ int main(int argc,char** argv) {
                 if(off==0x5100) assert(v1.IbBadCount==1 && v1.IbFirstBad==3);
             }
             for(ULONG step:{0x1A00UL,0x1A01UL,0x1A02UL,0x1A08UL,0x1A03UL,0x1A04UL,0x1A05UL,0x1A06UL,
-                            0x1A10UL,0x1A1BUL,0x1A20UL,0x1A30UL,0x1A31UL,0x1A32UL}) {
+                            0x1A10UL,0x1A1BUL,0x1A20UL,0x1A30UL,0x1A31UL,0x1A32UL,
+                            0x1A33UL,0x1A34UL,0x1A35UL,0x1A36UL,0x1A38UL,0x1A3CUL,
+                            0x1A40UL,0x1A44UL,0x1A45UL,0x1A46UL}) {
                 seedV1(); initV1(); failGmuStep=step;
                 assert(submitV1()==STATUS_IO_DEVICE_ERROR && d1Band==bandBefore && allocations.size()==poolBefore);
                 if(d1Maps) assert(d1Unmaps==1 && v1.RestoreMismatch==0);
@@ -2621,9 +2675,10 @@ int main(int argc,char** argv) {
                 assert(p1.Checks==0 && p1.State==2);
                 *GmuCfgReg(0x38)=0; *GmuCfgReg(0x807)=1363;
             }
-            for(ULONG step:{0x2200UL,0x2201UL,0x2202UL,0x2203UL,0x2204UL,0x2210UL}) {
+            for(ULONG step:{0x2200UL,0x2201UL,0x2202UL,0x2203UL,0x2204UL,0x2210UL,0x2246UL,0x2247UL,0x2248UL}) {
                 prepP1(); failGmuStep=step; p1StopAfter=3;
-                assert(!NT_SUCCESS(runP1()) && p1Beats==0 && p1Handovers==(step==0x2210 ? 1UL : 0UL));
+                assert(!NT_SUCCESS(runP1()) && p1Beats==0 && p1Handovers==
+                    ((step==0x2210 || step==0x2247 || step==0x2248) ? 1UL : 0UL));
                 failGmuStep=0xFFFFFFFF; finalP1(EPI_GMU_E_CP,false);
                 assert(std::wcscmp(g_GmuStepName,L"EpiGpuProbeStep")==0 && p1.Checks<2);
             }
@@ -2647,7 +2702,7 @@ int main(int argc,char** argv) {
                 assert(GmuP2F(1)==0x3F800000 && GmuP2F(1080)==0x44870000 && GmuP2F(0)==0 && GmuP2F(22)==0x41B00000 && GmuP2F(1200)==0x44960000);
                 GMU_P2_CHUNK full; GmuP2Layout(&full,0,1080,0,22); assert(full.P==4352 && full.Na==11 && full.Nb==11 && full.Size==0x400+22*4352);
                 assert(((GMU_P2_CHUNK_MAX-0x400)/4352)/2*2==22 && ((GMU_P2_CHUNK_MAX-0x400)/1024)/2*2==94);
-                assert(EpiGmuProbe2Valid(0xBFFFFE80UL,4095) && !EpiGmuProbe2Valid(0xBFFFFE80UL,4094) && !EpiGmuProbe2Valid(0xBFFFFE80UL,8191));
+                assert(EpiGmuProbe2Valid(0xBFFFFE80UL,4095) && !EpiGmuProbe2Valid(0xBFFFFE80UL,4094) && !EpiGmuProbe2Valid(0xBFFFFE80UL,8190));
             }
             GMU_P2_TRACE q2;
             std::vector<ULONG> screenSrc(1080*2400);
@@ -2722,6 +2777,139 @@ int main(int argc,char** argv) {
             assert(d1Band==bandBefore);
             for(auto* r:reqs) delete r;
             reqs.clear(); p2Script.clear(); p2Mailbox=nullptr; p2IsOpen=false; allowP1Writes=false; p1Active=false;
+            // WDDM handover must wait for BOTH mailboxes and the restored P-2
+            // self-test. A mismatch or missing FB region must never signal it.
+            for(ULONG bad=0;bad<3;++bad) {
+                prepP2(bad!=2); cpSmmu.wddm=true; testFaultFsr=0; p1StopAfter=3;
+                stepHistory.clear();
+                w2MailboxOpen=false; w2MailboxOpens=0;
+                if(bad==1) p2CorruptAt=10;
+                p1HandoverHook=[]() { assert(p2IsOpen && w2MailboxOpen && w2MailboxOpens==1); };
+                const NTSTATUS ws=runP2();
+                if(bad==0)
+                {
+                    assert(ws==0 && p1Handovers==1 && w2MailboxOpens==1 && p1Beats>0);
+                    const ULONG expected[]={0x2240,0x2306,0x2307,0x2308,0x2309,0x2241,0x2242,0x2243,0x2244,0x2245,0x2246,0x2247,0x2248};
+                    SIZE_T found=0;
+                    for(const auto& entry:stepHistory) if(found<RTL_NUMBER_OF(expected) && entry.second==expected[found])
+                    {
+                        assert(entry.first==(entry.second==0x2248 ? L"GpuSessionStep" : L"EpiGpuProbeStep")); ++found;
+                    }
+                    assert(found==RTL_NUMBER_OF(expected));
+                    assert(diagnostics[L"EpiGpuProbeStep"]==0x2247);
+                }
+                else assert(!NT_SUCCESS(ws) && p1Handovers==0 && w2MailboxOpens==0 && p1.BeatsSubmitted==0);
+                assert(d1Band==bandBefore);
+                finalP2(bad==0 ? EPI_GMU_OK : EPI_GMU_E_CP,false);
+                p1HandoverHook=nullptr; EpiW2bClose(); cpSmmu.wddm=false; testFaultFsr=2;
+            }
+            // Failure before publication must suppress handover. Post-open
+            // failures still close P-2 and retain W-2b until normal detach.
+            for(ULONG step:{0x2240UL,0x2241UL,0x2242UL,0x2243UL,0x2244UL,0x2245UL,0x2246UL,0x2247UL,0x2248UL,0x2307UL,0x2308UL,0x2309UL})
+            {
+                prepP2(true); cpSmmu.wddm=true; testFaultFsr=0; p1StopAfter=3;
+                failGmuStep=step; w2MailboxOpen=false; w2MailboxOpens=0;
+                assert(!NT_SUCCESS(runP2()) && p1Handovers==((step==0x2247 || step==0x2248) ? 1UL : 0UL));
+                assert(!p2IsOpen && d1Band==bandBefore);
+                failGmuStep=0xFFFFFFFF; finalP2(EPI_GMU_E_CP,false);
+                EpiW2bClose(); cpSmmu.wddm=false; testFaultFsr=2;
+            }
+            // W-2b: real packet builder + independent peer, including a ring
+            // straddle, 512-byte root alignment, 36-bit user VA and timeout.
+            GMU_P2_CTX wx={&probe,cc,&oob,&p1,&q2,&hwork,
+                GmuCfgReg(0x800),GmuCfgReg(0),g2Shadow,h1Heap,g2Ring};
+            const auto prepW2=[&](ULONG cursor) {
+                testW2FaultScript=false;
+                w2FaultSnapshots.clear(); failW2FaultSaveAt=0xFFFFFFFF;
+                prepP1(); allowP1Writes=false; p1Active=false;
+                cpSmmu.wddm=true; testFaultFsr=0; w2VerifyFail=false;
+                w2Active=true; w2Hang=false; w2Switches=0; w2Value=0; w2Dwords=0;
+                w2UserRoot=0x180000200ULL; w2Va=0xF12345000ULL; w2CurrentRoot=0x1000080000000ULL;
+                hwork.Submitted=0; hwork.W2Extra=cursor-1363;
+                *GmuCfgReg(0x806)=cursor; *GmuCfgReg(0x807)=cursor; *g2Shadow=cursor;
+                *GmuCfgReg(0x92A)=0; *GmuCfgReg(0x210)=1;
+                *GmuCfgReg(0x831)=0xFFFFFFFF; *GmuCfgReg(0x801)=0xFFFFFFFF; *GmuCfgReg(0x805)=0xFFFFFFFF;
+            };
+            const auto w2Job=[&]() {EPI_W2B_JOB j={}; j.RootPa=w2UserRoot; j.Generation=7; j.GpuVa=w2Va; j.Pattern=0x1234ABCD; return j;};
+            for(ULONG cursor:{1363UL,4080UL}) {
+                prepW2(cursor); EPI_W2B_JOB j=w2Job();
+                assert(GmuW2Run(&wx,&j)==0 && j.Checks==7 && w2Value==j.Pattern && w2Switches==2);
+                assert(j.Rptr==(cursor+w2Dwords)%4096 && j.Wptr==j.Rptr && w2CurrentRoot==0x1000080000000ULL);
+                assert(*GmuCfgReg(0x831)==0xFFFFFFFF && *GmuCfgReg(0x801)==0xFFFFFFFF && *GmuCfgReg(0x805)==0xFFFFFFFF);
+                assert((1363+9*hwork.Submitted+hwork.W2Extra)%4096==j.Rptr);
+                w2Active=false; cpSmmu.wddm=false;
+            }
+            prepW2(1363); EPI_W2B_JOB job=w2Job(); job.GpuVa=0;
+            assert(GmuW2Run(&wx,&job)==0 && job.Checks==7 && w2Value==0 && w2Switches==2);
+            w2Active=false; cpSmmu.wddm=false;
+            const auto scriptFaults=[&](ULONG format) {
+                testW2FaultScript=true; testW2BankCalls[0]=testW2BankCalls[1]=testW2GlobalCalls=0;
+                testW2Before[0]={format,0xEFE73FD7,0x0001F634,0x000F001B};
+                testW2Before[1]={format,0x12345678,0xABC,0x9876};
+                for(ULONG i=0;i<2;++i) testW2After[i]=testW2Before[i];
+                for(ULONG i=0;i<4;++i) testW2GlobalBefore[i]=testW2GlobalAfter[i]=i==0 ? 0 : 0x100+i;
+            };
+            for(ULONG format:{0UL,0x200UL,0x400UL,0x600UL}) {
+                prepW2(1363); scriptFaults(format); job=w2Job(); EPI_W2B_FAULT_TRACE faults={};
+                assert(GmuW2Run(&wx,&job,reinterpret_cast<HANDLE>(2),&faults)==0 && job.Checks==7);
+                assert(job.Fsr==format && job.FarLow==0xEFE73FD7 && job.FarHigh==0x1F634 && job.Fsynr==0xF001B);
+                assert(faults.Version==1 && faults.Bytes==120 && faults.BeforeValid==7 && faults.AfterValid==7);
+                assert(faults.Before[1].FarHigh==0xABC && faults.After[1].Fsynr==0x9876);
+                assert(w2FaultSnapshots.size()==2 && w2FaultSnapshots[0].size()==120);
+                EPI_W2B_FAULT_TRACE durable={}; std::memcpy(&durable,w2FaultSnapshots[0].data(),120);
+                assert(durable.BeforeValid==7 && durable.AfterValid==0 && durable.AfterStatus==STATUS_NOT_FOUND);
+                assert(durable.Before[0].Fsr==format && durable.Before[0].FarLow==0xEFE73FD7);
+                assert(w2Switches==2); w2Active=false; cpSmmu.wddm=false;
+            }
+            // Reject every defined fault indicator, both before submission and
+            // after it, in either bank. Raw preflight values must survive failure.
+            for(ULONG bank=0;bank<2;++bank) for(ULONG bit:{1UL,2UL,3UL,4UL,5UL,6UL,7UL,8UL,30UL,31UL}) for(bool after:{false,true}) {
+                prepW2(1363); scriptFaults(0x400); job=w2Job(); EPI_W2B_FAULT_TRACE faults={};
+                (after ? testW2After[bank] : testW2Before[bank]).Fsr|=1UL<<bit;
+                assert(GmuW2Run(&wx,&job,reinterpret_cast<HANDLE>(2),&faults)==STATUS_IO_DEVICE_ERROR);
+                assert(w2Switches==(after ? 2UL : 0UL) && !(job.Checks&4));
+                assert(faults.BeforeValid==7 && faults.AfterValid==(after ? 7UL : 0UL));
+                assert((after ? faults.After[bank].Fsr : faults.Before[bank].Fsr)==(0x400UL|(1UL<<bit)));
+                assert(job.Fsr==(bank==0 ? 0x400UL|(1UL<<bit) : 0x400UL) && job.Rptr!=0);
+                assert(w2FaultSnapshots.size()==(after ? 2UL : 1UL));
+                w2Active=false; cpSmmu.wddm=false;
+            }
+            for(ULONG bank=0;bank<2;++bank) for(ULONG field=0;field<3;++field) {
+                prepW2(1363); scriptFaults(0x400); job=w2Job(); EPI_W2B_FAULT_TRACE faults={};
+                if(field==0) testW2After[bank].FarLow^=1;
+                if(field==1) testW2After[bank].FarHigh^=1;
+                if(field==2) testW2After[bank].Fsynr^=1;
+                assert(GmuW2Run(&wx,&job,nullptr,&faults)==STATUS_IO_DEVICE_ERROR && w2Switches==2 && !(job.Checks&4));
+                w2Active=false; cpSmmu.wddm=false;
+            }
+            testW2FaultScript=false;
+            for(ULONG save=0;save<2;++save) {
+                prepW2(1363); scriptFaults(0x400); job=w2Job(); failW2FaultSaveAt=save;
+                assert(GmuW2Run(&wx,&job,reinterpret_cast<HANDLE>(2))==STATUS_IO_DEVICE_ERROR);
+                assert(w2Switches==(save==0 ? 0UL : 2UL) && !(job.Checks&4));
+                w2Active=false; cpSmmu.wddm=false;
+            }
+            testW2FaultScript=false; failW2FaultSaveAt=0xFFFFFFFF;
+            for(ULONG bad=0;bad<5;++bad) {
+                prepW2(1363); job=w2Job();
+                if(bad==0) job.RootPa|=8;
+                if(bad==1) job.RootPa=1ULL<<36;
+                if(bad==2) job.GpuVa=1ULL<<36;
+                if(bad==3) testFaultFsr=2;
+                if(bad==4) w2VerifyFail=true;
+                assert(!NT_SUCCESS(GmuW2Run(&wx,&job)) && w2Switches==0 && job.Checks==0);
+                w2Active=false; cpSmmu.wddm=false;
+            }
+            prepW2(1363); job=w2Job(); w2Hang=true; EPI_W2B_CP_TRACE cpFailure={};
+            assert(GmuW2Run(&wx,&job,nullptr,nullptr,&cpFailure)==STATUS_IO_TIMEOUT && p1.Cp.Reason==16 && job.Checks==1);
+            assert(cpFailure.Version==1 && cpFailure.Bytes==96 && cpFailure.BeforeValid==3 && cpFailure.AfterValid==3);
+            assert(cpFailure.Before.Rptr==1363 && cpFailure.After.Rptr==1363 && cpFailure.After.Wptr==1393);
+            assert(cpFailure.After.Done==0 && cpFailure.After.Shadow==1363 && cpFailure.After.IbRemaining==0 && cpFailure.After.RbbmStatus==1);
+            // Hardware could still reference the root: failure leaves the high
+            // bases intact for the normal reset/detach path, never returns early.
+            assert(*GmuCfgReg(0x801)==0xFFFFFFFF && hwork.W2Extra==0);
+            w2Active=false; w2Hang=false; cpSmmu.wddm=false; w2VerifyFail=false; testFaultFsr=2;
+            allowP1Writes=false; p1Active=false;
             h1Heap=nullptr; h1Active=false; allowH1Writes=false;
             allowQ1Writes=false; q1Active=false;
             allowM1Writes=false; m1Active=false;

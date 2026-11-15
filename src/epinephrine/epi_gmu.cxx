@@ -61,6 +61,7 @@
 #include "epi_smmu.hxx"
 #include "epi_gmu.hxx"
 #include "epi_zap.hxx"
+#include "epi_w2b.hxx"
 
 #define EPI_GMU_GPU_BASE        0x03D00000ULL
 #define EPI_GMU_PAGE_C_PHYS     0x03D7D000ULL       // dwords 0x1F400..0x1F7FF
@@ -147,6 +148,8 @@ struct GMU_TEST {
     EPI_SMMU* Smmu;
     PVOID Maps[8]; // control C/A/B, ITCM, DTCM, RSCC, optional GBIF/GCC vote; retained on failed teardown
     ULONG SmmuCbar[5][3]; // GX snapshot stages: {stage, query NTSTATUS, CBAR0}
+    BOOLEAN W2Pending;
+    EPI_W2B_JOB W2Job;
 };
 static GMU_TEST* g_KeptGmu = NULL; // debugger-visible ownership of quarantined allocations
 static const ULONG GmuG1Iova[]={0x70000000,0x70010000,0x70020000};
@@ -160,12 +163,13 @@ struct GMU_G1_TRACE {
     ULONG Regions[3][6], Before[7], Value[7], After[7];
 };
 static_assert(sizeof(GMU_G1_TRACE)==196,"G-1 diagnostic ABI");
-static VOID GmuG1TraceInit(GMU_G1_TRACE* t,BOOLEAN ShortRing=FALSE)
+static VOID GmuG1TraceInit(GMU_G1_TRACE* t,BOOLEAN ShortRing=FALSE,BOOLEAN Wddm=FALSE)
 {
     RtlFillMemory(t,sizeof(*t),0xFF);
     t->Requested=1; t->MemoryStatus=STATUS_NOT_FOUND; t->RegisterStatus=STATUS_NOT_FOUND;
     t->Reason=1; t->Count=0;
-    const ULONG values[]={GmuG1Iova[0],0,GmuG1Iova[1],0,ShortRing ? 0x20BUL : 0x20CUL,GmuG1Iova[2],0};
+    const ULONG hi=Wddm ? 0xFFFFFFFFUL : 0UL;
+    const ULONG values[]={GmuG1Iova[0],hi,GmuG1Iova[1],hi,ShortRing ? 0x20BUL : 0x20CUL,GmuG1Iova[2],hi};
     for (ULONG i=0;i<7;++i) { t->Value[i]=values[i]; }
     for (ULONG i=0;i<3;++i)
     { t->Regions[i][0]=GmuG1Iova[i]; t->Regions[i][1]=GmuG1Size[i]; t->Regions[i][2]=GmuG1Flags[i]; t->Regions[i][5]=0; }
@@ -347,6 +351,12 @@ static NTSTATUS GmuStep(HANDLE Params, ULONG Step)
     GmuStackSample();
     NTSTATUS st=EpiSetDword(Params,g_GmuStepName,Step);
     return NT_SUCCESS(st) ? ZwFlushKey(Params) : st;
+}
+// Unlike setup, mandatory RAM restore/unmap/free must continue if logging fails.
+static VOID GmuCleanupStep(HANDLE Params,ULONG Step,NTSTATUS* Status,ULONG* Reason)
+{
+    const NTSTATUS logged=GmuStep(Params,Step);
+    if (NT_SUCCESS(*Status) && !NT_SUCCESS(logged)) { *Status=logged; *Reason=6; }
 }
 static NTSTATUS GmuG1Copy(GMU_TEST* S,HANDLE Params,const UCHAR* Sqe,GMU_G1_TRACE* T)
 {
@@ -1429,10 +1439,26 @@ static NTSTATUS GmuGxStageF(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,
     for (ULONG i=0;i<RTL_NUMBER_OF(maps);++i) { if (maps[i]!=NULL) { MmUnmapIoSpace(maps[i],PAGE_SIZE); } }
     return st;
 }
+static BOOLEAN GmuG1BasesMatch(const GMU_G1_TRACE* G)
+{
+    for (ULONG i=0;i<7;++i)
+    {
+        const ULONG mask=(i==1 || i==3 || i==6) ? 0x1FFFFUL : 0xFFFFFFFFUL;
+        if ((G->After[i]&mask)!=(G->Value[i]&mask)) { return FALSE; }
+    }
+    return TRUE;
+}
 static NTSTATUS GmuG1Registers(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,
                                 const GMU_GX_TRACE* T,GMU_G1_TRACE* G)
 {
     const ULONG regs[]={0x830,0x831,0x800,0x801,0x802,0x804,0x805};
+    if (G->Value[1]!=0)
+    {
+        // Enable installs TTBR1 before G-1; never start the CP with high bases
+        // unless those boot mappings are live. CP remains stopped throughout G-1.
+        const NTSTATUS configured=EpiSmmuVerifyWddmBoot(S->Smmu);
+        if (!NT_SUCCESS(configured)) { G->Reason=12; return configured; }
+    }
     PHYSICAL_ADDRESS pa; pa.QuadPart=EPI_GMU_GPU_BASE+0x2000;
     GMU_GX_REG_TRACE guard={};
     const BOOLEAN ready=GmuGxRegReady(Cc,S,T,&guard);
@@ -1456,6 +1482,7 @@ static NTSTATUS GmuG1Registers(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,
             G->After[i]=READ_REGISTER_ULONG(reg); G->Count=i+1;
         }
     }
+    if (NT_SUCCESS(st) && G->Value[1]!=0 && !GmuG1BasesMatch(G)) { G->Reason=13; st=STATUS_IO_DEVICE_ERROR; }
     if (NT_SUCCESS(st)) { G->Reason=0; }
     MmUnmapIoSpace(map,PAGE_SIZE); return st;
 }
@@ -3839,6 +3866,7 @@ static NTSTATUS GmuV1Submit(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const G
             NTSTATUS held=GmuStep(Params,0x1A30);
             if (NT_SUCCESS(held)) { held=EpiSetValue(Diag,L"GpuGmuV1",REG_BINARY,G,sizeof(*G)); }
             if (NT_SUCCESS(held)) { held=ZwFlushKey(Diag); }
+            if (NT_SUCCESS(held)) { held=GmuStep(Params,0x1A45); } // trace durable; hold begins
             if (NT_SUCCESS(held))
             {
 #ifdef EPI_GMU_HOST_TEST
@@ -3849,28 +3877,41 @@ static NTSTATUS GmuV1Submit(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const G
 #endif
                 if (NT_SUCCESS(held)) { G->HoldMs=5000; }
             }
+            if (NT_SUCCESS(held)) { held=GmuStep(Params,0x1A46); } // hold completed
             G->HoldStatus=held;
             if (NT_SUCCESS(st) && !NT_SUCCESS(held)) { st=held; C->Reason=6; }
         }
         // Restoring display RAM is mandatory even when a breadcrumb or GX prerequisite failed.
         NTSTATUS restored=GmuStep(Params,0x1A31);
-        for (ULONG i=0;i<0x120000/4;++i) { WRITE_REGISTER_ULONG(static_cast<volatile ULONG*>(band)+i,backup[i]); }
+        for (ULONG i=0;i<0x120000/4;++i)
+        {
+            if ((i&0xFFFF)==0) { GmuCleanupStep(Params,0x1A38+i/0x10000,&restored,&C->Reason); }
+            WRITE_REGISTER_ULONG(static_cast<volatile ULONG*>(band)+i,backup[i]);
+        }
         KeMemoryBarrier();
         const NTSTATUS verified=GmuStep(Params,0x1A32);
         G->RestoreMismatch=0;
-        for (ULONG i=0;i<0x120000/4;++i) if (READ_REGISTER_ULONG(static_cast<volatile ULONG*>(band)+i)!=backup[i])
-        { ++G->RestoreMismatch; if (G->RestoreFirst==0xFFFFFFFF) { G->RestoreFirst=i*4; } }
+        for (ULONG i=0;i<0x120000/4;++i)
+        {
+            if ((i&0xFFFF)==0) { GmuCleanupStep(Params,0x1A40+i/0x10000,&restored,&C->Reason); }
+            if (READ_REGISTER_ULONG(static_cast<volatile ULONG*>(band)+i)!=backup[i])
+            { ++G->RestoreMismatch; if (G->RestoreFirst==0xFFFFFFFF) { G->RestoreFirst=i*4; } }
+        }
         if (NT_SUCCESS(restored) && !NT_SUCCESS(verified)) { restored=verified; }
         if (G->RestoreMismatch==0) { G->Checks|=32; }
         else if (NT_SUCCESS(restored)) { restored=STATUS_IO_DEVICE_ERROR; }
         G->RestoreStatus=restored;
         if (NT_SUCCESS(st) && !NT_SUCCESS(restored)) { st=restored; C->Reason=13; }
     }
+    GmuCleanupStep(Params,0x1A33,&st,&C->Reason); // restore/verify finished
     if (band!=NULL) { MmUnmapIoSpace(band,0x120000); }
+    GmuCleanupStep(Params,0x1A34,&st,&C->Reason); // framebuffer unmapped
     if (backup!=NULL) { ExFreePoolWithTag(backup,EPI_GMU_TAG); }
+    GmuCleanupStep(Params,0x1A35,&st,&C->Reason); // backup freed
     if (NT_SUCCESS(st) && G->Checks!=0x3F) { C->Reason=13; st=STATUS_IO_DEVICE_ERROR; }
     if (NT_SUCCESS(st)) { C->Reason=0; }
     for (ULONG i=0;i<2;++i) { if (maps[i]!=NULL) { MmUnmapIoSpace(maps[i],PAGE_SIZE); } }
+    GmuCleanupStep(Params,0x1A36,&st,&C->Reason); // GX maps released; returning to stage chain
     return st;
 }
 struct GMU_A1_TRACE {
@@ -4278,8 +4319,11 @@ static NTSTATUS GmuA1Submit(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const G
         G->RestoreStatus=restored;
         if (NT_SUCCESS(st) && !NT_SUCCESS(restored)) { st=restored; C->Reason=13; }
     }
+    GmuCleanupStep(Params,0x1B33,&st,&C->Reason); // restore/verify finished
     if (band!=NULL) { MmUnmapIoSpace(band,0x120000); }
+    GmuCleanupStep(Params,0x1B34,&st,&C->Reason); // framebuffer unmapped
     if (backup!=NULL) { ExFreePoolWithTag(backup,EPI_GMU_TAG); }
+    GmuCleanupStep(Params,0x1B35,&st,&C->Reason); // backup freed
     if (NT_SUCCESS(st) && G->Checks!=0x3F) { C->Reason=13; st=STATUS_IO_DEVICE_ERROR; }
     if (NT_SUCCESS(st)) { C->Reason=0; }
     for (ULONG i=0;i<2;++i) { if (maps[i]!=NULL) { MmUnmapIoSpace(maps[i],PAGE_SIZE); } }
@@ -4659,8 +4703,11 @@ static NTSTATUS GmuT1Submit(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const G
         G->RestoreStatus=restored;
         if (NT_SUCCESS(st) && !NT_SUCCESS(restored)) { st=restored; C->Reason=13; }
     }
+    GmuCleanupStep(Params,0x1C33,&st,&C->Reason); // restore/verify finished
     if (band!=NULL) { MmUnmapIoSpace(band,0x120000); }
+    GmuCleanupStep(Params,0x1C34,&st,&C->Reason); // framebuffer unmapped
     if (backup!=NULL) { ExFreePoolWithTag(backup,EPI_GMU_TAG); }
+    GmuCleanupStep(Params,0x1C35,&st,&C->Reason); // backup freed
     if (NT_SUCCESS(st) && G->Checks!=0x3F) { C->Reason=13; st=STATUS_IO_DEVICE_ERROR; }
     if (NT_SUCCESS(st)) { C->Reason=0; }
     for (ULONG i=0;i<2;++i) { if (maps[i]!=NULL) { MmUnmapIoSpace(maps[i],PAGE_SIZE); } }
@@ -5079,8 +5126,11 @@ static NTSTATUS GmuW1Submit(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const G
         G->RestoreStatus=restored;
         if (NT_SUCCESS(st) && !NT_SUCCESS(restored)) { st=restored; C->Reason=13; }
     }
+    GmuCleanupStep(Params,0x1D33,&st,&C->Reason); // restore/verify finished
     if (band!=NULL) { MmUnmapIoSpace(band,0x120000); }
+    GmuCleanupStep(Params,0x1D34,&st,&C->Reason); // framebuffer unmapped
     if (backup!=NULL) { ExFreePoolWithTag(backup,EPI_GMU_TAG); }
+    GmuCleanupStep(Params,0x1D35,&st,&C->Reason); // backup freed
     if (NT_SUCCESS(st) && G->Checks!=0x3F) { C->Reason=13; st=STATUS_IO_DEVICE_ERROR; }
     if (NT_SUCCESS(st)) { C->Reason=0; }
     for (ULONG i=0;i<2;++i) { if (maps[i]!=NULL) { MmUnmapIoSpace(maps[i],PAGE_SIZE); } }
@@ -5461,8 +5511,11 @@ static NTSTATUS GmuM1Submit(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const G
         G->RestoreStatus=restored;
         if (NT_SUCCESS(st) && !NT_SUCCESS(restored)) { st=restored; C->Reason=13; }
     }
+    GmuCleanupStep(Params,0x1E33,&st,&C->Reason); // restore/verify finished
     if (band!=NULL) { MmUnmapIoSpace(band,0x120000); }
+    GmuCleanupStep(Params,0x1E34,&st,&C->Reason); // framebuffer unmapped
     if (backup!=NULL) { ExFreePoolWithTag(backup,EPI_GMU_TAG); }
+    GmuCleanupStep(Params,0x1E35,&st,&C->Reason); // backup freed
     if (NT_SUCCESS(st) && G->Checks!=0x3F) { C->Reason=13; st=STATUS_IO_DEVICE_ERROR; }
     if (NT_SUCCESS(st)) { C->Reason=0; }
     for (ULONG i=0;i<3;++i) { if (maps[i]!=NULL) { MmUnmapIoSpace(maps[i],PAGE_SIZE); } }
@@ -5923,8 +5976,11 @@ static NTSTATUS GmuQ1Submit(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const G
         G->RestoreStatus=restored;
         if (NT_SUCCESS(st) && !NT_SUCCESS(restored)) { st=restored; C->Reason=13; }
     }
+    GmuCleanupStep(Params,0x1F33,&st,&C->Reason); // restore/verify finished
     if (band!=NULL) { MmUnmapIoSpace(band,0x120000); }
+    GmuCleanupStep(Params,0x1F34,&st,&C->Reason); // framebuffer unmapped
     if (backup!=NULL) { ExFreePoolWithTag(backup,EPI_GMU_TAG); }
+    GmuCleanupStep(Params,0x1F35,&st,&C->Reason); // backup freed
     if (NT_SUCCESS(st) && G->Checks!=0x3F) { C->Reason=13; st=STATUS_IO_DEVICE_ERROR; }
     if (NT_SUCCESS(st)) { C->Reason=0; }
     for (ULONG i=0;i<3;++i) { if (maps[i]!=NULL) { MmUnmapIoSpace(maps[i],PAGE_SIZE); } }
@@ -5932,7 +5988,7 @@ static NTSTATUS GmuQ1Submit(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const G
 }
 // H-1 suballocates only the new, boot-mapped region; allocator metadata is CPU-owned pooled state.
 #include "epi_gpuheap.hxx"
-struct GMU_H1_WORK { EPI_GPU_HEAP Heap; ULONG Completed,Submitted,B1Base[4]; };
+struct GMU_H1_WORK { EPI_GPU_HEAP Heap; ULONG Completed,Submitted,B1Base[4],W2Extra; };
 struct GMU_H1_TRACE {
     GMU_G2_TRACE Cp;
     ULONG QChecks,QReason,CcuLive,RbCntlLive;
@@ -6422,8 +6478,11 @@ static NTSTATUS GmuH1Submit(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const G
         G->RestoreStatus=restored;
         if (NT_SUCCESS(st) && !NT_SUCCESS(restored)) { st=restored; C->Reason=13; }
     }
+    GmuCleanupStep(Params,0x2033,&st,&C->Reason); // restore/verify finished
     if (band!=NULL) { MmUnmapIoSpace(band,0x120000); }
+    GmuCleanupStep(Params,0x2034,&st,&C->Reason); // framebuffer unmapped
     if (backup!=NULL) { ExFreePoolWithTag(backup,EPI_GMU_TAG); }
+    GmuCleanupStep(Params,0x2035,&st,&C->Reason); // backup freed
     if (NT_SUCCESS(st) && G->Checks!=0x3F) { C->Reason=13; st=STATUS_IO_DEVICE_ERROR; }
     if (NT_SUCCESS(st)) { C->Reason=0; }
     for (ULONG i=0;i<3;++i) { if (maps[i]!=NULL) { MmUnmapIoSpace(maps[i],PAGE_SIZE); } }
@@ -6947,8 +7006,11 @@ static NTSTATUS GmuB1Submit(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const G
         G->RestoreStatus=restored;
         if (NT_SUCCESS(st) && !NT_SUCCESS(restored)) { st=restored; C->Reason=13; }
     }
+    GmuCleanupStep(Params,0x2133,&st,&C->Reason); // restore/verify finished
     if (band!=NULL) { MmUnmapIoSpace(band,0x120000); }
+    GmuCleanupStep(Params,0x2134,&st,&C->Reason); // framebuffer unmapped
     if (backup!=NULL) { ExFreePoolWithTag(backup,EPI_GMU_TAG); }
+    GmuCleanupStep(Params,0x2135,&st,&C->Reason); // backup freed
     if (NT_SUCCESS(st) && G->Checks!=0x7F) { C->Reason=G->Checks==0x77 ? 21 : 13; st=STATUS_IO_DEVICE_ERROR; }
     if (NT_SUCCESS(st)) { C->Reason=0; }
     for (ULONG i=0;i<3;++i) { if (maps[i]!=NULL) { MmUnmapIoSpace(maps[i],PAGE_SIZE); } }
@@ -7047,7 +7109,7 @@ static NTSTATUS GmuP1Beat(GMU_TEST* S,volatile ULONG* Cc,const GMU_GX_TRACE* T,G
     volatile ULONG* ib=Hw+off/4; const ULONG iova=0x70100000+off;
     const ULONG body[16]={0x70460004,4,iova+32,0,0xA7000000UL|(N&0xFFFFFF),0x70268000,0,0,0xFFFFFFFF,0,0,0,0,0,0,0};
     for (ULONG i=0;i<16;++i) { ib[i]=body[i]; }
-    const ULONG pos=1363+9*N;
+    const ULONG pos=1363+9*N+W->W2Extra;
     const ULONG packet[9]={0x70BF8003,iova,0,6,0x70460004,4,0x70100400,0,0xA6000000UL|(N&0xFFFFFF)};
     KeMemoryBarrier();
     for (ULONG i=0;i<16;++i) { if (ib[i]!=body[i]) { C->Reason=13; return STATUS_IO_DEVICE_ERROR; } }
@@ -7276,7 +7338,7 @@ static NTSTATUS GmuP2Submit(GMU_P2_CTX* X,const UCHAR* Src,LONG SrcPitch,const G
     for (ULONG i=0;i<16;++i) if (ch[i]!=GmuP2TexWord(&c,FALSE,i) || ch[16+i]!=GmuP2TexWord(&c,TRUE,i)) { C->Reason=13; return STATUS_IO_DEVICE_ERROR; }
     for (ULONG i=0;i<96;++i) if (ch[0x80/4+i]!=GmuP2Vertex(&c,i)) { C->Reason=13; return STATUS_IO_DEVICE_ERROR; }
     for (ULONG i=0;i<114;++i) if (ch[0x200/4+i]!=GmuP2IbWord(i,&c)) { C->Reason=13; return STATUS_IO_DEVICE_ERROR; }
-    const ULONG pos=1363+9*c.Seq,target=(pos+9)%4096;
+    const ULONG pos=1363+9*c.Seq+W->W2Extra,target=(pos+9)%4096;
     const ULONG packet[9]={0x70BF8003,0x70100000UL+c.Off+0x200,0,0x72,0x70460004,4,0x70100400,0,0xA6000000UL|(c.Seq&0xFFFFFF)};
     for (ULONG i=0;i<9;++i) { X->Words[(pos+i)%4096]=packet[i]; }
     KeMemoryBarrier();
@@ -7385,10 +7447,14 @@ static NTSTATUS GmuP2SelfTest(GMU_P2_CTX* X,HANDLE Params)
         for (ULONG y=0;y<n;++y) for (ULONG x=0;x<n;++x)
         { if (READ_REGISTER_ULONG(b+off(x0+x,y0+y))!=saved[y*n+x]) { WRITE_REGISTER_ULONG(b+off(x0+x,y0+y),saved[y*n+x]); } }
         KeMemoryBarrier();
+        GmuCleanupStep(Params,0x2307,&st,&C->Reason); // mandatory CPU restore complete
     }
     if (band!=NULL) { MmUnmapIoSpace(band,0x120000); }
+    GmuCleanupStep(Params,0x2308,&st,&C->Reason);
     if (saved!=NULL) { ExFreePoolWithTag(saved,EPI_GMU_TAG); }
     if (pattern!=NULL) { ExFreePoolWithTag(pattern,EPI_GMU_TAG); }
+    GmuCleanupStep(Params,0x2309,&st,&C->Reason); // self-test resources released
+    Q->SelfStatus=static_cast<ULONG>(st);
     return st;
 }
 static VOID GmuP2Refresh(GMU_P2_TRACE* Q)
@@ -7398,6 +7464,174 @@ static VOID GmuP2Refresh(GMU_P2_TRACE* Q)
     Q->PresentStatsCount=s.RawCount>64 ? 64 : s.RawCount;
     for (ULONG i=0;i<Q->PresentStatsCount;++i) { Q->PresentStats[i]=s.Raw[i]; }
 }
+// W-2b: SQE/ring/RPTR use TTBR1 aliases from G-1, BEFORE CP startup.
+// Avoid the live-base rewrite suspected of resetting RPTR in the v127 test.
+static NTSTATUS GmuW2CheckBases(GMU_P2_CTX* X)
+{
+    const ULONG regs[]={0x31,1,5};
+    for (ULONG i=0;i<RTL_NUMBER_OF(regs);++i)
+    { if ((READ_REGISTER_ULONG(X->Cp+regs[i])&0x1FFFF)!=0x1FFFF) { return STATUS_INVALID_DEVICE_STATE; } }
+    return STATUS_SUCCESS;
+}
+static NTSTATUS GmuW2FaultSnapshot(EPI_SMMU* S,EPI_W2B_JOB* J,EPI_W2B_FAULT_TRACE* F,BOOLEAN After,HANDLE Diag)
+{
+    EPI_W2B_BANK_FAULT* banks=After ? F->After : F->Before;
+    ULONG* valid=After ? &F->AfterValid : &F->BeforeValid;
+    NTSTATUS st=STATUS_SUCCESS;
+    for (ULONG i=0;i<2;++i)
+    {
+        ULONGLONG address=0; ULONG fsr=0,syn=0;
+        const NTSTATUS sampled=EpiSmmuQueryBankFault(S,i,&fsr,&address,&syn);
+        if (NT_SUCCESS(sampled))
+        {
+            *valid|=1UL<<i;
+            banks[i].Fsr=fsr; banks[i].FarLow=static_cast<ULONG>(address);
+            banks[i].FarHigh=static_cast<ULONG>(address>>32); banks[i].Fsynr=syn;
+            if (i==0) { J->Fsr=fsr; J->FarLow=banks[i].FarLow; J->FarHigh=banks[i].FarHigh; J->Fsynr=syn; }
+        }
+        else if (NT_SUCCESS(st)) { st=sampled; }
+    }
+    const NTSTATUS global=EpiSmmuQueryGlobalFault(S,After ? F->GlobalAfter : F->GlobalBefore);
+    if (NT_SUCCESS(global)) { *valid|=4; }
+    else if (NT_SUCCESS(st)) { st=global; }
+    if (After) { F->AfterStatus=st; } else { F->BeforeStatus=st; }
+    // Persist the preflight data even when a real fault will reject the job.
+    // Do this before publishing WPTR, so a hang still leaves both baselines.
+    if (Diag!=NULL)
+    {
+        const NTSTATUS saved=EpiSetValue(Diag,L"GpuWddmMmuFault",REG_BINARY,F,sizeof(*F));
+        const NTSTATUS flushed=NT_SUCCESS(saved) ? ZwFlushKey(Diag) : saved;
+        if (NT_SUCCESS(st) && !NT_SUCCESS(flushed)) { st=flushed; }
+    }
+    return st;
+}
+static NTSTATUS GmuW2FaultCheck(const EPI_W2B_FAULT_TRACE* F,BOOLEAN After)
+{
+    if ((After ? F->AfterValid : F->BeforeValid)!=7) { return STATUS_INVALID_DEVICE_STATE; }
+    const EPI_W2B_BANK_FAULT* banks=After ? F->After : F->Before;
+    for (ULONG i=0;i<2;++i)
+    {
+        if ((banks[i].Fsr&EPI_SMMU_FSR_FAULT_MASK)!=0) { return STATUS_IO_DEVICE_ERROR; }
+        if (After && (banks[i].FarLow!=F->Before[i].FarLow || banks[i].FarHigh!=F->Before[i].FarHigh ||
+                      banks[i].Fsynr!=F->Before[i].Fsynr)) { return STATUS_IO_DEVICE_ERROR; }
+    }
+    const ULONG* global=After ? F->GlobalAfter : F->GlobalBefore;
+    if (global[0]!=0) { return STATUS_IO_DEVICE_ERROR; } // sGFSR, not its retained syndrome registers
+    if (After) for (ULONG i=1;i<4;++i)
+    { if (global[i]!=F->GlobalBefore[i]) { return STATUS_IO_DEVICE_ERROR; } }
+    return STATUS_SUCCESS;
+}
+static NTSTATUS GmuW2CpSnapshot(GMU_P2_CTX* X,EPI_W2B_CP_TRACE* T,BOOLEAN After,HANDLE Diag)
+{
+    EPI_W2B_CP_STATE* v=After ? &T->After : &T->Before;
+    ULONG* valid=After ? &T->AfterValid : &T->BeforeValid;
+    RtlFillMemory(v,sizeof(*v),0xFF);
+    const GMU_G2_TRACE* c=&X->G->Cp;
+    v->Rptr=c->Rptr; v->Wptr=c->WptrAfter; v->Shadow=c->ShadowAfter;
+    KeMemoryBarrier(); v->Done=X->Words[0x7FC0/4]; *valid=1;
+    // Preserve Reason18's prohibition on further GX reads; RAM remains safe.
+    if (c->Reason!=18 && GmuG2Live(X->S,X->Cc,X->T,&X->G->Cp))
+    {
+        v->IbRemaining=READ_REGISTER_ULONG(X->Cp+0x12A);
+        v->RbbmStatus=READ_REGISTER_ULONG(X->Gpu+0x210);
+        v->SqeCntl=READ_REGISTER_ULONG(X->Cp+8);
+        const ULONG regs[]={0x31,1,5};
+        for (ULONG i=0;i<3;++i) { v->BaseHigh[i]=READ_REGISTER_ULONG(X->Cp+regs[i]); }
+        *valid|=2;
+    }
+    if (Diag==NULL) { return STATUS_SUCCESS; }
+    NTSTATUS st=EpiSetValue(Diag,L"GpuWddmMmuCp",REG_BINARY,T,sizeof(*T));
+    return NT_SUCCESS(st) ? ZwFlushKey(Diag) : st;
+}
+static NTSTATUS GmuW2Run(GMU_P2_CTX* X,EPI_W2B_JOB* J,HANDLE Diag=NULL,EPI_W2B_FAULT_TRACE* Faults=NULL,
+                          EPI_W2B_CP_TRACE* CpTrace=NULL)
+{
+    EPI_W2B_FAULT_TRACE local={};
+    EPI_W2B_FAULT_TRACE* f=Faults!=NULL ? Faults : &local;
+    RtlZeroMemory(f,sizeof(*f)); f->Version=1; f->Bytes=sizeof(*f);
+    f->BeforeStatus=f->AfterStatus=STATUS_NOT_FOUND;
+    EPI_W2B_CP_TRACE localCp={};
+    EPI_W2B_CP_TRACE* cpTrace=CpTrace!=NULL ? CpTrace : &localCp;
+    RtlZeroMemory(cpTrace,sizeof(*cpTrace)); cpTrace->Version=1; cpTrace->Bytes=sizeof(*cpTrace);
+    ULONGLONG boot=0;
+    NTSTATUS st=EpiSmmuQueryWddm(X->S->Smmu,&boot);
+    if (!NT_SUCCESS(st)) { return st; }
+    if (J->RootPa==0 || (J->RootPa&511)!=0 || J->RootPa>=(1ULL<<36) ||
+        J->GpuVa>=(1ULL<<36) || (J->GpuVa&3)!=0) { return STATUS_INVALID_PARAMETER; }
+    st=GmuP1Live(X->S,X->Cc,X->T,X->G,X->Cp,X->Gpu,X->Shadow);
+    if (!NT_SUCCESS(st)) { return st; }
+    st=GmuW2CheckBases(X); if (!NT_SUCCESS(st)) { return st; }
+    J->Rptr=X->G->Cp.Rptr; J->Wptr=X->G->Cp.WptrAfter;
+    const ULONG pos=(1363+9*X->W->Submitted+X->W->W2Extra)%4096;
+    if (X->G->Cp.Rptr!=pos || X->G->Cp.ShadowAfter!=pos || X->G->Cp.WptrAfter!=pos ||
+        X->W->Heap.RetirePending!=0 || READ_REGISTER_ULONG(X->Cp+0x12A)!=0 ||
+        (READ_REGISTER_ULONG(X->Gpu+0x210)&~1UL)!=0) { return STATUS_INVALID_DEVICE_STATE; }
+    st=GmuW2FaultSnapshot(X->S->Smmu,J,f,FALSE,Diag); if (!NT_SUCCESS(st)) { return st; }
+    st=GmuW2FaultCheck(f,FALSE); if (!NT_SUCCESS(st)) { return st; }
+    st=EpiSmmuVerifyWddmBoot(X->S->Smmu); if (!NT_SUCCESS(st)) { return st; }
+    J->Checks=1;
+    // Only reserved tail slots in the existing 32KB ring allocation are used.
+    // IB: CP_MEM_WRITE into the WDDM allocation, then WAIT_FOR_IDLE.
+    volatile ULONG* ib=X->Words+0x7E00/4;
+    ib[0]=0x703D8003; ib[1]=static_cast<ULONG>(J->GpuVa);
+    ib[2]=static_cast<ULONG>(J->GpuVa>>32); ib[3]=J->Pattern; ib[4]=0x70268000;
+    volatile ULONG* done=X->Words+0x7FC0/4; *done=0;
+    const ULONG hi=0xFFFFFFFFUL;
+    // SMMU_TABLE_UPDATE includes TLB invalidate/sync, even for an unchanged root.
+    // User ASID2 and boot ASID1 are deliberately reused only with this packet.
+    const ULONG packet[]={
+        0x70D30004,static_cast<ULONG>(J->RootPa),static_cast<ULONG>(J->RootPa>>32)|0x20000UL,0,0,
+        0x70460001,0x31, // UCHE CACHE_INVALIDATE
+        0x70BF8003,0x70017E00,hi,J->GpuVa!=0 ? 5UL : 0UL,
+        0x70460004,4,0x70017FC0,hi,1,0x70268000,
+        0x70D30004,static_cast<ULONG>(boot),static_cast<ULONG>(boot>>32),0,0,
+        0x70460001,0x31,
+        0x70460004,4,0x70017FC0,hi,2,0x70268000
+    };
+    // TLB-only jobs execute a one-word NOP/WFI IB rather than an empty IB.
+    if (J->GpuVa==0) { ib[0]=0x70268000; }
+    for (ULONG i=0;i<RTL_NUMBER_OF(packet);++i)
+    { X->Words[(pos+i)%4096]=(i==10 && J->GpuVa==0) ? 1UL : packet[i]; }
+    KeMemoryBarrier();
+    for (ULONG i=0;i<RTL_NUMBER_OF(packet);++i)
+    { if (X->Words[(pos+i)%4096]!=((i==10 && J->GpuVa==0) ? 1UL : packet[i])) { return STATUS_IO_DEVICE_ERROR; } }
+    st=GmuW2CpSnapshot(X,cpTrace,FALSE,Diag); if (!NT_SUCCESS(st)) { return st; }
+    const ULONG target=(pos+RTL_NUMBER_OF(packet))%4096;
+    const ULONGLONG begin=KeQueryInterruptTime();
+    WRITE_REGISTER_ULONG(X->Cp+7,target); ++X->G->Cp.WptrWrites;
+    st=GmuP1Ahb(X->S,X->Cc,X->T,X->G,X->Cp,X->Gpu,X->Shadow,target,begin);
+    while (NT_SUCCESS(st))
+    {
+        st=GmuP1Live(X->S,X->Cc,X->T,X->G,X->Cp,X->Gpu,X->Shadow);
+        if (!NT_SUCCESS(st)) { break; }
+        KeMemoryBarrier();
+        if (*done==2 && X->G->Cp.Rptr==target && X->G->Cp.ShadowAfter==target &&
+            X->G->Cp.WptrAfter==target && READ_REGISTER_ULONG(X->Cp+0x12A)==0 &&
+            !(READ_REGISTER_ULONG(X->Gpu+0x210)&~1UL)) { break; }
+        if (KeQueryInterruptTime()-begin>=1000000) { X->G->Cp.Reason=16; st=STATUS_IO_TIMEOUT; break; }
+        KeStallExecutionProcessor(20);
+    }
+    J->Rptr=X->G->Cp.Rptr; J->Wptr=X->G->Cp.WptrAfter;
+    const NTSTATUS cpSampled=GmuW2CpSnapshot(X,cpTrace,TRUE,Diag);
+    const NTSTATUS sampled=GmuW2FaultSnapshot(X->S->Smmu,J,f,TRUE,Diag);
+    if (!NT_SUCCESS(st)) { return st; } // no speculative base/root restoration after a hang
+    if (!NT_SUCCESS(cpSampled)) { return cpSampled; }
+    if (!NT_SUCCESS(sampled)) { return sampled; }
+    st=EpiSmmuVerifyWddmBoot(X->S->Smmu); if (!NT_SUCCESS(st)) { return st; }
+    X->W->W2Extra+=RTL_NUMBER_OF(packet); J->Checks|=2;
+    st=GmuW2FaultCheck(f,TRUE); if (!NT_SUCCESS(st)) { return st; }
+    J->Checks|=4; return STATUS_SUCCESS;
+}
+static NTSTATUS GmuP1PublishHandover(HANDLE Params)
+{
+    NTSTATUS st=GmuStep(Params,0x2246); // still EpiGpuProbeStep before first handover
+    if (!NT_SUCCESS(st)) { return st; }
+    EpiGpuSessionHandover();
+    st=GmuStep(Params,0x2247); // signal returned
+    g_GmuStepName=L"GpuSessionStep";
+    const NTSTATUS session=GmuStep(Params,0x2248); // first session breadcrumb
+    return NT_SUCCESS(st) ? session : st;
+}
 static NTSTATUS GmuP1Run(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const GMU_GX_TRACE* T,GMU_P1_TRACE* G,
                          GMU_H1_WORK* W,HANDLE Diag,const GMU_B1_TRACE* B,GMU_P2_TRACE* Q=NULL)
 {
@@ -7406,6 +7640,7 @@ static NTSTATUS GmuP1Run(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const GMU_
     W->B1Base[0]=W->Heap.AllocCount; W->B1Base[1]=W->Heap.FreeCount;
     W->B1Base[2]=W->Heap.FailCount; W->B1Base[3]=W->Heap.ReuseCount;
     W->Completed=0xFFFFFFFF; W->Submitted=0;
+    W->W2Extra=0;
     NTSTATUS st=GmuG2Guard(S,Params,Cc,T,C,0x2200); if (!NT_SUCCESS(st)) { G->SessionReason=C->Reason; return st; }
     if (!EpiGpuSessionActive()) { C->Reason=5; G->SessionReason=5; return STATUS_INVALID_DEVICE_STATE; }
     if (!GmuP1CanFollow(B)) { C->Reason=8; G->SessionReason=8; return STATUS_INVALID_DEVICE_STATE; }
@@ -7476,19 +7711,20 @@ static NTSTATUS GmuP1Run(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const GMU_
             prepared=TRUE; G->Prepared=1; G->Checks|=1;
         }
     }
+    ULONGLONG bootTtbr=0;
+    const BOOLEAN w2b=NT_SUCCESS(EpiSmmuQueryWddm(S->Smmu,&bootTtbr));
     if (prepared)
     {
         st=GmuG2Guard(S,Params,Cc,T,C,0x2204);
         if (NT_SUCCESS(st))
         {
-            // Handover: from here StartDevice may return. Later breadcrumbs go to GpuSessionStep so the
-            // StartDevice probe breadcrumb is not overwritten.
+            // W-2b keeps writing EpiGpuProbeStep through self-test and mailbox
+            // setup. Change keys only AFTER the actual handover is signalled.
             g_GmuP1Handover=KeQueryInterruptTime(); G->State=1;
-            g_GmuStepName=L"GpuSessionStep";
             EpiSetDword(Diag,L"GpuSessionState",1);
             GmuP1Diag(Diag,G);
-            EpiGpuSessionHandover();
-            st=GmuG2Guard(S,Params,Cc,T,C,0x2210);
+            if (!w2b) { st=GmuP1PublishHandover(Params); }
+            if (NT_SUCCESS(st)) { st=GmuG2Guard(S,Params,Cc,T,C,0x2210); }
         }
         // P-2: FB region check, then the self-test; the mailbox opens only if the self-test matched exactly.
         GMU_P2_CTX px={S,Cc,T,G,Q,W,cp,gpu,rptr,hw,words};
@@ -7503,21 +7739,57 @@ static NTSTATUS GmuP1Run(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const GMU_
             if (!fbOk) { Q->FailReason=12; EpiP2Disable(); }
             else
             {
-                st=GmuP2SelfTest(&px,Params);   // an error here is a GPU failure; a mismatch only disables P-2
+                st=GmuStep(Params,0x2240); // self-test entry
+                if (NT_SUCCESS(st)) { st=GmuP2SelfTest(&px,Params); }
+                GmuCleanupStep(Params,0x2241,&st,&C->Reason); // self-test returned, including cleanup
                 if (NT_SUCCESS(st))
                 {
-                    if (Q->Checks&2) { EpiP2MailboxOpen(); p2Open=TRUE; Q->State=1; }
+                    if (Q->Checks&2)
+                    {
+                        st=GmuStep(Params,0x2242);
+                        if (NT_SUCCESS(st))
+                        {
+                            EpiP2MailboxOpen(); p2Open=TRUE; Q->State=1;
+                            st=GmuStep(Params,0x2243);
+                        }
+                    }
                     else { Q->FailReason=21; EpiP2Disable(); }
                 }
                 else { Q->FailReason=C->Reason; Q->FailStatus=static_cast<ULONG>(st); EpiGpuSessionSetCause(4); }
             }
         }
         ULONGLONG lastDiag=KeQueryInterruptTime();
+        if (w2b)
+        {
+            if (NT_SUCCESS(st) && p2Open)
+            {
+                st=GmuStep(Params,0x2244);
+                if (NT_SUCCESS(st)) { EpiW2bOpen(); st=GmuStep(Params,0x2245); }
+                // WDDM may now create its worker: self-test has restored the
+                // screen and its root/data requests have a live receiver.
+                if (NT_SUCCESS(st)) { st=GmuP1PublishHandover(Params); }
+            }
+            else
+            {
+                if (NT_SUCCESS(st)) { C->Reason=21; st=STATUS_IO_DEVICE_ERROR; }
+                EpiGpuSessionSetCause(4); // no handover on a disabled/missing P-2 mailbox
+            }
+        }
         while (NT_SUCCESS(st))
         {
             if (G->BeatsSubmitted>=GmuP1MaxBeats || KeQueryInterruptTime()-g_GmuP1Handover>=6600000000ULL) { EpiGpuSessionSetCause(3); break; }
             const ULONG woke=p2Open ? EpiGpuSessionWaitRequest(100) : (EpiGpuSessionWait(100) ? 1UL : 0UL);
             if (woke==1) { GmuStep(Params,0x2220); break; }
+            if (w2b && EpiW2bTake(&S->W2Job))
+            {
+                S->W2Pending=TRUE;
+                st=GmuG2Guard(S,Params,Cc,T,C,0x2400);
+                if (NT_SUCCESS(st)) { st=GmuW2Run(&px,&S->W2Job,Diag); }
+                S->W2Job.Status=st;
+                EpiSetValue(Diag,L"GpuWddmMmu",REG_BINARY,&S->W2Job,sizeof(S->W2Job));
+                if (NT_SUCCESS(st)) { EpiW2bComplete(&S->W2Job); S->W2Pending=FALSE; }
+                else { EpiGpuSessionSetCause(4); break; } // job stays pinned until detach
+            }
             if (woke==2)
             {
                 EPI_P2_VIEW view={};
@@ -7699,8 +7971,7 @@ static NTSTATUS GmuGxOob(GMU_TEST* S, HANDLE Params, volatile ULONG* Cc, GMU_GX_
     {
         if (G1!=NULL && NT_SUCCESS(G1->RegisterStatus) && NT_SUCCESS(G1->MemoryStatus) && G1->Count==7)
         {
-            BOOLEAN bases=TRUE;
-            for (ULONG i=0;i<7;++i) { if (G1->After[i]!=G1->Value[i]) { bases=FALSE; } }
+            const BOOLEAN bases=GmuG1BasesMatch(G1);
             if (bases) { G2->Status=GmuG2Start(S,Params,Cc,T,G2); }
             else { G2->Reason=12; G2->Status=STATUS_INVALID_DEVICE_STATE; }
         }
@@ -7983,7 +8254,7 @@ struct GMU_BOOT_TRACES {
     GMU_BOOT_SETTING setup[RTL_NUMBER_OF(GmuBootSetup)];
     GMU_BOOT_RSCC_SETTING rscc[RTL_NUMBER_OF(GmuBootRscc)];
 };
-static VOID GmuBootTracesInit(GMU_BOOT_TRACES* p,BOOLEAN VoteGx,const ULONG* Disp,BOOLEAN W1)
+static VOID GmuBootTracesInit(GMU_BOOT_TRACES* p,BOOLEAN VoteGx,const ULONG* Disp,BOOLEAN W1,BOOLEAN W2b=FALSE)
 {
     RtlFillMemory(&p->gxReg,sizeof(p->gxReg),0xFF);
     p->gxReg.Attempted=0; p->gxReg.Reason=GX_REG_NOT_REACHED; p->gxReg.Count=0;
@@ -7997,7 +8268,7 @@ static VOID GmuBootTracesInit(GMU_BOOT_TRACES* p,BOOLEAN VoteGx,const ULONG* Dis
     GmuGxCfgTraceInit(&p->gxCfg);
     GmuGxStageETraceInit(&p->gxStageE);
     GmuGxStageFTraceInit(&p->gxStageF);
-    GmuG1TraceInit(&p->g1,W1);
+    GmuG1TraceInit(&p->g1,W1,W2b);
     GmuG2TraceInit(&p->g2);
     GmuG3TraceInit(&p->g3);
     GmuG3bTraceInit(&p->g3b);
@@ -8086,13 +8357,14 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
                      BOOLEAN GxOn, BOOLEAN GxReg, BOOLEAN ClearHalt, BOOLEAN Secvid, BOOLEAN AddrMode, BOOLEAN Hwcg,
                      BOOLEAN GxCfg, BOOLEAN StageE, BOOLEAN StageF, BOOLEAN G1, const UCHAR* Sqe, ULONG SqeLen,
                      BOOLEAN G2, BOOLEAN G3, BOOLEAN G3b, BOOLEAN G3c, BOOLEAN G4, BOOLEAN G5, BOOLEAN G5b,
-                     BOOLEAN Z1,const UCHAR* Zap,ULONG ZapLen,BOOLEAN S1,BOOLEAN R1,BOOLEAN D1,const ULONG* Disp,BOOLEAN V1,BOOLEAN A1,BOOLEAN T1,BOOLEAN W1,BOOLEAN M1,BOOLEAN Q1,BOOLEAN H1,BOOLEAN B1,BOOLEAN P1,BOOLEAN P2)
+                     BOOLEAN Z1,const UCHAR* Zap,ULONG ZapLen,BOOLEAN S1,BOOLEAN R1,BOOLEAN D1,const ULONG* Disp,BOOLEAN V1,BOOLEAN A1,BOOLEAN T1,BOOLEAN W1,BOOLEAN M1,BOOLEAN Q1,BOOLEAN H1,BOOLEAN B1,BOOLEAN P1,BOOLEAN P2,BOOLEAN W2b)
 {
     PAGED_CODE();
     if (KeepCx == NULL) { return EPI_GMU_E_PRECOND; }
     *KeepCx=FALSE;
     if (g_KeptGmu != NULL) { *KeepCx=TRUE; return EPI_GMU_E_TEARDOWN; }
     if (P2 && !P1) { return EPI_GMU_E_PRECOND; }
+    if (W2b && !P2) { return EPI_GMU_E_PRECOND; }
     if (P1 && !B1) { return EPI_GMU_E_PRECOND; }
     if (B1 && !H1) { return EPI_GMU_E_PRECOND; }
     if (H1 && !Q1) { return EPI_GMU_E_PRECOND; }
@@ -8128,7 +8400,7 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
     if (Cc == NULL || Text == NULL || TextCch==0) { return EPI_GMU_E_PRECOND; }
     GMU_BOOT_TRACES* p=static_cast<GMU_BOOT_TRACES*>(ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(GMU_BOOT_TRACES),EPI_GMU_TAG));
     if (p==NULL) { return EPI_GMU_E_NOMEM; }
-    GmuBootTracesInit(p,VoteGx,Disp,W1);
+    GmuBootTracesInit(p,VoteGx,Disp,W1,W2b);
     EpiSetDword(Diag,L"GpuGmuKeepCx",0);
     EpiSetDword(Diag,L"GpuGmuFaultStatus",static_cast<ULONG>(STATUS_NOT_FOUND));
     EpiSetDword(Diag,L"GpuGmuDisableStatus",static_cast<ULONG>(STATUS_NOT_FOUND));
@@ -8261,7 +8533,7 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
     if (!NT_SUCCESS(st)) { if (G1) { p->g1.MemoryStatus=st; } result=EPI_GMU_E_SMMU_MAP; goto cleanup; }
     if (G1)
     {
-        st=EpiSmmuConfigureGpuStreams(s->Smmu);
+        st=W2b ? EpiSmmuConfigureWddm(s->Smmu) : EpiSmmuConfigureGpuStreams(s->Smmu);
         if (!NT_SUCCESS(st)) { p->g1.MemoryStatus=st; result=EPI_GMU_E_SMMU_MAP; goto cleanup; }
     }
     for (ULONG i=0;i<s->Count;++i)
@@ -8623,6 +8895,11 @@ cleanup:
         st=EpiSmmuDestroy(s->Smmu);
         if (!NT_SUCCESS(st)) { result=EPI_GMU_E_TEARDOWN; goto keep; }
         s->Smmu=NULL;
+    }
+    if (W2b)
+    {
+        if (s->W2Pending) { EpiW2bComplete(&s->W2Job); s->W2Pending=FALSE; }
+        EpiW2bClose(); // only now can borrowed WDDM roots/data be released
     }
     for (ULONG i=0;i<s->Count;++i)
     { if (!s->Regions[i].External && s->Regions[i].Va!=NULL) { MmFreeContiguousMemorySpecifyCache(s->Regions[i].Va,s->Regions[i].Size,MmNonCached); } }

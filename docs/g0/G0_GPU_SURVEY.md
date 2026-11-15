@@ -7521,6 +7521,166 @@ W-2a の実装と結果（v123、trace version 15）：
   - VaWalkFail 1（VA 0xA10000、leaf が空）と PagingError 2。v116 以降、毎回少数出ているもので、W-2a で増えてはいない。
   - ScanMaxUs が 237669 だった（v122 は 8316）。1 回だけの遅れか、まだ分からない。
 
+W-2b の実装（v124 / 起動経路の修正 v125、trace version 16。実機は未試験）：
+
+- v124 には起動経路の欠落があった。probe は DOD モードでしか呼ばれず、`run_w1` / `run_etw` による切り替えで GPU session が停止するため、記載していた「再起動 → flags → run_etw -Um」では WDDM の要求を受け取れない。D-1 も過去の起動の registry metadata を使っていた。以下は v125 の経路・手順に修正したもの。
+- 有効化は WDDM の起動前に一度に設定する。Services\Epinephrine の `EpiWddmMode=2`（この driver load だけ WDDM）、`EpiWddmProfile=2`、Device Parameters の `EpiGpuProbe=0xBFFFFE80`、`EpiGpuProbe2=0x1FFF`（P-2 の全前提 + bit12 W-2b）。設定後に再起動するか、この設定を持つ driver を一度だけ load する。DOD で先に GPU session を起動してから WDDM に切り替える手順は使わない。従来の `Probe2=0xFFF` 以下では WDDM 用の GPU session を起動しない。DSDT v34 以降・Adreno SMMU の排他的所有・firmware / zap は従来と同じ前提。
+- v125 の StartDevice は、まず `DxgkCbAcquirePostDisplayOwnership` で今回の POST framebuffer を取得する。その 6 DWORD を `EpiGpuWddmProbe` に渡し、session の構造体にコピーする。WDDM 経路では registry の DispSnapshotStatus や昔の DispPhysLow に依存せず、この新しい値を D-1 の条件と照合する。実際の PA / geometry が合わない場合は条件を緩めず、GPU に触る前に失敗させる（GpuProbeStatus=10）。
+- WDDM 用の probe は mode 1/2、profile 2、上記の flags が完全に一致するときだけ許可する。P-2 self-test の画面復元、P-2 mailbox と W-2b mailbox の open が終わってから StartDevice に handover し、その後に VSync / WDDM worker を起動する。self-test 不一致・mailbox 不成立・session 作成失敗では、試験を要求した StartDevice 自体を失敗させる。停止時は GPU session を先に止め、borrow 中の要求を detach 後に完了 / cancel してから WDDM worker と root/data を解放する。WDDM worker の初期化失敗時にも GPU session を止める。
+- 旧構成は GMU stream 5 と GPU stream 0/1 が同じ CB0 を使う。そのまま TTBR0 を変えると GMU firmware と CP 自身の mapping が消えるため、W-2b の opt-in 時だけ、起動前に GMU stream 5 を CB1 に分ける。GPU は指定どおり CB0 のまま。両 bank の変更箇所を保存し、停止時に両方の TLB sync / 復元を行う。
+- CB0 の TCR は `0xA020201C`。TTBR0 は VA 36 bit（T0SZ=28）、TTBR1 は上位 4 GB（T1SZ=32）。どちらも 4 KB granule / outer shareable / NC walk。TG1 の 4 KB は `0b10`（TG0 の `0b00` と異なる）。MAIR0 は `0x44`、W-2a の AttrIndx=0 のまま。CB1 は従来の `0x802020` / boot root を使う。
+- TTBR1 に boot page table を保持し、`0xFFFFFFFF70000000`（SQE）、`0xFFFFFFFF70010000`（ring）、`0xFFFFFFFF70020000`（RPTR shadow）で参照できるようにする。v128 は CP を起動する前の G-1 からこの alias を使い、動作中に base を変えない（v127 までは idle 時に切り替えており、下記の実機 timeout を受けて修正）。WDDM が所有する page table への private mapping の追加はしない。
+- P-1/P-2 の GPU owner thread が、paging worker からの要求を処理する。ring に `CP_SMMU_TABLE_UPDATE`（opcode `0x53`、4 payload DWORD、CB0、ASID2）を置き、UCHE invalidate、IB の `CP_MEM_WRITE`、完了 event、boot TTBR0（ASID1）への復帰と invalidate / 完了 event を順に実行する。切り替え packet は TLB invalidate / sync も行う。同じ root の FLUSH_TLB でも packet を省かない。復帰後は TTBR0 / TTBR1 / TCR / MAIR の readback と idle を確かめる。v128 では CP base は高位 alias のまま保持する。
+- allocation の試験は `VIRTUAL_FILL` の後、その submission の root と書き込み可能な leaf を使う。先頭 DWORD の元の値を保存し、異なる値を GPU に書かせ、CPU が照合して元の値に戻す。read-only / Zero leaf は対象外。成功済みの root 世代では同じ試験を繰り返さない。`FLUSH_TLB` は DMA record に残し、paging の順番で root の切り替え / 復帰だけを実行する。
+- キャッシュは既存の cached mapping を維持し、明示的に受け渡す。descriptor 更新後に table 全体を `KeFlushIoBuffers` で clean し、Zero page も初期化後に clean する。検証先の data page は GPU に渡す前に clean、完了後に CPU 用に invalidate し、元の値を戻した後にも clean する。cached な VidMm page に NC の alias は作らない。この受け渡しは W-2b の検証用であり、将来の W-3/W-6 の全 allocation の同期は別途必要。
+- KMD API は `epi_wddm.hxx` の `EpiWddmQueryRoot`。QueueLock の下で、最後の SetRootPageTable の物理アドレス、世代番号、FLUSH_TLB の DDI 呼び出し回数と最後の root を返す。submission は context の root と世代を queue 時に保存する。API の snapshot 自体は page の lifetime を延長しないため、GPU owner への実際の受け渡しには、resident な root/data を保持している paging worker の要求を使う。
+- 要求中は paging worker が GPU の完了を待ち、paging fence を先に返さない。100 ms 以内に GPU が完了しなければ session を失敗させ、通常の reset / SMMU detach に進む。失敗した要求を解放するのは detach 後。teardown 自体が失敗して KeepCx になった場合は、WDDM root/data も保持して待ち続ける（この場合 StopDevice も完了しない）。参照中の page table を timeout だけで解放しないための制約。
+- trace：
+  - `GpuWddmMmu` は GPU 側の最後の `EPI_W2B_JOB`（64 byte）。Checks は 1=preflight、2=boot root / idle へ復帰、4=CB0/CB1 の fault ビットがなく FAR/FSYNR が前後で不変、global fault も発生していないこと（v127 で修正）。FSR の生の値は FORMAT を含むため、0 とは限らない。
+  - `WddmTrace` version 16 に `W2Attempts`、`W2Good`、`W2CacheCleans`、`W2Last`、`W2WritesGood`、`W2LastWrite`、`W2Disabled` を追加。CPU の値が一致した write は Checks bit3 も立つ（`W2LastWrite.Checks=0xF`）。TLB-only は Checks=7。後続の FLUSH_TLB が来ても `W2LastWrite` は残る。最初の失敗で W2Disabled=1 にして、この adapter での追加の検証要求を止める。
+- ホスト検証：`tools\smmu_test\build.cmd H`。実コードを使い、CB1 の保存 / 復元 / 失敗時の保持、CB1 TLB timeout、TG0/TG1、TTBR1、root の 512 byte alignment、36 bit VA、packet の parity と切り替え順序、ring の末尾をまたぐ投入、GPU timeout を確認。v125 では、fresh な display が stale registry より優先されること、fresh 側の不一致を古い値で隠さないこと、WDDM mode/profile/flags の制限、両 mailbox が開いてから handover すること、P-2 self-test 不一致 / FB region 不在では handover しないことも確認した。従来の SMMU / GMU / P-1 / P-2 テストも合格。ARM64 Release build と stack check も合格（v125 の最大 frame は EpiGpuProbeRun の 1904 byte）。build script の hash 出力は bare PowerShell でも動くように .NET SHA256 にした。
+- 実機の合格条件：上記の設定を WDDM の driver load 前に入れ、起動後は driver の交換・disable/enable・モード変更を行わず ETW と probe / trace だけを取得する。従来の `run_etw -Um` が driver の交換や restart を行う場合はそのまま使わない。`GpuD1DisplaySource=1`、`GpuD1Precondition=0`、`GpuWddmRequested=1`、`GpuWddmStartStatus=0`、`GpuWddmReady=1`、`GpuSessionState=1` をまず確認する（Ready は起動時の handover 成功であり、現在の生存は SessionState / heartbeat も見る）。その後 `W2WritesGood>0`、`W2Attempts=W2Good`、`W2Disabled=0`、`W2LastWrite.Status=0`、Checks=0xF、fault ビットがなく FAR/FSYNR が前後で不変であること、後続の heartbeat / Present が継続し、停止時に SMMU の両 bank が復元され KeepCx=0 になること。PtBad / PtPaBad / WalkBadDesc が増えないことも確認する。各版の PC ビルドは未署名で、ホスト検証だけでは実機成功とはしない。
+- ハードウェアの事実に使用した資料（コードは取り込んでいない）：[Linux a6xx_gpu.c の table switch](https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/gpu/drm/msm/adreno/a6xx_gpu.c)、[freedreno PM4 の packet format](https://chromium.googlesource.com/chromiumos/third_party/mesa/+/refs/heads/stabilize-13982.70.B-chromeos-amd/src/freedreno/registers/adreno/adreno_pm4.xml)、[CP_SMMU_TABLE_UPDATE の TLB invalidate に関する説明](https://lkml.iu.edu/2208.2/07571.html)。
+
+v126：停止位置の保持と、0x1A30 から handover までの breadcrumb（実機未試験）：
+
+- probe の flags が両方 0 の起動では、`EpiGpuProbeStep` / `GpuSessionStep` と LastStep を書き換えない。通常の probe 終了時は、実際の step を Device Parameters の `EpiGpuProbeLastStep` / `GpuSessionLastStep` に保存して flush してから `EpiGpuProbeStep=0xFFFF` を書く。既に 0xFFFF または未記録の場合は LastStep を上書きしない。保存 / flush に失敗した場合も、実際の step を 0xFFFF に置き換えない。
+- W-2b の起動中は、self-test / mailbox open も `EpiGpuProbeStep` に記録する。handover を signal した後の 0x2247 まで probe 側に残し、その後 `GpuSessionStep=0x2248` に切り替える。停止・再起動後は、まず両方の現在の step を読み、probe step が 0xFFFF なら LastStep も読む。
+- 追加 / 既存の主な step（いずれも Device Parameters に保存・flush）：
+
+| step（16 進） | 意味 |
+| --- | --- |
+| 1A30 → 1A45 → 1A46 | V-1 trace の保存開始 → 保存・flush 完了、5 秒 hold の直前 → hold 完了 |
+| 1A31 / 1A38〜1A3C | V-1 の画面復元開始 / 256 KB ごとの復元位置（計 5 区間） |
+| 1A32 / 1A40〜1A44 | 復元結果の照合開始 / 256 KB ごとの照合位置 |
+| 1A33 / 1A34 / 1A35 / 1A36 | 復元・照合完了 / framebuffer unmap 完了 / backup free 完了 / GX map 解放完了 |
+| 1B33〜1B35、1C33〜1C35、1D33〜1D35、1E33〜1E35、1F33〜1F35、2033〜2035、2133〜2135 | A-1〜B-1 の各段の復元・照合完了 / framebuffer unmap 完了 / backup free 完了 |
+| 2240 / 2241 | P-2 self-test の呼び出し前 / cleanup を含めて戻った後 |
+| 2306 / 2307 / 2308 / 2309 | P-2 の CPU による画面復元開始 / 復元完了 / framebuffer unmap 完了 / self-test のメモリ解放完了 |
+| 2242 / 2243 | P-2 mailbox open の前 / 後 |
+| 2244 / 2245 | W-2b mailbox open の前 / 後 |
+| 2246 / 2247 / 2248 | handover signal の前 / 後 / session 用の key に切り替えた後 |
+
+- 復元・unmap・free の途中で breadcrumb の保存に失敗しても、必要な画面復元と解放は続ける。handover 前の保存失敗では handover を行わない。ホスト検証には新しい step の順序 / key の確認と保存失敗の注入を追加した。
+
+v127：FSR の FORMAT と、保持された FAR / FSYNR の扱いを修正（実機未試験）：
+
+- v126 までの W-2b は CB0 の FSR/FAR と CB1 の FSR/FAR を 0 と比べていた。しかし、この GPU で従来から観測されている FSR=0x400 は FORMAT[10:9] だけで、fault ではない。FAR=0x0001F634EFE73FD7 / FSYNR0=0x000F001B も fault がなければ古い値を保持し得る。この値を読んだだけで preflight が失敗する判定は誤りだった。
+- `EPI_SMMU_FSR_FAULT_MASK=0xC00001FE`（MULTI / SS と bit[8:1] の fault indicators）で判定する。FORMAT[10:9] はこの mask に入れない。CB0 / CB1 とも送信前に fault ビットがあれば拒否し、送信後にも同じ判定を行う。FAR の上下 word と FSYNR0 は 0 を要求せず、送信前後の snapshot が同じかを確かめる。global も sGFSR が 0 であることと syndrome の前後一致を分けて判定する。fault の clear / acknowledge 書き込みは追加しない。
+- `EpiSmmuVerifyWddmBoot` は TTBR0 / TCR / MAIR の検査を維持し、CB1 は FSR の fault ビットだけを見る。CB1 の FAR / FSYNR の前後比較は、W-2b の bank ごとの snapshot で行う。`EpiSmmuQueryBankFault` で CB0 または W-2b の CB1 を読み、FSR と FAR 上下 / FSYNR0 を再読して、変化中の snapshot を受け入れない。
+- ジョブの FSR/FAR/FSYNR と RPTR/WPTR は送信前から記録する。そのため、fault の preflight で拒否された場合でも、0 の初期値だけにはならない。送信後の fault snapshot も、エラーで戻る前に可能な範囲で採取する。
+- `GpuWddmMmuFault`（REG_BINARY、version 1、120 byte）を追加。送信前の両 bank と global の生の値を保存・flush してから WPTR を publish し、送信後にも更新する。既存の 64 byte のジョブと WddmTrace version 16 の layout は変えない。保存に失敗した場合は成功扱いにせず、送信前なら ring に投入しない。
+
+| byte offset | 内容 |
+| --- | --- |
+| 0 / 4 | Version=1 / Bytes=120 |
+| 8 / 12 | BeforeValid / AfterValid。bit0=CB0、bit1=CB1、bit2=global。全採取成功なら 7 |
+| 16 / 32 | 送信前の CB0 / CB1。各 16 byte は FSR、FAR low、FAR high、FSYNR0 の順 |
+| 48 / 64 | 送信後の CB0 / CB1。同じ 16 byte の並び |
+| 80 / 96 | global の送信前 / 後。各 16 byte は sGFSR、sGFSYNR0/1/2 |
+| 112 / 116 | BeforeStatus / AfterStatus（読み取りの NTSTATUS）。未実施は STATUS_NOT_FOUND |
+
+- ホスト検証：FORMAT=0 / 0x200 / 0x400 / 0x600 と、古い非ゼロ FAR / FSYNR を両 bank に与えた正常系を確認。bit[8:1] / 30 / 31 の各 fault を、両 bank・送信前 / 後に注入すると失敗すること、FAR low / high / FSYNR の変化も失敗すること、送信前診断が保存されること、診断保存失敗を成功扱いにしないことを確認した。SMMU / GMU の既存テスト、ARM64 Release build、stack check も合格。
+- FSR の各 bit の定義は [Linux arm-smmu.h](https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/iommu/arm/arm-smmu/arm-smmu.h) をハードウェアの事実として確認した。コードの取り込みは行っていない。
+
+v127 の実機結果（2026-11-15）：preflight は通過、CP が ring 先頭付近で停止して timeout：
+
+- 手順：PC で署名し、v127（DriverVer 20.0.2.127）を DOD のまま配置した。電話を再起動（10:08:18 起動）。§9.21.95 の設定（Services\Epinephrine の `EpiWddmMode=2`、`EpiWddmProfile=2`、Device Parameters の `EpiGpuProbe=0xBFFFFE80`、`EpiGpuProbe2=0x1FFF`）を入れてから、`pnputil /restart-device` を 1 回だけ実行した（4 秒）。ETW（EpiDxg → `C:\Epinephrine\dxg.etl`）は restart の前に開始した。
+- step の推移：`EpiGpuProbeStep` は 1A45 → 1B46 → 1B30 → 1D19 → 1E30 → 1F30 → 2030 → FFFF。約 40 秒で WDDM の handover まで進んだ。`EpiGpuProbeLastStep=0x3FF` / `GpuSessionLastStep=0x22FF` は v126 の試験と同じ値のままで、今回の終了 step は残っていない（v126 の LastStep の保存条件と合わない可能性があり、要確認）。
+- 起動：`GpuWddmRequested=1`、`GpuWddmReady=1`、`GpuWddmStartStatus=0`、`WddmMode=2`。
+- 最初の W-2b ジョブ（`GpuWddmMmu` と `WddmTrace` v16 の `W2Last` が一致）：
+
+| 項目 | 値 |
+| --- | --- |
+| RootPa / Generation | 0x1B60DC000 / 0 |
+| GpuVa | 0（FLUSH_TLB による TLB-only ジョブ） |
+| Pattern | 0x57324231 |
+| Status | **0xC00000B5**（STATUS_IO_TIMEOUT。`GmuW2Run` の 100 ms 待ち、`Cp.Reason=16`） |
+| Checks | **1**（preflight は通過。bit1 の boot root への復帰は未到達） |
+| FSR / FAR / FSYNR0 | 0x400 / 0x0001F634_E7EF7FD7 / 0x000F001B（CB0 の古い値。fault ビットなし） |
+| Rptr / Wptr | **1** / **1447** |
+
+- `GpuWddmMmuFault`（version 1、120 byte）：BeforeValid=7、AfterValid=7、BeforeStatus=0、AfterStatus=0。
+  - CB0 は送信前・送信後とも FSR 0x400、FAR 0x0001F634_E7EF7FD7、FSYNR0 0x000F001B。
+  - CB1 は送信前・送信後とも FSR 0x400、FAR 0x0001EDB2_6EEFF17F、FSYNR0 0x000F097D。
+  - global（sGFSR / sGFSYNR0/1/2）は送信前・送信後とも 0。
+  - どちらの bank にも fault ビットはなく、FAR / FSYNR も前後で変化していない。SMMU では fault が起きていない。
+- `WddmTrace` v16：`W2Attempts=1`、`W2Good=0`、`W2CacheCleans=191`、`W2WritesGood=0`（`W2LastWrite` は空）、`W2Disabled=1`。
+- session：`GpuSessionState=2`（停止）、`GpuGmuNtStatus=0xC00000B5`、`GpuGmuStatus=0xF`、`GpuGmuKeepCx=0`。停止時の SMMU 復元は KeepCx に進まなかった。
+- システム：WDDM は CPU 経路で動き続けた。dwm と LogonUI は生存し、再起動していない。新しい minidump もない（最新は v126 前の `111526-9171-01.dmp`）。session 停止の直後に WinRM が一度だけ接続に失敗したが、10 秒以内に戻った。
+
+解析：
+
+- ジョブの位置：packet は 30 DWORD（`epi_gmu.cxx:7545-7553`）。Wptr=1447 は `target=(pos+30)%4096` なので pos=1417 = 1363+9×6+W2Extra(0)。preflight（`epi_gmu.cxx:7529`）は Rptr / shadow / Wptr がすべて 1417 で、idle であることを確認してから通過している。
+- `J->Rptr` は `GmuP1Live` が読む CP_RB_RPTR（CP page の `cp+6`）の値。送信後には 1417〜1447 のどこかになるはずなのに、**1** になった。CP は ring の今回の packet を処理しておらず、ring の先頭（offset 0）から 1 DWORD だけ進んだ位置にいる。完了マーカー（`0x7FC0` の `*done`）も 2 にならなかった（1 にもなっていない可能性が高いが、値は記録されていない）。
+- preflight の通過から WPTR の書き込み（`epi_gmu.cxx:7564`）までの間に CP の状態を変えているのは、`GmuW2Bases(X,0xFFFFFFFF)`（`epi_gmu.cxx:7452`、呼び出しは `:7561`）だけである。これは CP が動作中（idle だが SQE は走っている）の状態で、CP page の次の 3 レジスタの上位 word を書き換える。
+  - `0x31`：CP_SQE_INSTR_BASE_HI
+  - `1`：CP_RB_BASE_HI
+  - `5`：CP_RB_RPTR_ADDR_HI
+- 初期化時にこれらを書いているのは G-1 の `GmuG1Registers`（`epi_gmu.cxx:1441`、`{0x830,0x831,0x800,0x801,0x802,0x804,0x805}` を CP 起動前に書く）だけである。P-1 / P-2 / W-1 などの既存の段は、CP の動作中に base を変えたことがない。
+- SMMU 側の TTBR1 の設定（`epi_smmu.cxx:474-480`）：CB0 は TCR2 `0x38011`（PASize 36 bit、AS=16 bit ASID、SEP=7 = UPSTREAM）、TCR `0xA020201C`、TTBR0 と TTBR1 はどちらも boot root（ASID1）、MAIR0 `0x44`。TTBR1 の範囲（T1SZ=32 なので上位 4 GB）には、`0xFFFFFFFF70000000` / `0xFFFFFFFF70010000` / `0xFFFFFFFF70020000` が入る。alias の page walk で失敗したなら、CB0 に translation fault が残るはずである（CFRE=1、`epi_smmu.cxx:504-507`）。しかし fault ビットは 0 だった。
+
+仮説（いずれも [I]、実機で確認していない）：
+
+- A（本命）：CP の動作中に CP_RB_BASE（上位 word）を書くと、CP が ring を再初期化し、RPTR が 0 に戻る。その後、CP は ring 先頭の古い内容（G-1 / P-1 の初期 packet）を 1 DWORD 読んだところで止まった。Rptr=1 と、今回の packet が実行されていないことの両方を説明できる。Linux の a6xx でも、`CP_RB_BASE` / `CP_RB_RPTR_ADDR` / `CP_SQE_INSTR_BASE` は `a6xx_hw_init` の中で CP を起動する前にだけ書かれていて、動作中に書き換える経路はない（[Linux a6xx_gpu.c](https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/gpu/drm/msm/adreno/a6xx_gpu.c) の hw_init / cp_init。コードは取り込んでいない）。
+- B：SQE_INSTR_BASE の上位 word を動作中に書き換えたことで、SQE の命令取り込み（jump table / overlay の再読込）が壊れた。A と同時に起きていても不思議ではない。
+- C（可能性は低い）：TTBR1 の alias を経由した CP の fetch が届いていない。ただし SMMU fault は 0 で、TCR2.SEP=UPSTREAM と上位 49 bit の扱い（`GmuW2Bases` の readback mask `0x1FFFF`）も矛盾しない。A / B を除いたあとで確認すればよい。
+
+次の版への提案（GMU / CP の実装はユーザー担当。ここでは仕様だけを書く）：
+
+1. CP の動作中に base を切り替えるのをやめる。W-2b を opt-in したときは、G-1（`GmuG1Registers`）で CP を起動する前に、SQE / RB / RPTR_ADDR の上位 word を最初から `0xFFFFFFFF`（TTBR1 alias）にする。TTBR1 に boot table を入れるのは SMMU の設定（`EpiSmmuConfigureWddm`、`epi_gmu.cxx` の `W2b ? EpiSmmuConfigureWddm(...)` の箇所）なので、G-1 より前に TTBR1 が有効になっている順序かどうかを確認する。
+   - こうすると、`GmuW2Run` の前後にある `GmuW2Bases(X,hi)` / `GmuW2Bases(X,0)` は不要になる。TTBR0 を WDDM root に切り替えても、CP 自身の mapping（TTBR1）は変わらない。
+   - IB（`0x70017E00`）と完了マーカー（`0x70017FC0`）は、すでに packet の中で上位 `0xFFFFFFFF` を使っているので、そのままでよい。
+   - 既存段（P-1 / P-2 / W-1 など）の packet の中にある低位 IOVA（`0x7001xxxx` で上位 0）は、TTBR0 が boot root の間は従来どおり動く。TTBR0 を切り替えている間に低位 IOVA を参照する packet がないことだけを確かめればよい。
+2. A を直接確かめるための診断（1 の前に入れても、1 と同時でもよい）：`GmuW2Bases(X,hi)` の直後、WPTR を書く前に、CP_RB_RPTR（`cp+6`）・RPTR shadow・CP_SQE の状態を 1 回読んでジョブに記録する。この時点で RPTR が 0 または 1 になっていれば、base の書き換え自体が原因（A）だと確定する。TTBR0 を切り替えない形（packet を `CP_NOP` だけにする）で `GmuW2Bases(hi)` → WPTR を試すと、B / C と分けられる。
+3. 失敗時に残す値：timeout のときにも `*done`（`0x7FC0`）、CP_RB_RPTR、shadow、`CP_IB1_REM_SIZE`（`cp+0x12A`）、RBBM_STATUS（`gpu+0x210`）を `GpuWddmMmuFault` かジョブの trace に残す。今回は Rptr / Wptr しか分からなかった。
+4. LastStep：今回の probe 終了で `EpiGpuProbeLastStep` / `GpuSessionLastStep` が更新されなかった理由を確認する（v126 の「既に 0xFFFF または未記録なら上書きしない」の条件に、今回の経路が当てはまっていないか）。
+
+実機の状態：電話は WDDM mode（session 停止、W-2b 無効化済み）のまま。次の試験の前に再起動する（GX を使う試験の前は毎回再起動する規則）。PC 側の取得物は scratchpad の `WddmTrace_v127a.bin`、`mmu_v127a.bin`、`mmufault_v127a.bin`、`session_v127a.bin`、`steps_v127.txt`。
+
+v128：CP の base を G-1 から固定し、timeout の診断を追加（実機未試験）：
+
+- v127 の RPTR=1 の原因は、まだ A / B / C のどれかと確定していない。まず動作中の base 書き換えを除く。W-2b のときだけ `GmuG1TraceInit` が SQE / RB / RPTR_ADDR の上位 word をすべて 0xFFFFFFFF にする。`GmuG1Registers` が CP 起動前にこれを書き、低位は従来の 0x70000000 / 0x70010000 / 0x70020000 のまま。W-2b 以外は上位 0 のまま。
+- 起動順は `EpiSmmuEnable` → CM3 起動 / HFI / GX 設定 → G-1 (`GmuG1Registers`) → G-2 (`GmuG2Start` の SQE 起動 / ME_INIT)。従って G-1 より先に TTBR1 が有効になっている。さらに高位 base を書く G-1 の直前に `EpiSmmuVerifyWddmBoot` で TCR / MAIR / TTBR0 / TTBR1 を確かめる。readback の比較は高位 register の実装 VA bit（0x1FFFF）で行い、予約 bit の RAZ を許容する。
+- `GmuW2Bases` とその往復呼び出しを削除した。W-2b ジョブの preflight では base の高位を読むだけにし、高位 alias で起動されていなければ投入しない。完了後も base は変えない。TTBR0 を切り替えている間の IB と完了マーカーは従来どおり高位 alias。既存の G-2〜P-2 は TTBR0=boot root の間に実行し、その途中の低位 IOVA は boot mapping で参照できる。
+- この版では、動作中の base 書き換えを再現する診断や CP_NOP 専用の実機モードは追加していない。高位 base で G-2〜P-2 が通るかを最初に見る。v128 の WDDM handover が成立すれば、W-2b の root 切り替えより前に、その base で SQE / ring / shadow と P-2 self-test が動いたことになる。A と B の個別の確定は別の試験が必要。
+- `GpuWddmMmuCp`（REG_BINARY、version 1、96 byte）を追加。WPTR を publish する直前と、待ちが終わった直後（timeout を含む）に採取・保存する。`GpuWddmMmu`（64 byte）、`GpuWddmMmuFault`（120 byte）、WddmTrace v16 の layout は維持する。
+
+| byte offset | 内容 |
+| --- | --- |
+| 0 / 4 | Version=1 / Bytes=96 |
+| 8 / 12 | BeforeValid / AfterValid。bit0=RAM の done と最後に採取した RPTR/WPTR/shadow、bit1=live MMIO。全採取なら 3 |
+| 16 / 56 | 送信前 / 後の状態。各 40 byte、以下の 10 DWORD |
+| 状態内 +0 / +4 / +8 | RPTR / WPTR / RPTR shadow |
+| 状態内 +12 / +16 / +20 | CP_IB1_REM_SIZE (cp+0x12A) / RBBM_STATUS (gpu+0x210) / done (ring+0x7FC0) |
+| 状態内 +24 | CP_SQE_CNTL (cp+8) |
+| 状態内 +28 / +32 / +36 | SQE_BASE_HI / RB_BASE_HI / RPTR_ADDR_HI |
+
+- Reason18（RPTR 範囲外）のときや GX が live でないときは、追加の GX read をせず bit1 を立てない。その場合、未採取の MMIO 値は 0xFFFFFFFF。timeout でも安全に読める場合は上記の値を保存する。
+- LastStep のコードを確認した。`EpiGpuCxTest` は終わりに必ず `EpiGpuStep(...,0x3FF)` を書き、`GmuP1Final` は session 終了時に `GmuStep(...,0x22FF)` を書く。その後に LastStep に退避して 0xFFFF を書くので、v126 と v127 がともに teardown して終了した場合、LastStep が 0x3FF / 0x22FF になるのはコードと整合する。同じ数値だけでは、今回保存されなかったとは断定できない。
+- v128 は LastStep の保存時に `EpiGpuProbeLastStepCount`（DWORD、終了処理ごとに +1）と `EpiGpuProbeLastStepTime`（QWORD、KeQueryInterruptTime の起動後 100 ns 単位）を保存・flush する。これで同じ LastStep が再度保存されたことを見分けられる。未 armed の起動ではこれらも変更しない。保存に失敗したときは従来と同じく 0xFFFF を書かない。
+- ホスト検証：W-2b の G-1 の高位 base / TTBR1 検証、予約 bit を落とした readback、実行中の base write を禁止する peer、正常完了と timeout 時の状態採取を確認した。LastStep は 0x3FF / 0x22FF が続けて保存されても count / time が更新され、保存失敗時は現在の step が保持されることを実コード抽出テストで確認した。SMMU / GMU テスト、ARM64 Release build、stack check も合格。電話への配置・署名・v128 の実機試験は行っていない。
+
+v128 の実機結果（2026-11-15）：W-2b 成功（GPU による WDDM allocation への書き込みと CPU 照合が通った）：
+
+- 手順は v127 と同じ。v128（DriverVer 20.0.2.128）を配置し、再起動（10:32:11 起動）してから設定を入れ、`pnputil /restart-device` を 1 回実行した。
+- step：1B08 → 1B4C → 1C30 → 1E30 → 1F43 → 2043 → `EpiGpuProbeStep=0x2247`、`GpuSessionStep=0x2400`。高位 alias の base で G-2〜P-2 が通り、handover が成立した。
+- 起動：`GpuWddmReady=1`、`GpuWddmStartStatus=0`、`GpuSessionState=1`（試験中ずっと生存）、`WddmMode=2`。dwm / LogonUI は生存し、新しい minidump もない。
+- `WddmTrace` v16：`W2Attempts=45`、`W2Good=45`、`W2CacheCleans=173`、**`W2WritesGood=1`**、`W2Disabled=0`。
+  - `W2LastWrite`：root 0x17A99D000 / gen 1、**GpuVa 0x210000**、Pattern 0x57324231、Status 0、**Checks 0xF**、Rptr / Wptr 1591。
+  - `W2Last`（= `GpuWddmMmu`、最後の TLB-only）：root 0x17A99D000 / gen 1、GpuVa 0、Status 0、Checks 7、Rptr / Wptr 3343。
+- `GpuWddmMmuFault`：Before / AfterValid とも 7、両方の Status が 0。CB0 は FSR 0x400 / FAR 0x0001F634_EFE77FD7 / FSYNR0 0x000F001B、CB1 は FSR 0x400 / FAR 0x0001E5F2_6AEF757F / FSYNR0 0x0006097D で、どちらも前後で変化なし。global は 0。
+- `GpuWddmMmuCp`（最後のジョブ）：Before / AfterValid とも 3。
+  - 送信前：RPTR / WPTR / shadow 0xCF1、IB1_REM 0、RBBM_STATUS 1、done 0、SQE_CNTL 1。
+  - 送信後：RPTR / WPTR / shadow 0xD0F（+30 DWORD）、IB1_REM 0、RBBM_STATUS 1、**done 2**、SQE_CNTL 1。
+  - SQE / RB / RPTR_ADDR の上位 word は、前後とも 0x1FFFF（0xFFFFFFFF の実装 bit）。
+- 結論：CP の base を最初から TTBR1 alias に置けば、CP_SMMU_TABLE_UPDATE による TTBR0 の WDDM root への切り替え、IB からの CP_MEM_WRITE、boot root への復帰が通る。v127 の RPTR=1 は、動作中の base 書き換えが原因だった可能性が高い（A と B のどちらかは未確定）。
+- 停止前の WddmTrace（v16）：PtBad 0、PtPaBad 0、WalkBadDesc 0、PtUpdates 200 / PtEntries 61539、FLUSH_TLB 46 / TlbFlushes 46、SubmitCommandVirtual 53（LastSubmit / LastDoneFence 53）、Flips 10、PresentFlip 7、VsyncNotifies 4983。従来から出ている VaWalkFail 3（最後は VA 0x210000 の level 0）と PagingError 6 は残っている。ETW は `dxg_v128a.etl`（37 MB）として回収済みで、まだ解析していない。
+- 停止の確認：probe の flags が 0、`EpiWddmMode` が 0 に戻っていることを確かめてから、`pnputil /restart-device` を 1 回実行した（3 秒）。DOD で起動し直し（`WddmMode=0`）、GX を使う起動は行っていない。
+  - `GpuSessionState=2`、`GpuGmuKeepCx=0`、`GpuGmuNtStatus=0`、`GpuGmuStatus=0`、`GpuGmuDisableStatus=0`、`GpuGmuFaultStatus=0`、RSCC / GBIF / clock の各 RestoreStatus はすべて 0、`GpuSmmuBadWrite` は空。teardown と SMMU の復元は KeepCx に進まずに完了した。
+  - `EpiGpuProbeLastStep=0x3FF`、`EpiGpuProbeLastStepCount=1`、`EpiGpuProbeLastStepTime=5645145699`（起動後 564.5 秒で、restart の時刻と合う）、`GpuSessionLastStep=0x22FF`。v128 の count / time で、終了処理が今回実際に保存したことを確認できた。
+  - restart 後も dwm / LogonUI は生存し、新しい minidump はない。`ProbeStatus` / `GpuProbeStatus` は 1 だった（DOD で probe が armed されていない起動の値と見ている [I]）。
+- 未確認：ETW の解析、VaWalkFail / PagingError の残りの原因。取得物は scratchpad の `Mmu_v128a.bin`、`Fault_v128a.bin`、`Cp_v128a.bin`、`Trace_v128a.bin`、`steps_v128.txt`。
 
 ## 参照
 

@@ -41,5 +41,14 @@ if ($code -ne 0) { throw "build failed ($code), see $log" }
     -ImagePath (Join-Path $out 'Epinephrine.sys') -EwdkRoot $ewdk -LogPath $log
 $stackCode = $LASTEXITCODE
 if ($stackCode -ne 0) { throw "stack check failed ($stackCode), see $log; do not sign this build" }
-Get-ChildItem $out -Recurse -File | Where-Object Extension -in '.sys', '.inf', '.cat', '.pdb' |
-  ForEach-Object { "$($_.FullName.Substring($out.Length + 1))  $((Get-FileHash $_.FullName).Hash)" } | Tee-Object -FilePath $log -Append
+# The sandbox's bare Windows PowerShell host may not load Get-FileHash.
+$buildSha = [System.Security.Cryptography.SHA256]::Create()
+try {
+  Get-ChildItem $out -Recurse -File | Where-Object Extension -in '.sys', '.inf', '.cat', '.pdb' |
+    ForEach-Object {
+      $buildStream = [System.IO.File]::OpenRead($_.FullName)
+      try { $buildHash = [BitConverter]::ToString($buildSha.ComputeHash($buildStream)).Replace('-', '') }
+      finally { $buildStream.Dispose() }
+      "$($_.FullName.Substring($out.Length + 1))  $buildHash"
+    } | Tee-Object -FilePath $log -Append
+} finally { $buildSha.Dispose() }
