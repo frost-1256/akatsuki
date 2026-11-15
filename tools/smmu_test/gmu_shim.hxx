@@ -403,6 +403,10 @@ static ULONG p1StopAfter=0xFFFFFFFF,p1Waits=0,p1Handovers=0,p1Cause=0,p1Beats=0;
 static ULONG p1NoFenceBeat=0xFFFFFFFF,p1BadSlotBeat=0xFFFFFFFF,p1ErrorBeat=0xFFFFFFFF,p1BackwardsBeat=0xFFFFFFFF,p1BadFenceBeat=0xFFFFFFFF;
 static ULONGLONG p1StopTime=0,p1ReturnTime=0;
 static std::vector<ULONG> p1Writes;
+static ULONG p1ExtraWords=0;
+static bool w3Active=false,w3Hang=false,w3WrongFence=false;
+static volatile ULONG* w3Fence=nullptr;
+static ULONG w3Pubs=0;
 // W-2b transport peer: decode the actual ring and IB, checking parity, roots,
 // address-space selection, switch-back order and high aliases independently.
 static bool w2Active=false,w2Hang=false;
@@ -573,6 +577,20 @@ inline void GmuMmioWrite(volatile ULONG* p,ULONG v) {
     }
     ++gmuWrites;
     assert(p!=GmuCfgReg(0x38)); // MASK is never written, including in G-3c
+    if(w3Active && (p==GmuCfgReg(0x831) || p==GmuCfgReg(0x801) || p==GmuCfgReg(0x805))) { assert(false); }
+    if(w3Active && p==GmuCfgReg(0x807) && g2Ring[*GmuCfgReg(0x806)]==0x70460004) {
+        const ULONG pos=*GmuCfgReg(0x806),count=(v+4096-pos)%4096;
+        assert(count==5 && g2Ring[(pos+1)%4096]==4 && g2Ring[(pos+2)%4096]==0x70300000 &&
+            g2Ring[(pos+3)%4096]==0xFFFFFFFF && w3Fence);
+        assert((*GmuCfgReg(0x801)&0x1FFFF)==0x1FFFF);
+        ++w3Pubs; *p=v; gPages[2][0x313]=0;
+        if(!w3Hang) {
+            *w3Fence=g2Ring[(pos+4)%4096]^(w3WrongFence ? 0x100UL : 0UL);
+            *g2Shadow=v; *GmuCfgReg(0x806)=v; *GmuCfgReg(0x92A)=0; *GmuCfgReg(0x210)=1;
+            p1ExtraWords+=5;
+        }
+        return;
+    }
     // v128: any CP base write after startup is a regression, even while idle.
     if(w2Active && (p==GmuCfgReg(0x831) || p==GmuCfgReg(0x801) || p==GmuCfgReg(0x805))) { assert(false); }
     if(w2Active && p==GmuCfgReg(0x807)) {
@@ -588,7 +606,7 @@ inline void GmuMmioWrite(volatile ULONG* p,ULONG v) {
         return;
     }
     if(p==GmuCfgReg(0x807) && allowP1Writes && p1Active) {
-        const ULONG n=p1Beats,pos=1363+9*n,target=(pos+9)%4096;
+        const ULONG n=p1Beats,pos=1363+9*n+p1ExtraWords,target=(pos+9)%4096;
         assert(h1Heap && v==target && *GmuCfgReg(0x802)==0x20B && *GmuCfgReg(0x38)==0);
         p1Writes.push_back(v); g2Writes.push_back({0x807,v});
         *p=v; gPages[2][0x313]=0;

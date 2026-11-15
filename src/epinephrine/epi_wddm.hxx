@@ -6,10 +6,11 @@
 // text in LICENSE-ROS-MIT.txt).
 // The VC4 hardware parts, WPP tracing and power components were removed; the rest was adapted to Epinephrine.
 //
-// GPU access is confined to opt-in W-2b jobs on the GPU owner thread. The render engine is emulated on the CPU
+// GPU access is confined to opt-in W-2b / W-3a jobs on the GPU owner thread. The render engine is emulated on the CPU
 // and a flip copies the primary from the video memory segment to the UEFI framebuffer (CPU scanout).
 #pragma once
 #include "epi_w2b.hxx"
+#include "epi_w3.hxx"
 // Include after BDD.hxx.
 
 // Segments (same layout as ROS): 1 = aperture (DMA and paging buffers), 2 = video memory (physically contiguous
@@ -196,7 +197,19 @@ typedef struct _EPI_WDDM_TRACE
     ULONG W2WritesGood;
     EPI_W2B_JOB W2LastWrite; // retained when later TLB-only jobs overwrite W2Last
     ULONG W2Disabled; // first failed transaction disables further W-2b jobs on this adapter
+    // Version 17 (section 9.21.96 W-3a): fences completed by the CP after the CPU did the work.
+    ULONG W3Jobs, W3Good;        // jobs published / completed with the expected fence value
+    ULONG W3Fallback;            // fences notified by the CPU engine after the mailbox was first opened
+    ULONG W3Disabled;            // first failed or timed out job: CPU engine for the rest of this adapter
+    ULONG W3SumUs, W3MaxUs;      // worker: publish to completion event
+    ULONG W3GpuSumUs, W3GpuMaxUs; // owner: GpuUs
+    ULONG W3Reserved;            // 0; keeps W3Last 8-byte aligned
+    EPI_W3_JOB W3Last;
+    EPI_W3_JOB W3LastBad;        // first failed job, retained
 } EPI_WDDM_TRACE;
+// No implicit padding in the version 17 tail (tools/decw1.py reads it by position).
+static_assert(FIELD_OFFSET(EPI_WDDM_TRACE, W3Last) == FIELD_OFFSET(EPI_WDDM_TRACE, W2Disabled) + 40, "WddmTrace v17 layout");
+static_assert(sizeof(EPI_WDDM_TRACE) == FIELD_OFFSET(EPI_WDDM_TRACE, W3LastBad) + sizeof(EPI_W3_JOB), "WddmTrace v17 size");
 
 typedef struct _EPI_WDDM EPI_WDDM;
 struct EPI_WDDM_ROOT_STATE {

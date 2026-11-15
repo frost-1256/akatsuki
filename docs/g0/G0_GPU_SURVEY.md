@@ -7682,6 +7682,112 @@ v128 の実機結果（2026-11-15）：W-2b 成功（GPU による WDDM allocati
   - restart 後も dwm / LogonUI は生存し、新しい minidump はない。`ProbeStatus` / `GpuProbeStatus` は 1 だった（DOD で probe が armed されていない起動の値と見ている [I]）。
 - 未確認：ETW の解析、VaWalkFail / PagingError の残りの原因。取得物は scratchpad の `Mmu_v128a.bin`、`Fault_v128a.bin`、`Cp_v128a.bin`、`Trace_v128a.bin`、`steps_v128.txt`。
 
+#### 9.21.96 W-3 の分け方と W-3a の仕様：WDDM の fence を CP で完了させる（仕様のみ、未実装）
+
+**W-3 の分け方：** W-2 では、page table の形式（W-2a）と、CP が TTBR0 を WDDM の root に切り替えて書き込めること（W-2b、v128）を確かめた。しかし、WDDM の DMA の完了は今も CPU engine（`EpiWddmRunQueue`、`epi_wddm.cxx:826`）がその場で通知している。W-3 では、この完了を本物の CP に置き換える。paging の fill / copy（W-2 の残り）も同じ投入の経路に乗るので、W-3 の中に入れる。
+
+| 段 | 内容 | 担当 |
+|---|---|---|
+| W-3a | WDDM の各 submission の fence を、GPU owner thread が CP の ring に置き、CP が fence を書いたのを見てから DXGK に完了を通知する。完了は polling で確かめる。仕事そのもの（paging の記録）は今までどおり CPU が行う | CP 側：ユーザー、DXGK 側と mailbox：私 |
+| W-3b | IRQ 332 による fence の割り込み。ISR → DPC → `DxgkCbNotifyInterrupt` / `NotifyDpc`。polling をなくし、複数の submission を同時に GPU に置く | IRQ / CP の設定：ユーザー、ISR / DPC：私 |
+| W-3c | paging buffer（`VIRTUAL_FILL`、`VIRTUAL_TRANSFER`）の中身を CP の fill / copy で実行する。CPU の実行を止める | packet：ユーザー、記録の形式と BuildPagingBuffer：私 |
+| W-3d | preemption の宣言と TDR（`ResetFromTimeout` / `RestartFromTimeout` で GPU を reset して再起動） | reset の手順：ユーザー、DDI：私 |
+
+render の DMA buffer の中身を CP で実行する（UMD が作る PM4 の IB）のは、UMD 側が PM4 を出すようになる W-5 / W-6 で扱う。いまの UMD の submission は render の中身を持たない（`RenderNonEmpty=0`）。
+
+**W-3a の目的：** WDDM の fence の完了を、CPU engine の即時通知から、CP が実際に書いた fence の値に基づく通知へ置き換える。W-3a で確かめたいのは次の 3 つ：
+
+- DWM が動いている間、すべての submission（v128 の試験では paging の submission が 53 件）の fence が CP を通って順に完了し、dxgkrnl が待ちきれずに TDR を起こさないこと。
+- 1 件ごとの待ち時間（CPU の仕事を終えてから、CP の fence を見るまで）が実用になる範囲（目標は平均 1 ms 未満）であること。
+- CP が失敗しても、DWM を止めずに CPU engine に戻れること。
+
+**前提：** v128 の W-2b の起動（`EpiWddmMode=2`、`Profile=2`、`EpiGpuProbe=0xBFFFFE80`、`EpiGpuProbe2` の W-2b bit）。W-3a の opt-in は別の bit にする（案：`EpiGpuProbe2` の bit13 = 0x2000、W-2b を前提とする。名前と値はユーザーが決める）。opt-in がない起動では、今の CPU engine の動きを 1 bit も変えない。
+
+**仕事は CPU が先に終える：** W-3a では、submission の仕事（paging の記録の実行）を今までどおり WDDM worker が CPU で行い、その後で CP に fence を置く。CP が失敗した場合でも仕事自体は終わっているので、CPU engine による通知に切り替えれば、データを壊さずに続けられる。この性質を W-3a の安全策の中心にする。
+
+**流れ（1 件ずつ、同時に GPU に置くのは 1 件だけ）：**
+
+1. WDDM worker（`EpiWddmRunQueue`）が queue から submission を取り出し、`EpiWddmExecute` で CPU の仕事を行う（今と同じ）。
+2. W-3a が有効なら、worker は通知の代わりに W-3 の mailbox に job を 1 つ置き、GPU owner の wake event を signal して、完了 event を待つ。
+3. GPU owner thread は job を取り、ring に次の packet を置いて WPTR を進める（packet の詳細はユーザーが決める。以下は意図だけ）：
+   - paging：root は切り替えない（boot root のまま）。fence の書き込みだけ。
+   - render / present：W-3a では IB を実行しないので、root の切り替えも行わない。W-5 で IB を足すときに、W-2b と同じ `CP_SMMU_TABLE_UPDATE` で context の root に切り替え、IB の後で boot root に戻す。
+   - fence の書き込み：W-2b の完了マーカーと同じ `CP_EVENT_WRITE`（event 4、CACHE_FLUSH_TS）で、owner が持つ fence page（TTBR1 の高位 alias、NC）に 32 bit の通し番号 `Seq` を書かせる。CACHE_FLUSH_TS は、それより前の CP の仕事が終わってから値を書く。W-3b 以降で IB を足しても、同じ順序の保証が使える。
+4. GPU owner は fence page を polling し（W-2b と同じく 20 µs 間隔）、値が `Seq` になったら job に結果を書き、`EpiW3Complete` で worker の完了 event を signal する。100 ms 以内に値が来なければ job を失敗にし、session を止める（W-2b と同じ扱い）。
+5. worker は完了 event を受けて、成功なら今のコードと同じ順番で `LastDoneFence` を更新し、`DXGK_INTERRUPT_DMA_COMPLETED` を `EpiWddmNotify`（`DxgkCbSynchronizeExecution` → `DxgkCbNotifyInterrupt` + `DxgkCbQueueDpc`）で通知する。DXGK への呼び出しは worker だけが行い、GPU owner thread からは呼ばない。
+6. job が失敗した場合（または mailbox が閉じている場合）、worker は `W3Disabled=1` にして CPU engine に戻り、その submission を含めて今までどおりすぐに通知する。仕事は CPU で終わっているので、fence を飛ばす必要はない。
+
+**待ち時間の扱い：** いまの GPU owner の loop は、要求が来たときと 100 ms の timeout でしか起きない（`EpiGpuSessionWaitRequest(100)`、`epi_gmu.cxx` の session loop）。W-2b の job は、この timeout の後で拾われることがある。W-3a は submission ごとに通るので、mailbox に job を置いたときに owner を起こす wake（例：`EpiGpuSessionWaitRequest` の戻り値に「W-3 の job」を足す）が必要。heartbeat の投入とは同じ ring を共有するので、heartbeat と W-3 の packet の順番は owner thread の中で直列にする。
+
+**mailbox（DXGK 側、私が書く）：** W-2b の `g_W2*`（`epi_wddm.cxx:185-230`）と同じ形の、1 件だけの受け渡しにする。新しい header `epi_w3.hxx` に、job を 64 byte で定義する。
+
+| byte offset | 型 | 内容 | 書く側 |
+|---|---|---|---|
+| 0 | ULONGLONG | `Seq`（W-3 の job の通し番号。1 から） | worker |
+| 8 | ULONGLONG | `RootPa`（context の root。W-3a では記録だけ） | worker |
+| 16 | ULONGLONG | `Generation`（root の世代） | worker |
+| 24 | ULONG | `SubmissionFenceId` | worker |
+| 28 | ULONG | `Kind`（0 = paging、1 = render、2 = present） | worker |
+| 32 | ULONG | `Flags`（bit0 = root を切り替える。W-3a では常に 0） | worker |
+| 36 | NTSTATUS | `Status`（置くときは STATUS_PENDING） | owner |
+| 40 | ULONG | `FenceSeen`（最後に読んだ fence page の値） | owner |
+| 44 / 48 | ULONG | `Rptr` / `Wptr`（完了時。失敗時は最後に読んだ値） | owner |
+| 52 | ULONG | `GpuUs`（WPTR を書いてから fence を見るまでの µs） | owner |
+| 56 | ULONGLONG | 予約（0） | － |
+
+関数の形も W-2b に合わせる：`EpiW3Open` / `EpiW3Take` / `EpiW3Complete` / `EpiW3Close`。Close は GPU の detach の後に呼び、待っている job を STATUS_CANCELLED で完了させる。W-3a の job は WDDM の root / data を GPU に渡さない（paging は boot root、render は IB なし）。そのため W-2b と違って、timeout の後でも worker が root を解放しても安全である。ただし、W-5 で IB を足すときは W-2b と同じ「detach まで待つ」規則に戻す。
+
+**診断（DXGK 側）：** `WddmTrace` を version 17 にして、次を末尾に足す。
+
+- `W3Jobs`、`W3Good`、`W3Fallback`（CPU engine で通知した件数。opt-in 後）、`W3Disabled`
+- `W3SumUs` / `W3MaxUs`（worker が job を置いてから完了 event を受けるまで）、`W3GpuSumUs` / `W3GpuMaxUs`（owner の `GpuUs`）
+- `W3Last`（最後の job、64 byte）、`W3LastBad`（最初に失敗した job、64 byte）
+
+owner 側の診断（fence page の値、ring の位置、fault の snapshot など）は、W-2b の `GpuWddmMmuCp` / `GpuWddmMmuFault` と同じ形で、ユーザーが決める。
+
+**実機の合格条件：**
+
+- 起動の条件は v128 と同じで、`GpuWddmReady=1`、`GpuSessionState=1`。
+- DWM / LogonUI が動き、画面が今と同じように出る（W-3a は表示の経路を変えない）。
+- opt-in の後、`W3Jobs = W3Good` で、`W3Fallback=0`、`W3Disabled=0`。`DmaCompleted` と `LastDoneFence` が今までどおり増え、`LastSubmitFence = LastDoneFence` に追いつく。dxgkrnl の TDR（`ResetFromTimeout` の呼び出し）がない。
+- `W3SumUs / W3Jobs` が 1 ms 未満を目標にする。超える場合は wake の経路を見直す（W-3b の割り込みで解決する問題かどうかを分ける）。
+- SMMU の fault ビットがなく、heartbeat が続き、停止時に `KeepCx=0` で終わる。
+- 失敗の注入（ホスト試験）：owner が job を失敗させたときに CPU engine に戻り、fence が飛ばずに完了すること。mailbox が閉じた後の submission がすぐに完了すること。
+
+**分担：**
+
+- 私：`epi_w3.hxx`、`epi_wddm.cxx` の mailbox と `EpiWddmRunQueue` の切り替え、CPU engine への戻り、`WddmTrace` v17、`tools/decw1.py` の v16 / v17 の decode、ホスト試験の DXGK 側。
+- ユーザー：owner thread での job の受け取りと wake、ring の packet、fence page の確保と TTBR1 alias への map、polling と timeout、session の停止、owner 側の診断。
+
+**範囲外（W-3a ではやらない）：** IRQ 332 と ISR（W-3b）、同時に複数の job を GPU に置くこと（W-3b）、paging の中身の CP での実行（W-3c）、TDR と reset（W-3d）、render の IB（W-5）。
+
+W-3a の DXGK 側の実装（v129 用、実機は未試験。owner 側はユーザーが実装中）：
+
+- `src/epinephrine/epi_w3.hxx`（新規）：`EPI_W3_JOB`（64 byte、上の表のとおり）、`EPI_W3_KIND_*`、`EPI_W3_FLAG_ROOT`。`EpiW3Open` / `EpiW3Take` / `EpiW3Complete` / `EpiW3Close` は W-2b と同じ形。`EpiGpuSessionWake()` は宣言だけで、本体は owner 側（`EPI_GMU_PROBE2_W3A=0x2000`、全 flags 0x3FFF もユーザー側の定義）。
+- `src/epinephrine/epi_w3_worker.inc`（新規）：mailbox と `EpiW3Fence`、`EpiW3ForgetAfterStop`。`epi_wddm.cxx` が `EpiWddmRunQueue` の直前で include し、ホスト試験も同じファイルを include する。
+  - worker は `EpiWddmExecute` の直後、fence を報告する前に `EpiW3Fence` を呼ぶ。owner が一度も `EpiW3Open` していない adapter では何もしない（数えもしない）。DXGK 側は flags を読まない。
+  - job を公開して lock を外した後、PASSIVE_LEVEL で `EpiGpuSessionWake()` を呼び、完了 event を 1 秒待つ。timeout のときは lock の下で要求を取り下げる。取り下げに負けた（Complete / Close が先に来た）場合は、event を待ってから確定した job を使う。後から来た Complete は、要求がないか `Seq` が違うので何も書かない。
+  - 成功の条件は、`Status` が成功で STATUS_PENDING ではなく、`FenceSeen` が `Seq` の下位 32 bit と一致すること。一致しない成功は STATUS_DATA_ERROR として記録する。
+  - 失敗（owner のエラー、fence の不一致、timeout、Close による STATUS_CANCELLED）では、最初の失敗を `W3LastBad` に残し、`W3Disabled=1` にする。その fence も含めて CPU engine が今までどおり報告する（`W3Fallback`）。fence は飛ばさない。
+  - `EpiWddmStop` は worker の停止後に `EpiW3ForgetAfterStop` を呼ぶ。owner がすでに Close していれば opt-in の記憶を消し、`Seq` を 0 に戻す。
+- `WddmTrace` version 17：`W2Disabled` の後に `W3Jobs`、`W3Good`、`W3Fallback`、`W3Disabled`、`W3SumUs`、`W3MaxUs`、`W3GpuSumUs`、`W3GpuMaxUs`、`W3Reserved`（0、8 byte 境界のため）、`W3Last`、`W3LastBad`。暗黙の padding がないことと全体の大きさを `static_assert` で確かめる（v17 は 1200 byte）。
+- ホスト試験 `tools/smmu_test/w3_test.cxx`（`build.cmd` に追加）。本物の `epi_w3_worker.inc` を使い、owner は worker の wait の中で真似る。12 項目：opt-in なし、正常（kind / root / Seq / 時間）、fence 不一致、owner のエラー、未取得の timeout、取得後に未完了の timeout と遅れた Complete、待ち中の Close、閉じた mailbox、別 `Seq` の Complete、timeout と競合した完了、停止時の記憶の消去、要求のない Take / Complete。すべて合格。
+- ARM64 Release build と stack check：ユーザーの作業中の `epi_gmu.cxx`（未使用の `GmuW3*` が C4505）を避けるため、scratchpad の写しで、owner 側のファイルを ad2c60c の版にし、`EpiGpuSessionWake` の空の仮実装を足して確かめた。build 成功、stack check PASS（最大 frame は従来どおり EpiGpuProbeRun の 1904 byte）。リポジトリの中では、ユーザーの `EpiGpuSessionWake` がそろうまでリンクできない。
+- trace の decode：scratchpad の `tools\decw1.py` に v16 / v17 の decode を足した（v128 の trace で、W-2b の値が手で読んだものと一致することを確認）。
+
+v129 の実機結果（2026-11-15）：W-3a 成功。WDDM の fence がすべて CP を通って完了した：
+
+- 手順：v129（DriverVer 20.0.2.129）を配置し、再起動（11:09:26 起動）してから `EpiWddmMode=2`、`EpiWddmProfile=2`、`EpiGpuProbe=0xBFFFFE80`、**`EpiGpuProbe2=0x3FFF`** を入れ、`pnputil /restart-device` を 1 回実行した。約 30 秒で handover（`EpiGpuProbeStep=0x2247`、`GpuSessionStep=0x2400`、`GpuWddmReady=1`、`GpuSessionState=1`）。dwm / LogonUI は生存し、新しい minidump はない。
+- 動作中（`WddmTrace` v17、1200 byte）：
+  - **W-3a：`W3Jobs=53`、`W3Good=53`、`W3Fallback=0`、`W3Disabled=0`**。`W3Last` は seq 53 / fence 53（paging）、FenceSeen 53、Rptr / Wptr 3575、GpuUs 10。`W3LastBad` は空。
+  - `LastSubmitFence = LastDoneFence = DmaCompleted = 53`、`Resets=0`、QueueFull / NotifyFail 0。`ResetFromTimeout` / `RestartFromTimeout` は呼ばれていない（TDR なし）。
+  - W-2b も同時に動作：Attempts 43 / Good 43、WritesGood 1（GpuVa 0x210000、Checks 0xF）、Disabled 0。
+  - PtBad 0、PtPaBad 0、WalkBadDesc 0、Flips 11。
+- owner の `GpuWddmFence`（version 1、432 byte）：State 1、Checks 0x1F、fence IOVA 0xFFFFFFFF70300000 / PA 0x27FF57000、Jobs 53 / Good 53 / Failed 0 / WakeJobs 53、**GPU の時間は平均 11.1 µs、最大 18 µs**、最後の Seq 53。最後の job の CP：RPTR / WPTR / shadow 0xDF2 → 0xDF7（+5 DWORD）、fence page 52 → 53、Polls 1、base の上位 0x1FFFF。CB0 / CB1 の fault ビットなし、FAR / FSYNR は前後で同じ、global 0。FirstBad は初期値（STATUS_NOT_FOUND）のまま。
+- 停止（flags が 0 に戻っているのを確かめてから `restart-device`、3 秒）：Jobs / Good 57 / 57、State 3、`LastSubmitFence = LastDoneFence = 57`、`W3Fallback=0`。`GpuSessionState=2`、`GpuGmuKeepCx=0`、NtStatus / DisableStatus / FaultStatus / RSCC・GBIF・clock の RestoreStatus はすべて 0、`GpuSmmuBadWrite` は空、`EpiGpuProbeLastStepCount=2`。DOD に戻り（`WddmMode=0`）、dwm / LogonUI は生存。
+- 問題：worker 側の `W3SumUs` / `W3MaxUs` が 0 だった。`EpiW3Fence` が `KeQueryInterruptTime` で測っていたため、クロック tick より短い待ちは 0 になる。tick を超えた job は 1 件もなかったので、平均 1 ms 未満という条件はこの範囲では満たしている。ただし、正確な値は取れていない。`KeQueryInterruptTimePrecise`（100 ns 単位を µs に切り上げ）に直した（v130 用。ホスト試験、scratchpad の写しでの ARM64 build、stack check、SMMU / GMU / w3 の全ホスト試験に合格）。
+- 取得物は scratchpad の `Trace_v129a.bin`、`Fence_v129a.bin`（動作中）、`Trace_v129b.bin`、`Fence_v129b.bin`（停止後）、`steps_v129.txt`。
+
 ## 参照
 
 - 本家 Linux（master）：`drivers/gpu/drm/msm/adreno/{a6xx_gmu.c, a6xx_gmu.xml, a6xx_gpu.c, a6xx_hfi.c, a6xx_hfi.h, a6xx_catalog.c, adreno_gpu.c}`、`drivers/iommu/arm/arm-smmu/{arm-smmu.h, arm-smmu.c}`、`drivers/iommu/io-pgtable-arm.c`、`drivers/clk/qcom/{gpucc-sc7280.c, gcc-sc7280.c}`、`arch/arm64/boot/dts/qcom/{kodiak.dtsi, sm7325-nothing-spacewar.dts}`

@@ -223,6 +223,7 @@ VOID EpiW2bClose()
     }
     KeReleaseSpinLock(&g_W2Lock,irql);
 }
+
 NTSTATUS EpiWddmQueryRoot(EPI_WDDM* W,EPI_WDDM_ROOT_STATE* State)
 {
     if (W==NULL || State==NULL) { return STATUS_INVALID_PARAMETER; }
@@ -823,6 +824,9 @@ static VOID EpiWddmExecute(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
     else { EPI_COUNT(W, RenderDone); }
 }
 
+// Section 9.21.96 W-3a: mailbox and EpiW3Fence (shared with tools/smmu_test/w3_test.cxx).
+#include "epi_w3_worker.inc"
+
 static VOID EpiWddmRunQueue(_Inout_ EPI_WDDM* W)
 {
     for (;;)
@@ -854,6 +858,7 @@ static VOID EpiWddmRunQueue(_Inout_ EPI_WDDM* W)
         KeReleaseSpinLock(&W->QueueLock, irql);
 
         EpiWddmExecute(W, s);
+        EpiW3Fence(W, s);   // W-3a opt-in: the CP writes the fence before it is reported (section 9.21.96)
 
         KeAcquireSpinLock(&W->QueueLock, &irql);
         const BOOLEAN report = (epoch == W->ResetEpoch) ? TRUE : FALSE;   // not after ResetFromTimeout
@@ -1019,7 +1024,7 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW)
     W->Dxgk = Bdd->GetDxgkInterface();
     W->Pdo = Bdd->EpiPdo();
     W->Vsync = Bdd->EpiVsyncMut();
-    W->T.Version = 16;
+    W->T.Version = 17;
     W->T.Mode = g_EpiWddmMode;
     W->Profile = g_EpiWddmProfile;
     W->WddmVersion = EpiWddmVersionFor(W->Profile);
@@ -1138,6 +1143,7 @@ VOID EpiWddmStop(_Inout_ EPI_WDDM** ppW)
     }
     KeRemoveQueueDpc(&W->FlipDpc);
     KeFlushQueuedDpcs();
+    EpiW3ForgetAfterStop();   // the worker is gone
     EpiWddmWriteTrace(W);
     *ppW = NULL;
     MmFreeContiguousMemorySpecifyCache(W->VidMem, W->VidMemSize, MmCached);

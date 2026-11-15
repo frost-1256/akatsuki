@@ -8,6 +8,25 @@ struct P2ReqRec { ULONG AtWait; std::vector<EPI_P2_RECT> Rects; const UCHAR* Src
 static std::vector<P2ReqRec*> p2Script;
 static P2ReqRec* p2Mailbox=nullptr;
 static bool p2IsOpen=false;
+struct W3ReqRec { ULONG AtWait; EPI_W3_JOB Job; bool Taken=false,Done=false; };
+static std::vector<W3ReqRec*> w3Script;
+static W3ReqRec* w3Mailbox=nullptr;
+static bool w3Open=false,w3WakePending=false;
+static ULONG w3Opens=0,w3Closes=0,w3Wakes=0,w3Completed=0;
+VOID EpiGpuSessionWake() { w3WakePending=true; ++w3Wakes; }
+VOID EpiW3Open() { assert(p2IsOpen); w3Open=true; ++w3Opens; }
+BOOLEAN EpiW3Take(EPI_W3_JOB* j) {
+    if(!w3Mailbox || w3Mailbox->Taken) return false;
+    w3Mailbox->Taken=true; *j=w3Mailbox->Job; return true;
+}
+VOID EpiW3Complete(const EPI_W3_JOB* j) {
+    assert(w3Mailbox && w3Mailbox->Taken && !w3Mailbox->Done && j->Seq==w3Mailbox->Job.Seq);
+    w3Mailbox->Job=*j; w3Mailbox->Done=true; w3Mailbox=nullptr; ++w3Completed;
+}
+VOID EpiW3Close() {
+    w3Open=false; ++w3Closes;
+    if(w3Mailbox) {w3Mailbox->Job.Status=-100; w3Mailbox->Done=true; w3Mailbox=nullptr;}
+}
 static ULONG p2Opens=0,p2Closes=0,p2Disables=0,p2Presents=0,p2Fails=0,p2Cancelled=0;
 static std::vector<ULONG> p2FbAtOpen;
 VOID EpiP2MailboxOpen(VOID) { assert(!p2IsOpen); p2IsOpen=true; ++p2Opens; p2FbAtOpen=fbShim; }
@@ -41,6 +60,15 @@ VOID EpiP2Stats(EPI_P2_STATS* Stats)
 ULONG EpiGpuSessionWaitRequest(ULONG Milliseconds)
 {
     assert(p2IsOpen); // the real wait uses the request event, which only exists while the mailbox is open
+    if(w3Open && !w3Mailbox && !w3Script.empty() && w3Script.front()->AtWait<=p1Waits+1) {
+        w3Mailbox=w3Script.front(); w3Script.erase(w3Script.begin()); EpiGpuSessionWake();
+    }
+    if(w3WakePending) {
+        w3WakePending=false; ++p1Waits;
+        if(p1ReturnTime==0 && p1Handovers && !p1NoReturn) p1ReturnTime=testInterruptTime;
+        if(p1Waits>p1StopAfter) return 1;
+        return 3; // no simulated 100ms timeout before a published job is taken
+    }
     ++p1Waits; KeStallExecutionProcessor(static_cast<int>(Milliseconds*1000));
     if(p1ReturnTime==0 && p1Handovers && !p1NoReturn) p1ReturnTime=testInterruptTime;
     for(auto it=p2Script.begin();it!=p2Script.end() && !p2Mailbox;) {
@@ -2593,6 +2621,7 @@ int main(int argc,char** argv) {
             const auto resetP1=[&]() {
                 allowP1Writes=true; p1Active=true; p1Session=true; p1NoReturn=false; testGlobalStable=true;
                 p1StopAfter=0xFFFFFFFF; p1Waits=0; p1Handovers=0; p1Cause=0; p1Beats=0; p1StopTime=0; p1ReturnTime=0;
+                p1ExtraWords=0;
                 p1NoFenceBeat=p1BadSlotBeat=p1ErrorBeat=p1BackwardsBeat=p1BadFenceBeat=0xFFFFFFFF; p1Writes.clear();
                 diagnostics.erase(L"GpuSessionState"); diagnostics.erase(L"GpuSessionStep");
             };
@@ -2909,6 +2938,93 @@ int main(int argc,char** argv) {
             // bases intact for the normal reset/detach path, never returns early.
             assert(*GmuCfgReg(0x801)==0xFFFFFFFF && hwork.W2Extra==0);
             w2Active=false; w2Hang=false; cpSmmu.wddm=false; w2VerifyFail=false; testFaultFsr=2;
+            // W-3 owner: event-only submissions on a separate NC fence page.
+            std::vector<ULONG> w3Page(PAGE_SIZE/4,0); GMU_W3_TRACE z3;
+            const auto attachW3=[&]() {
+                if(GmuFind(&probe,GmuW3FenceIova,PAGE_SIZE)==nullptr) assert(GmuW3Plan(&probe));
+                GMU_REGION* r=GmuFind(&probe,GmuW3FenceIova,PAGE_SIZE); assert(r);
+                r->Va=w3Page.data(); r->Mapped=true; r->Pa.QuadPart=0x88000000;
+                std::fill(w3Page.begin(),w3Page.end(),0);
+                w3Fence=w3Page.data(); w3Active=true; w3Hang=w3WrongFence=false; w3Pubs=0;
+                *GmuCfgReg(0x831)=*GmuCfgReg(0x801)=*GmuCfgReg(0x805)=0xFFFFFFFF;
+                GmuW3TraceInit(&z3);
+            };
+            const auto prepW3=[&](ULONG cursor) {
+                w3Active=false; probe.W3=nullptr; prepW2(cursor); w2Active=false;
+                attachW3(); p1ExtraWords=cursor-1363;
+            };
+            const auto fenceJob=[](ULONGLONG seq) {
+                EPI_W3_JOB j={}; j.Seq=seq; j.RootPa=0xDEAD000; j.Generation=9;
+                j.SubmissionFenceId=123; j.Kind=EPI_W3_KIND_PAGING; j.Status=1; return j;
+            };
+            for(ULONG cursor:{1363UL,4094UL}) {
+                prepW3(cursor);
+                const ULONG allocationsBefore=hwork.Heap.AllocCount;
+                for(ULONG seq=1;seq<=3;++seq) {
+                    EPI_W3_JOB j=fenceJob(seq);
+                    assert(GmuW3Run(&wx,&j,&z3)==0 && z3.Checks==31 && j.FenceSeen==seq);
+                    assert(j.Rptr==(cursor+5*seq)%4096 && j.Wptr==j.Rptr && z3.LastSeq==seq);
+                    assert(z3.Cp.After.Done==seq && z3.Fault.BeforeValid==7 && z3.Fault.AfterValid==7);
+                }
+                assert(w3Pubs==3 && w2Switches==0 && hwork.Heap.AllocCount==allocationsBefore);
+                assert((1363+9*hwork.Submitted+hwork.W2Extra)%4096==(cursor+15)%4096);
+                w3Active=false;
+            }
+            for(ULONG bad=0;bad<7;++bad) {
+                prepW3(1363); EPI_W3_JOB j=fenceJob(1);
+                if(bad==0) j.Seq=0;
+                if(bad==1) j.Seq=1ULL<<32;
+                if(bad==2) j.Flags=EPI_W3_FLAG_ROOT;
+                if(bad==3) j.Kind=3;
+                if(bad==4) j.Reserved=1;
+                if(bad==5) {*w3Fence=1;z3.LastSeq=1;}
+                if(bad==6) *w3Fence=99;
+                assert(!NT_SUCCESS(GmuW3Run(&wx,&j,&z3)) && w3Pubs==0 && z3.Checks==0);
+                w3Active=false;
+            }
+            prepW3(1363); EPI_W3_JOB maxFence=fenceJob(0xFFFFFFFFULL);
+            assert(GmuW3Run(&wx,&maxFence,&z3)==0 && maxFence.FenceSeen==0xFFFFFFFF);
+            w3Active=false;
+            for(ULONG bad=0;bad<3;++bad) {
+                prepW3(1363); EPI_W3_JOB j=fenceJob(1);
+                if(bad==0) w3Hang=true;
+                if(bad==1) w3WrongFence=true;
+                if(bad==2) {scriptFaults(0x400);testW2After[1].Fsr|=2;}
+                assert(!NT_SUCCESS(GmuW3Run(&wx,&j,&z3)) && !(z3.Checks&16));
+                if(bad==0) assert(p1.Cp.Reason==16 && j.GpuUs>=100000 && j.FenceSeen==0 && z3.Cp.After.Done==0);
+                assert(w3Pubs==1 && hwork.W2Extra==0); w3Active=false; testW2FaultScript=false;
+            }
+            // Real owner-loop integration: publication wakes immediately rather
+            // than incurring each simulated 100ms wait; heartbeat and W-3 share
+            // the actual ring cursor. Failure completes the taken job once.
+            for(ULONG bad=0;bad<3;++bad) {
+                probe.W3=nullptr; w3Active=false; cpSmmu.wddm=false; testFaultFsr=2;
+                prepP2(true); attachW3(); probe.W3=&z3; cpSmmu.wddm=true; testFaultFsr=0;
+                w3Open=w3WakePending=false; w3Opens=w3Closes=w3Wakes=w3Completed=0;
+                w3Mailbox=nullptr; w3Script.clear(); p1StopAfter=4;
+                W3ReqRec requests[3]={};
+                for(ULONG i=0;i<(bad==0 ? 3UL : 1UL);++i) {
+                    requests[i].AtWait=i+1; requests[i].Job=fenceJob(i+1); w3Script.push_back(&requests[i]);
+                }
+                if(bad==1) w3Hang=true;
+                if(bad==2) w3WrongFence=true;
+                const NTSTATUS result=runP2();
+                if(bad==0) {
+                    assert(result==0 && z3.Jobs==3 && z3.Good==3 && z3.Failed==0 && z3.WakeJobs==3);
+                    assert(w3Completed==3 && w3Wakes==3 && hwork.W2Extra==15 && p1.BeatsDone>=1);
+                    for(const auto& request:requests) assert(request.Done && request.Job.Status==0 && request.Job.FenceSeen==request.Job.Seq);
+                } else {
+                    assert(!NT_SUCCESS(result) && z3.Failed==1 && z3.Jobs==1 && z3.Good==0 && p1Cause==4);
+                    assert(w3Completed==1 && requests[0].Done && !NT_SUCCESS(requests[0].Job.Status));
+                }
+                assert(w3Opens==1 && w3Closes==0 && !p2IsOpen && d1Band==bandBefore);
+                finalP2(bad==0 ? EPI_GMU_OK : EPI_GMU_E_CP,false);
+                // The enclosing BootTest closes only after its detach; emulate
+                // that boundary here (this fixture calls just GmuP1Run).
+                EpiW3Close(); assert(w3Closes==1);
+                w3Active=false; probe.W3=nullptr; w3Script.clear(); w3Mailbox=nullptr;
+            }
+            w3Fence=nullptr; cpSmmu.wddm=false; testFaultFsr=2;
             allowP1Writes=false; p1Active=false;
             h1Heap=nullptr; h1Active=false; allowH1Writes=false;
             allowQ1Writes=false; q1Active=false;

@@ -40,14 +40,15 @@
 #define EPI_GMU_PROBE2_P2      0x800UL // requires P1; Probe2=4095, dirty rects drawn by the GPU from heap staging
 #define EPI_GMU_PROBE2_P1      0x400UL // requires B1; Probe2=2047, GPU kept running after StartDevice returns (worker thread)
 #define EPI_GMU_PROBE2_W2B     0x1000UL // requires P2; Probe2=8191, WDDM TTBR0/CP_MEM_WRITE validation
+#define EPI_GMU_PROBE2_W3A     0x2000UL // requires W2b; Probe2=0x3FFF, CPU work then CP fence/polling
 inline BOOLEAN EpiGmuProbe2Valid(ULONG Probe,ULONG Probe2)
 {
-    return Probe2==0 || ((Probe2==1 || Probe2==3 || Probe2==7 || Probe2==15 || Probe2==31 || Probe2==63 || Probe2==127 || Probe2==255 || Probe2==511 || Probe2==1023 || Probe2==2047 || Probe2==4095 || Probe2==8191) && Probe==0xBFFFFE80UL);
+    return Probe2==0 || ((Probe2==1 || Probe2==3 || Probe2==7 || Probe2==15 || Probe2==31 || Probe2==63 || Probe2==127 || Probe2==255 || Probe2==511 || Probe2==1023 || Probe2==2047 || Probe2==4095 || Probe2==8191 || Probe2==0x3FFF) && Probe==0xBFFFFE80UL);
 }
-// Full WDDM modes 1/2, GpuMmu profile 2, exact W-2b prerequisites only.
+// Full WDDM modes 1/2, GpuMmu profile 2, exact W-2b or W-3a prerequisite sets.
 inline BOOLEAN EpiGmuWddmProbeValid(ULONG Mode,ULONG Profile,ULONG Probe,ULONG Probe2)
 {
-    return (Mode==1 || Mode==2) && Profile==2 && Probe==0xBFFFFE80UL && Probe2==0x1FFF;
+    return (Mode==1 || Mode==2) && Profile==2 && Probe==0xBFFFFE80UL && (Probe2==0x1FFF || Probe2==0x3FFF);
 }
 // P-1 session hooks. Implemented in epi_gpu.cxx (the worker thread owns the whole probe once P-1 is requested).
 // All are PASSIVE_LEVEL. EpiGpuSessionWait returns TRUE when a stop was requested within Milliseconds.
@@ -78,7 +79,7 @@ VOID    EpiP2SourceReleased(PVOID Handle);       // the worker will not read Src
 VOID    EpiP2Complete(PVOID Handle,NTSTATUS Status,ULONG Chunks,ULONG MaxInFlight,ULONG FailReason); // exactly once per taken request
 VOID    EpiP2Disable(VOID);                      // no more GPU presents this session
 VOID    EpiP2Stats(EPI_P2_STATS* Stats);
-ULONG   EpiGpuSessionWaitRequest(ULONG Milliseconds); // 0 timeout, 1 stop requested, 2 a present request is waiting
+ULONG   EpiGpuSessionWaitRequest(ULONG Milliseconds); // 0 timeout, 1 stop, 2 present, 3 owner/mailbox wake
 inline BOOLEAN EpiGmuD1DisplayMatches(const ULONG* D)
 {
     return D!=NULL && D[0]==0xE1000000 && D[1]==0 && D[2]==1080 && D[3]==2400 && D[4]==4320 && (D[5]==21 || D[5]==22);
@@ -600,4 +601,4 @@ ULONG EpiGmuBootTest(HANDLE hParams, HANDLE hDiag, volatile ULONG* Cc, const UCH
                      BOOLEAN G1 = FALSE, const UCHAR* Sqe = NULL, ULONG SqeLen = 0, BOOLEAN G2 = FALSE, BOOLEAN G3 = FALSE,
                      BOOLEAN G3b = FALSE, BOOLEAN G3c = FALSE, BOOLEAN G4 = FALSE, BOOLEAN G5 = FALSE, BOOLEAN G5b = FALSE,
                      BOOLEAN Z1 = FALSE, const UCHAR* Zap = NULL, ULONG ZapLen = 0, BOOLEAN S1 = FALSE, BOOLEAN R1 = FALSE,
-                     BOOLEAN D1 = FALSE,const ULONG* Disp = NULL,BOOLEAN V1 = FALSE,BOOLEAN A1 = FALSE,BOOLEAN T1 = FALSE,BOOLEAN W1 = FALSE,BOOLEAN M1 = FALSE,BOOLEAN Q1 = FALSE,BOOLEAN H1 = FALSE,BOOLEAN B1 = FALSE,BOOLEAN P1 = FALSE,BOOLEAN P2 = FALSE,BOOLEAN W2b = FALSE);
+                     BOOLEAN D1 = FALSE,const ULONG* Disp = NULL,BOOLEAN V1 = FALSE,BOOLEAN A1 = FALSE,BOOLEAN T1 = FALSE,BOOLEAN W1 = FALSE,BOOLEAN M1 = FALSE,BOOLEAN Q1 = FALSE,BOOLEAN H1 = FALSE,BOOLEAN B1 = FALSE,BOOLEAN P1 = FALSE,BOOLEAN P2 = FALSE,BOOLEAN W2b = FALSE,BOOLEAN W3a = FALSE);

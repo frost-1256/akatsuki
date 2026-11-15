@@ -15,4 +15,8 @@ if errorlevel 1 exit /b 1
 cl /nologo /EHsc /W4 /WX /std:c++17 /I"%~dp0." /Fo"%OUT%\\" /Fe"%OUT%\gmu_test.exe" "%~dp0gmu_test.cxx"
 if errorlevel 1 exit /b 1
 "%OUT%\gmu_test.exe"
+if errorlevel 1 exit /b 1
+cl /nologo /EHsc /W4 /WX /std:c++17 /I"%~dp0." /Fo"%OUT%\\" /Fe"%OUT%\w3_test.exe" "%~dp0w3_test.cxx"
+if errorlevel 1 exit /b 1
+"%OUT%\w3_test.exe"
 exit /b %errorlevel%

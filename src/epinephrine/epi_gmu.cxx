@@ -62,6 +62,7 @@
 #include "epi_gmu.hxx"
 #include "epi_zap.hxx"
 #include "epi_w2b.hxx"
+#include "epi_w3.hxx"
 
 #define EPI_GMU_GPU_BASE        0x03D00000ULL
 #define EPI_GMU_PAGE_C_PHYS     0x03D7D000ULL       // dwords 0x1F400..0x1F7FF
@@ -142,6 +143,7 @@ struct GMU_REGION {
     BOOLEAN Mapped;
     BOOLEAN External; // Physical RAM owned by the display subsystem: never allocate, zero, or free it.
 };
+struct GMU_W3_TRACE;
 struct GMU_TEST {
     GMU_REGION Regions[EPI_GMU_MAX_REGIONS];
     ULONG Count;
@@ -150,6 +152,7 @@ struct GMU_TEST {
     ULONG SmmuCbar[5][3]; // GX snapshot stages: {stage, query NTSTATUS, CBAR0}
     BOOLEAN W2Pending;
     EPI_W2B_JOB W2Job;
+    GMU_W3_TRACE* W3; // borrowed from the pooled boot traces; NULL without opt-in
 };
 static GMU_TEST* g_KeptGmu = NULL; // debugger-visible ownership of quarantined allocations
 static const ULONG GmuG1Iova[]={0x70000000,0x70010000,0x70020000};
@@ -5988,7 +5991,7 @@ static NTSTATUS GmuQ1Submit(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const G
 }
 // H-1 suballocates only the new, boot-mapped region; allocator metadata is CPU-owned pooled state.
 #include "epi_gpuheap.hxx"
-struct GMU_H1_WORK { EPI_GPU_HEAP Heap; ULONG Completed,Submitted,B1Base[4],W2Extra; };
+struct GMU_H1_WORK { EPI_GPU_HEAP Heap; ULONG Completed,Submitted,B1Base[4],W2Extra; }; // W2Extra includes W-3 ring words
 struct GMU_H1_TRACE {
     GMU_G2_TRACE Cp;
     ULONG QChecks,QReason,CcuLive,RbCntlLive;
@@ -7622,6 +7625,123 @@ static NTSTATUS GmuW2Run(GMU_P2_CTX* X,EPI_W2B_JOB* J,HANDLE Diag=NULL,EPI_W2B_F
     st=GmuW2FaultCheck(f,TRUE); if (!NT_SUCCESS(st)) { return st; }
     J->Checks|=4; return STATUS_SUCCESS;
 }
+static const ULONG GmuW3FenceIova=0x70300000;
+struct GMU_W3_TRACE {
+    ULONG Version,Bytes,State,Checks; // State 0 requested, 1 open, 2 stopping, 3 detached/closed
+    ULONG FenceIova,FenceHigh,FencePaLow,FencePaHigh;
+    ULONG Jobs,Good,Failed,WakeJobs;
+    ULONGLONG SumGpuUs;
+    ULONG MaxGpuUs,LastSeq;
+    EPI_W3_JOB Last,FirstBad;
+    EPI_W2B_CP_TRACE Cp;
+    EPI_W2B_FAULT_TRACE Fault;
+    ULONG FenceBefore,FenceAfter,RingPos,RingTarget,Polls;
+};
+static_assert(sizeof(GMU_W3_TRACE)==432,"W-3a owner diagnostic ABI v1");
+static VOID GmuW3TraceInit(GMU_W3_TRACE* T)
+{
+    RtlZeroMemory(T,sizeof(*T)); T->Version=1; T->Bytes=sizeof(*T);
+    T->FenceIova=GmuW3FenceIova; T->FenceHigh=0xFFFFFFFF;
+    T->Last.Status=T->FirstBad.Status=STATUS_NOT_FOUND;
+}
+static BOOLEAN GmuW3Plan(GMU_TEST* S)
+{ return GmuAdd(S,GmuW3FenceIova,PAGE_SIZE,EPI_SMMU_READ|EPI_SMMU_WRITE); }
+static VOID GmuW3Diag(HANDLE Diag,const GMU_W3_TRACE* T,BOOLEAN Flush=FALSE)
+{
+    if (T==NULL) { return; }
+    EpiSetValue(Diag,L"GpuWddmFence",REG_BINARY,T,sizeof(*T));
+    if (Flush) { ZwFlushKey(Diag); }
+}
+static NTSTATUS GmuW3CpSnapshot(GMU_P2_CTX* X,GMU_W3_TRACE* T,BOOLEAN After,volatile ULONG* Fence)
+{
+    const NTSTATUS st=GmuW2CpSnapshot(X,&T->Cp,After,NULL);
+    KeMemoryBarrier();
+    (After ? T->Cp.After : T->Cp.Before).Done=*Fence;
+    return st;
+}
+static ULONGLONG GmuW3Now()
+{
+#ifdef EPI_GMU_HOST_TEST
+    return KeQueryInterruptTime();
+#else
+    // GpuUs must resolve sub-millisecond fences, not scheduler tick boundaries.
+    ULONGLONG qpc=0;
+    return KeQueryInterruptTimePrecise(&qpc);
+#endif
+}
+// One outstanding fence-only job; CPU work is already finished. No WDDM VA,
+// root, allocation, DXGK callback or render IB is ever consumed here.
+static NTSTATUS GmuW3Run(GMU_P2_CTX* X,EPI_W3_JOB* J,GMU_W3_TRACE* T)
+{
+    GMU_G2_TRACE* C=&X->G->Cp;
+    T->Checks=0; T->Polls=0;
+    RtlZeroMemory(&T->Cp,sizeof(T->Cp)); T->Cp.Version=1; T->Cp.Bytes=sizeof(T->Cp);
+    RtlZeroMemory(&T->Fault,sizeof(T->Fault)); T->Fault.Version=1; T->Fault.Bytes=sizeof(T->Fault);
+    T->Fault.BeforeStatus=T->Fault.AfterStatus=STATUS_NOT_FOUND;
+    J->FenceSeen=J->GpuUs=0; J->Rptr=J->Wptr=0xFFFFFFFF;
+    // A 32-bit monotonically increasing fence cannot represent Seq wrap. Stop
+    // using this session before reuse could mistake a stale write for completion.
+    if (J->Seq==0 || J->Seq>0xFFFFFFFFULL || J->Seq<=T->LastSeq || J->Flags!=0 || J->Kind>2 || J->Reserved!=0)
+    { return STATUS_INVALID_PARAMETER; }
+    GMU_REGION* region=GmuFind(X->S,GmuW3FenceIova,PAGE_SIZE);
+    if (region==NULL || region->Va==NULL || region->External || !region->Mapped || region->Size!=PAGE_SIZE ||
+        region->Flags!=(EPI_SMMU_READ|EPI_SMMU_WRITE)) { return STATUS_INVALID_DEVICE_STATE; }
+    volatile ULONG* fence=static_cast<volatile ULONG*>(region->Va);
+    T->FencePaLow=static_cast<ULONG>(region->Pa.QuadPart);
+    T->FencePaHigh=static_cast<ULONG>(static_cast<ULONGLONG>(region->Pa.QuadPart)>>32);
+    NTSTATUS st=GmuP1Live(X->S,X->Cc,X->T,X->G,X->Cp,X->Gpu,X->Shadow);
+    J->Rptr=C->Rptr; J->Wptr=C->WptrAfter;
+    if (!NT_SUCCESS(st)) { return st; }
+    st=GmuW2CheckBases(X); if (!NT_SUCCESS(st)) { return st; }
+    st=EpiSmmuVerifyWddmBoot(X->S->Smmu); if (!NT_SUCCESS(st)) { return st; }
+    const ULONG pos=(1363+9*X->W->Submitted+X->W->W2Extra)%4096;
+    T->RingPos=pos; T->RingTarget=(pos+5)%4096;
+    if (C->Rptr!=pos || C->ShadowAfter!=pos || C->WptrAfter!=pos ||
+        X->W->Heap.RetirePending!=0 || READ_REGISTER_ULONG(X->Cp+0x12A)!=0 ||
+        (READ_REGISTER_ULONG(X->Gpu+0x210)&~1UL)!=0) { return STATUS_INVALID_DEVICE_STATE; }
+    EPI_W2B_JOB unused={};
+    st=GmuW2FaultSnapshot(X->S->Smmu,&unused,&T->Fault,FALSE,NULL); if (!NT_SUCCESS(st)) { return st; }
+    st=GmuW2FaultCheck(&T->Fault,FALSE); if (!NT_SUCCESS(st)) { return st; }
+    KeMemoryBarrier(); J->FenceSeen=*fence; T->FenceBefore=J->FenceSeen;
+    if (J->FenceSeen!=T->LastSeq) { return STATUS_IO_DEVICE_ERROR; }
+    GmuW3CpSnapshot(X,T,FALSE,fence); T->Checks=1;
+    const ULONG seq=static_cast<ULONG>(J->Seq);
+    const ULONG packet[]={0x70460004,4,GmuW3FenceIova,0xFFFFFFFFUL,seq};
+    for (ULONG i=0;i<5;++i) { X->Words[(pos+i)%4096]=packet[i]; }
+    KeMemoryBarrier();
+    for (ULONG i=0;i<5;++i) if (X->Words[(pos+i)%4096]!=packet[i]) { return STATUS_IO_DEVICE_ERROR; }
+    const ULONGLONG ahbBegin=KeQueryInterruptTime(),begin=GmuW3Now();
+    WRITE_REGISTER_ULONG(X->Cp+7,T->RingTarget); ++C->WptrWrites; T->Checks|=2;
+    st=GmuP1Ahb(X->S,X->Cc,X->T,X->G,X->Cp,X->Gpu,X->Shadow,T->RingTarget,ahbBegin);
+    while (NT_SUCCESS(st))
+    {
+        st=GmuP1Live(X->S,X->Cc,X->T,X->G,X->Cp,X->Gpu,X->Shadow);
+        if (!NT_SUCCESS(st)) { break; }
+        KeMemoryBarrier(); J->FenceSeen=*fence; ++T->Polls;
+        if (J->FenceSeen==seq)
+        {
+            if (!(T->Checks&4)) { J->GpuUs=static_cast<ULONG>((GmuW3Now()-begin+9)/10); T->Checks|=4; }
+            // Drain the five words before allowing a heartbeat or next job to
+            // reuse the shared ring. Shadow may trail the event write briefly.
+            if (C->Rptr==T->RingTarget && C->ShadowAfter==T->RingTarget && C->WptrAfter==T->RingTarget &&
+                READ_REGISTER_ULONG(X->Cp+0x12A)==0 && !(READ_REGISTER_ULONG(X->Gpu+0x210)&~1UL))
+            { T->Checks|=8; break; }
+        }
+        else if (J->FenceSeen!=T->LastSeq) { C->Reason=13; st=STATUS_IO_DEVICE_ERROR; break; }
+        if (GmuW3Now()-begin>=1000000) { C->Reason=16; st=STATUS_IO_TIMEOUT; break; }
+        KeStallExecutionProcessor(20);
+    }
+    J->Rptr=C->Rptr; J->Wptr=C->WptrAfter;
+    if (!(T->Checks&4)) { J->GpuUs=static_cast<ULONG>((GmuW3Now()-begin+9)/10); }
+    KeMemoryBarrier(); T->FenceAfter=*fence; J->FenceSeen=T->FenceAfter;
+    GmuW3CpSnapshot(X,T,TRUE,fence);
+    const NTSTATUS sampled=GmuW2FaultSnapshot(X->S->Smmu,&unused,&T->Fault,TRUE,NULL);
+    if (!NT_SUCCESS(st)) { return st; }
+    if (!NT_SUCCESS(sampled)) { return sampled; }
+    st=GmuW2FaultCheck(&T->Fault,TRUE); if (!NT_SUCCESS(st)) { return st; }
+    T->Checks|=16; X->W->W2Extra+=5; T->LastSeq=seq;
+    return STATUS_SUCCESS;
+}
 static NTSTATUS GmuP1PublishHandover(HANDLE Params)
 {
     NTSTATUS st=GmuStep(Params,0x2246); // still EpiGpuProbeStep before first handover
@@ -7767,6 +7887,24 @@ static NTSTATUS GmuP1Run(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const GMU_
                 if (NT_SUCCESS(st)) { EpiW2bOpen(); st=GmuStep(Params,0x2245); }
                 // WDDM may now create its worker: self-test has restored the
                 // screen and its root/data requests have a live receiver.
+                if (NT_SUCCESS(st) && S->W3!=NULL)
+                {
+                    GMU_REGION* fence=GmuFind(S,GmuW3FenceIova,PAGE_SIZE);
+                    if (fence==NULL || fence->Va==NULL || !fence->Mapped || fence->External ||
+                        *static_cast<volatile ULONG*>(fence->Va)!=0)
+                    { st=STATUS_INVALID_DEVICE_STATE; }
+                    else
+                    {
+                        st=GmuStep(Params,0x2500);
+                        if (NT_SUCCESS(st))
+                        {
+                            EpiW3Open(); S->W3->State=1;
+                            S->W3->FencePaLow=static_cast<ULONG>(fence->Pa.QuadPart);
+                            S->W3->FencePaHigh=static_cast<ULONG>(static_cast<ULONGLONG>(fence->Pa.QuadPart)>>32);
+                            GmuW3Diag(Diag,S->W3,TRUE);
+                        }
+                    }
+                }
                 if (NT_SUCCESS(st)) { st=GmuP1PublishHandover(Params); }
             }
             else
@@ -7775,11 +7913,33 @@ static NTSTATUS GmuP1Run(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const GMU_
                 EpiGpuSessionSetCause(4); // no handover on a disabled/missing P-2 mailbox
             }
         }
+        ULONGLONG nextBeat=KeQueryInterruptTime();
         while (NT_SUCCESS(st))
         {
             if (G->BeatsSubmitted>=GmuP1MaxBeats || KeQueryInterruptTime()-g_GmuP1Handover>=6600000000ULL) { EpiGpuSessionSetCause(3); break; }
             const ULONG woke=p2Open ? EpiGpuSessionWaitRequest(100) : (EpiGpuSessionWait(100) ? 1UL : 0UL);
             if (woke==1) { GmuStep(Params,0x2220); break; }
+            if (S->W3!=NULL)
+            {
+                EPI_W3_JOB job={};
+                if (EpiW3Take(&job))
+                {
+                    GMU_W3_TRACE* z=S->W3; ++z->Jobs;
+                    if (woke==3) { ++z->WakeJobs; }
+                    st=GmuW3Run(&px,&job,z); job.Status=st; z->Last=job;
+                    z->SumGpuUs+=job.GpuUs;
+                    if (job.GpuUs>z->MaxGpuUs) { z->MaxGpuUs=job.GpuUs; }
+                    if (NT_SUCCESS(st)) { ++z->Good; }
+                    else { if (z->Failed++==0) { z->FirstBad=job; } z->State=2; }
+                    // W-3a lends no WDDM memory to the CP. On failure the CPU
+                    // work is complete, so release the worker before teardown.
+                    EpiW3Complete(&job);
+                    if (!NT_SUCCESS(st))
+                    {
+                        EpiGpuSessionSetCause(4); GmuW3Diag(Diag,z,TRUE); GmuStep(Params,0x250F); break;
+                    }
+                }
+            }
             if (w2b && EpiW2bTake(&S->W2Job))
             {
                 S->W2Pending=TRUE;
@@ -7807,10 +7967,12 @@ static NTSTATUS GmuP1Run(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const GMU_
                     }
                 }
             }
-            else
+            if (NT_SUCCESS(st) && ((S->W3==NULL && woke==0) ||
+                (S->W3!=NULL && (woke==0 || KeQueryInterruptTime()>=nextBeat))))
             {
                 const ULONG n=G->BeatsSubmitted;
                 st=GmuP1Beat(S,Cc,T,G,W,cp,gpu,rptr,hw,words);
+                nextBeat=KeQueryInterruptTime()+1000000; // keep heartbeats during a stream of wakeups
                 if (!NT_SUCCESS(st))
                 {
                     G->FailBeat=n; G->FailFence=hw[0x400/4]; G->FailRptr=C->Rptr; G->FailWptr=C->WptrAfter;
@@ -7821,9 +7983,11 @@ static NTSTATUS GmuP1Run(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const GMU_
             {
                 lastDiag=KeQueryInterruptTime(); GmuP1Diag(Diag,G);
                 if (Q!=NULL) { GmuP2Refresh(Q); EpiSetValue(Diag,L"GpuPresent",REG_BINARY,Q,sizeof(*Q)); }
+                GmuW3Diag(Diag,S->W3);
             }
         }
         if (p2Open) { EpiP2MailboxClose(); } // a request still waiting is cancelled; nothing is left behind
+        if (S->W3!=NULL) { S->W3->State=2; GmuW3Diag(Diag,S->W3); }
         GmuStep(Params,0x2230);
         // Final observation and registers, taken while the vote is still held.
         const ULONG reason=C->Reason;
@@ -8246,6 +8410,7 @@ struct GMU_BOOT_TRACES {
     GMU_B1_TRACE b1;
     GMU_P1_TRACE p1;
     GMU_P2_TRACE p2;
+    GMU_W3_TRACE w3;
     GMU_H1_WORK h1Work;
     GMU_GX_TRACE gx;
     GMU_CLOCK_TRACE clocks;
@@ -8290,6 +8455,7 @@ static VOID GmuBootTracesInit(GMU_BOOT_TRACES* p,BOOLEAN VoteGx,const ULONG* Dis
     GmuB1TraceInit(&p->b1);
     GmuP1TraceInit(&p->p1);
     GmuP2TraceInit(&p->p2);
+    GmuW3TraceInit(&p->w3);
     RtlZeroMemory(&p->h1Work,sizeof(p->h1Work)); p->h1Work.Completed=0xFFFFFFFF;
     RtlZeroMemory(&p->gx,sizeof(p->gx));
     p->gx.OobStatus=STATUS_NOT_FOUND; p->gx.HaltStatus=STATUS_NOT_FOUND; p->gx.SlumberStatus=STATUS_NOT_FOUND;
@@ -8357,7 +8523,7 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
                      BOOLEAN GxOn, BOOLEAN GxReg, BOOLEAN ClearHalt, BOOLEAN Secvid, BOOLEAN AddrMode, BOOLEAN Hwcg,
                      BOOLEAN GxCfg, BOOLEAN StageE, BOOLEAN StageF, BOOLEAN G1, const UCHAR* Sqe, ULONG SqeLen,
                      BOOLEAN G2, BOOLEAN G3, BOOLEAN G3b, BOOLEAN G3c, BOOLEAN G4, BOOLEAN G5, BOOLEAN G5b,
-                     BOOLEAN Z1,const UCHAR* Zap,ULONG ZapLen,BOOLEAN S1,BOOLEAN R1,BOOLEAN D1,const ULONG* Disp,BOOLEAN V1,BOOLEAN A1,BOOLEAN T1,BOOLEAN W1,BOOLEAN M1,BOOLEAN Q1,BOOLEAN H1,BOOLEAN B1,BOOLEAN P1,BOOLEAN P2,BOOLEAN W2b)
+                     BOOLEAN Z1,const UCHAR* Zap,ULONG ZapLen,BOOLEAN S1,BOOLEAN R1,BOOLEAN D1,const ULONG* Disp,BOOLEAN V1,BOOLEAN A1,BOOLEAN T1,BOOLEAN W1,BOOLEAN M1,BOOLEAN Q1,BOOLEAN H1,BOOLEAN B1,BOOLEAN P1,BOOLEAN P2,BOOLEAN W2b,BOOLEAN W3a)
 {
     PAGED_CODE();
     if (KeepCx == NULL) { return EPI_GMU_E_PRECOND; }
@@ -8365,6 +8531,7 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
     if (g_KeptGmu != NULL) { *KeepCx=TRUE; return EPI_GMU_E_TEARDOWN; }
     if (P2 && !P1) { return EPI_GMU_E_PRECOND; }
     if (W2b && !P2) { return EPI_GMU_E_PRECOND; }
+    if (W3a && !W2b) { return EPI_GMU_E_PRECOND; }
     if (P1 && !B1) { return EPI_GMU_E_PRECOND; }
     if (B1 && !H1) { return EPI_GMU_E_PRECOND; }
     if (H1 && !Q1) { return EPI_GMU_E_PRECOND; }
@@ -8468,6 +8635,7 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
     EpiSetValue(Diag,L"GpuSmmuGpuStreams",REG_BINARY,NULL,0);
     GMU_TEST* s=static_cast<GMU_TEST*>(ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(GMU_TEST),EPI_GMU_TAG));
     if (s==NULL) { ExFreePoolWithTag(p,EPI_GMU_TAG); return EPI_GMU_E_NOMEM; }
+    if (W3a) { s->W3=&p->w3; GmuW3Diag(Diag,s->W3); }
     for (ULONG i=0;i<RTL_NUMBER_OF(s->SmmuCbar);++i)
     {
         s->SmmuCbar[i][0]=i; s->SmmuCbar[i][1]=static_cast<ULONG>(STATUS_NOT_FOUND);
@@ -8488,6 +8656,7 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
     if (H1 && !GmuH1Plan(s)) { result=EPI_GMU_E_GPU_MEMORY; st=STATUS_INSUFFICIENT_RESOURCES; goto cleanup; }
     if (P2 && !GmuP2Plan(s)) { result=EPI_GMU_E_GPU_MEMORY; st=STATUS_INSUFFICIENT_RESOURCES; goto cleanup; }
     if (D1 && !GmuD1Plan(s)) { result=EPI_GMU_E_GPU_MEMORY; st=STATUS_INSUFFICIENT_RESOURCES; goto cleanup; }
+    if (W3a && !GmuW3Plan(s)) { result=EPI_GMU_E_GPU_MEMORY; st=STATUS_INSUFFICIENT_RESOURCES; goto cleanup; }
     // Confirm the CX window before accessing any GMU register.
     {
         const ULONG branchOffsets[]={0x1078,0x109C,0x1098,0x1204,0x5000};
@@ -8824,6 +8993,10 @@ cleanup:
             result=EPI_GMU_E_TEARDOWN; goto keep;
         }
     }
+    if (W3a)
+    {
+        EpiW3Close(); p->w3.State=3; GmuW3Diag(Diag,&p->w3,TRUE);
+    }
     if (GxCfg && p->gxCfg.CxWritten!=0)
     {
         p->gxCfg.CxRestoreStatus=GmuGxCfgRestore(s,Params,&p->gxCfg,&p->gx);
@@ -8944,6 +9117,11 @@ keep:
     if (p->gbif.Attempted) { GmuGbifDiag(Diag,&p->gbif); }
     if (p->hfi.Attempted) { GmuHfiDiag(Diag,&p->hfi); }
     g_KeptGmu=s; *KeepCx=TRUE;
+    if (W3a)
+    {
+        p->w3.State=4; GmuW3Diag(Diag,&p->w3,TRUE);
+        s->W3=NULL; // traces are freed below; the quarantined fence page remains in s->Regions
+    }
     EpiSetDword(Diag,L"GpuGmuStatus",result); EpiSetDword(Diag,L"GpuGmuKeepCx",1);
     GmuText(Text,TextCch,L"gmu_keep_cx",1);
     if (P1) { GmuP1Final(Params,Diag,&p->p1,result,TRUE,P2 ? &p->p2 : NULL); }

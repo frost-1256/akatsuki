@@ -17,6 +17,7 @@
 #include "epi_hw.hxx"
 #include "epi_gmu.hxx"
 #include "epi_present.hxx"
+#include "epi_w3.hxx"
 extern "C" {
 #include <ntstrsafe.h>
 }
@@ -869,7 +870,8 @@ static ULONG EpiGpuCxTest(HANDLE hParams, HANDLE hDiag, ULONG Flags, ULONG Flags
                                                (Flags2 & EPI_GMU_PROBE2_B1) ? TRUE : FALSE,
                                                (Flags2 & EPI_GMU_PROBE2_P1) ? TRUE : FALSE,
                                                (Flags2 & EPI_GMU_PROBE2_P2) ? TRUE : FALSE,
-                                               (Flags2 & EPI_GMU_PROBE2_W2B) ? TRUE : FALSE);
+                                               (Flags2 & EPI_GMU_PROBE2_W2B) ? TRUE : FALSE,
+                                               (Flags2 & EPI_GMU_PROBE2_W3A) ? TRUE : FALSE);
         EpiSetDword(hDiag, L"GpuGmuStatus", gmuStatus);
         if (gmuStatus != EPI_GMU_OK) { status = 16; }
         // No further probes after boot, especially when teardown retained the CX window.
@@ -1254,6 +1256,15 @@ struct EPI_GPU_SESSION {
     volatile LONG Ready;
 };
 static EPI_GPU_SESSION* volatile g_GpuSession=NULL;
+// Static lifetime: a worker publishing just as the session is reaped may still
+// signal this event safely. No pointer into the freed session is needed.
+static KEVENT g_GpuOwnerWake;
+static volatile LONG g_GpuOwnerWakeReady=0;
+VOID EpiGpuSessionWake()
+{
+    if (InterlockedCompareExchange(&g_GpuOwnerWakeReady,0,0)==1)
+    { KeSetEvent(&g_GpuOwnerWake,IO_NO_INCREMENT,FALSE); }
+}
 BOOLEAN EpiGpuSessionActive(VOID) { return g_GpuSession!=NULL; }
 VOID EpiGpuSessionHandover(VOID)
 { EPI_GPU_SESSION* s=g_GpuSession; if (s!=NULL) { InterlockedExchange(&s->Ready,1); KeSetEvent(&s->HandoverEvent,IO_NO_INCREMENT,FALSE); } }
@@ -1301,15 +1312,16 @@ VOID EpiP2Stats(EPI_P2_STATS* Stats)
     Stats->RawCount=words>64 ? 64 : words;
     RtlCopyMemory(Stats->Raw,&p,Stats->RawCount*sizeof(ULONG));
 }
-// 0 timeout, 1 stop requested, 2 a present request is waiting. Only valid while the present mailbox is open.
+// 0 timeout, 1 stop, 2 present, 3 owner wake. Stop has priority over queued work.
 ULONG EpiGpuSessionWaitRequest(ULONG Milliseconds)
 {
     EPI_GPU_SESSION* s=g_GpuSession; if (s==NULL) { return 1; }
-    PVOID objects[2]={&s->StopEvent,EpiPresentRequestEvent()};
+    PVOID objects[3]={&s->StopEvent,EpiPresentRequestEvent(),&g_GpuOwnerWake};
     LARGE_INTEGER t; t.QuadPart=-static_cast<LONGLONG>(Milliseconds)*10000;
-    const NTSTATUS w=KeWaitForMultipleObjects(2,objects,WaitAny,Executive,KernelMode,FALSE,&t,NULL);
+    const NTSTATUS w=KeWaitForMultipleObjects(3,objects,WaitAny,Executive,KernelMode,FALSE,&t,NULL);
     if (w==STATUS_WAIT_0) { return 1; }
     if (w==STATUS_WAIT_0+1) { return 2; }
+    if (w==STATUS_WAIT_0+2) { return 3; }
     return 0;
 }
 // Called by the present thread when a GPU present failed: the worker tears the GPU down. Never waits.
@@ -1392,6 +1404,12 @@ static NTSTATUS EpiGpuProbeStart(const EPI_HW_RESOURCES* pRes,PDEVICE_OBJECT Pdo
     if (Display!=NULL) { RtlCopyMemory(s->Display,Display,sizeof(s->Display)); }
     KeInitializeEvent(&s->StopEvent,NotificationEvent,FALSE);
     KeInitializeEvent(&s->HandoverEvent,NotificationEvent,FALSE);
+    if (InterlockedCompareExchange(&g_GpuOwnerWakeReady,-1,0)==0)
+    {
+        KeInitializeEvent(&g_GpuOwnerWake,SynchronizationEvent,FALSE);
+        InterlockedExchange(&g_GpuOwnerWakeReady,1);
+    }
+    else { KeClearEvent(&g_GpuOwnerWake); }
     g_GpuSession=s;
     HANDLE th=NULL;
     NTSTATUS st=PsCreateSystemThread(&th,THREAD_ALL_ACCESS,NULL,NULL,NULL,EpiGpuSessionThread,s);
