@@ -224,6 +224,75 @@ VOID EpiW2bClose()
     KeReleaseSpinLock(&g_W2Lock,irql);
 }
 
+// ---- Section 9.21.97 W-3b-0: ISR dispatch records and EpiWddmSyncIsr ----
+
+// Written by the ISR only (Interlocked), read by EpiWddmWriteTrace. They live for the driver load, so a VSync ISR
+// in DOD mode or before EpiWddmStart is counted as well.
+static struct
+{
+    volatile LONG Calls, ByMessage[4], GpuOurs, VsyncOurs, Neither, Both, GpuErrors, MaxUs;
+    volatile LONG LastFenceSeq, LastInt0, LastError;
+} g_EpiIsr;
+static PVOID volatile g_EpiIsrDxgk = NULL;   // const DXGKRNL_INTERFACE*
+
+VOID EpiWddmSetIsrInterface(_In_opt_ const DXGKRNL_INTERFACE* Dxgk)
+{
+    InterlockedExchangePointer(&g_EpiIsrDxgk, const_cast<DXGKRNL_INTERFACE*>(Dxgk));
+}
+
+NTSTATUS EpiWddmSyncIsr(_In_ EPI_SYNC_ISR_FN Fn, _In_opt_ PVOID Ctx, _Out_opt_ BOOLEAN* Ret)
+{
+    if (Ret != NULL) { *Ret = FALSE; }
+    if (Fn == NULL) { return STATUS_INVALID_PARAMETER; }
+    const DXGKRNL_INTERFACE* d = static_cast<const DXGKRNL_INTERFACE*>(ReadPointerAcquire(&g_EpiIsrDxgk));
+    if (d == NULL || d->DxgkCbSynchronizeExecution == NULL) { return STATUS_DEVICE_NOT_READY; }
+    BOOLEAN ret = FALSE;
+    // PKSYNCHRONIZE_ROUTINE and EPI_SYNC_ISR_FN have the same shape: BOOLEAN (PVOID).
+    const NTSTATUS st = d->DxgkCbSynchronizeExecution(d->DeviceHandle, reinterpret_cast<PKSYNCHRONIZE_ROUTINE>(Fn),
+                                                      Ctx, 0, &ret);
+    if (Ret != NULL) { *Ret = ret; }
+    return st;
+}
+
+VOID EpiWddmIsrRecord(ULONG MessageNumber, BOOLEAN Gpu, BOOLEAN Vsync, _In_ const EPI_GPU_ISR_RESULT* Result, ULONGLONG T0)
+{
+    InterlockedIncrement(&g_EpiIsr.Calls);
+    InterlockedIncrement(&g_EpiIsr.ByMessage[MessageNumber < 3 ? MessageNumber : 3]);
+    if (Gpu && Vsync) { InterlockedIncrement(&g_EpiIsr.Both); }
+    if (Gpu)
+    {
+        InterlockedIncrement(&g_EpiIsr.GpuOurs);
+        if (Result->Error) { InterlockedIncrement(&g_EpiIsr.GpuErrors); }
+        InterlockedExchange(&g_EpiIsr.LastFenceSeq, (LONG)Result->FenceSeq);
+        InterlockedExchange(&g_EpiIsr.LastInt0, (LONG)Result->Int0);
+        InterlockedExchange(&g_EpiIsr.LastError, Result->Error ? 1 : 0);
+    }
+    if (Vsync) { InterlockedIncrement(&g_EpiIsr.VsyncOurs); }
+    if (!Gpu && !Vsync) { InterlockedIncrement(&g_EpiIsr.Neither); }
+    ULONG64 qpc = 0;
+    const ULONGLONG us = (KeQueryInterruptTimePrecise(&qpc) - T0 + 9) / 10;
+    const LONG us32 = (us > 0x7FFFFFFFULL) ? 0x7FFFFFFF : (LONG)us;
+    for (LONG old = g_EpiIsr.MaxUs; us32 > old; old = g_EpiIsr.MaxUs)
+    {
+        if (InterlockedCompareExchange(&g_EpiIsr.MaxUs, us32, old) == old) { break; }
+    }
+}
+
+static VOID EpiWddmCopyIsr(_Inout_ EPI_WDDM_TRACE* T)
+{
+    T->IsrCalls = (ULONG)g_EpiIsr.Calls;
+    for (ULONG i = 0; i < 4; ++i) { T->IsrByMessage[i] = (ULONG)g_EpiIsr.ByMessage[i]; }
+    T->IsrGpuOurs = (ULONG)g_EpiIsr.GpuOurs;
+    T->IsrVsyncOurs = (ULONG)g_EpiIsr.VsyncOurs;
+    T->IsrNeither = (ULONG)g_EpiIsr.Neither;
+    T->IsrBoth = (ULONG)g_EpiIsr.Both;
+    T->IsrGpuErrors = (ULONG)g_EpiIsr.GpuErrors;
+    T->IsrMaxUs = (ULONG)g_EpiIsr.MaxUs;
+    T->IsrLastGpu.FenceSeq = (ULONG)g_EpiIsr.LastFenceSeq;
+    T->IsrLastGpu.Int0 = (ULONG)g_EpiIsr.LastInt0;
+    T->IsrLastGpu.Error = g_EpiIsr.LastError ? TRUE : FALSE;
+}
+
 NTSTATUS EpiWddmQueryRoot(EPI_WDDM* W,EPI_WDDM_ROOT_STATE* State)
 {
     if (W==NULL || State==NULL) { return STATUS_INVALID_PARAMETER; }
@@ -945,6 +1014,7 @@ static VOID EpiWddmWriteTrace(_Inout_ EPI_WDDM* W)
     if (!NT_SUCCESS(EpiOpenDiag(W->Pdo, &hParams, &hDiag))) { return; }
     W->T.Writes++;
     W->T.VsyncNotifies = (ULONG)W->Vsync->Notifies;
+    EpiWddmCopyIsr(&W->T);
     const EPI_WDDM_TRACE copy = W->T;   // counters may move while copying; one write may be slightly stale
     EpiSetValue(hDiag, L"WddmTrace", REG_BINARY, &copy, sizeof(copy));
     ZwFlushKey(hDiag);   // section 9.21.93: keep it across a forced reboot
@@ -1024,7 +1094,7 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW)
     W->Dxgk = Bdd->GetDxgkInterface();
     W->Pdo = Bdd->EpiPdo();
     W->Vsync = Bdd->EpiVsyncMut();
-    W->T.Version = 17;
+    W->T.Version = 18;
     W->T.Mode = g_EpiWddmMode;
     W->Profile = g_EpiWddmProfile;
     W->WddmVersion = EpiWddmVersionFor(W->Profile);

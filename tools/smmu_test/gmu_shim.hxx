@@ -404,6 +404,7 @@ static ULONG p1NoFenceBeat=0xFFFFFFFF,p1BadSlotBeat=0xFFFFFFFF,p1ErrorBeat=0xFFF
 static ULONGLONG p1StopTime=0,p1ReturnTime=0;
 static std::vector<ULONG> p1Writes;
 static ULONG p1ExtraWords=0;
+static bool w3bTrial=false;
 static bool w3Active=false,w3Hang=false,w3WrongFence=false;
 static volatile ULONG* w3Fence=nullptr;
 static ULONG w3Pubs=0;
@@ -580,12 +581,13 @@ inline void GmuMmioWrite(volatile ULONG* p,ULONG v) {
     if(w3Active && (p==GmuCfgReg(0x831) || p==GmuCfgReg(0x801) || p==GmuCfgReg(0x805))) { assert(false); }
     if(w3Active && p==GmuCfgReg(0x807) && g2Ring[*GmuCfgReg(0x806)]==0x70460004) {
         const ULONG pos=*GmuCfgReg(0x806),count=(v+4096-pos)%4096;
-        assert(count==5 && g2Ring[(pos+1)%4096]==4 && g2Ring[(pos+2)%4096]==0x70300000 &&
+        const bool irq=w3bTrial && g2Ring[(pos+1)%4096]==0x80000004;
+        assert(count==5 && g2Ring[(pos+1)%4096]==(irq ? 0x80000004UL : 4UL) && g2Ring[(pos+2)%4096]==(irq ? 0x70300004UL : 0x70300000UL) &&
             g2Ring[(pos+3)%4096]==0xFFFFFFFF && w3Fence);
         assert((*GmuCfgReg(0x801)&0x1FFFF)==0x1FFFF);
         ++w3Pubs; *p=v; gPages[2][0x313]=0;
         if(!w3Hang) {
-            *w3Fence=g2Ring[(pos+4)%4096]^(w3WrongFence ? 0x100UL : 0UL);
+            w3Fence[irq ? 1 : 0]=g2Ring[(pos+4)%4096]^(w3WrongFence ? 0x100UL : 0UL);
             *g2Shadow=v; *GmuCfgReg(0x806)=v; *GmuCfgReg(0x92A)=0; *GmuCfgReg(0x210)=1;
             p1ExtraWords+=5;
         }
@@ -1179,3 +1181,7 @@ inline void GmuFree(void* p,SIZE_T,int) { assert(allocations.erase(p)==1); _alig
 #define EpiSetDword GmuDword
 #define MmAllocateContiguousMemorySpecifyCache GmuAlloc
 #define MmFreeContiguousMemorySpecifyCache GmuFree
+
+#ifndef STATUS_DEVICE_NOT_READY
+#define STATUS_DEVICE_NOT_READY (-11)
+#endif

@@ -2,6 +2,13 @@
 #define EPI_GMU_HOST_TEST
 #include "../../src/epinephrine/epi_zap.cxx"
 #include "../../src/epinephrine/epi_gmu.cxx"
+// The IRQ controller has independent tests executing its production source.
+static ULONG irqWaits=0,irqArms=0,irqDisarms=0;
+ULONG EpiGpuIrqExpectedMask() { return 0; }
+VOID EpiGpuIrqSnapshot(EPI_GPU_IRQ_TRACE*) {}
+NTSTATUS EpiGpuIrqTryArm(volatile ULONG*,volatile ULONG*,volatile ULONG*,EPI_GPU_IRQ_LIVE_FN,PVOID,EPI_GPU_IRQ_TRACE*) { ++irqArms; return STATUS_DEVICE_NOT_READY; }
+NTSTATUS EpiGpuIrqDisarm(EPI_GPU_IRQ_TRACE*) { ++irqDisarms; return STATUS_SUCCESS; }
+NTSTATUS EpiGpuIrqWaitDelivery(EPI_GPU_IRQ_TRACE*,ULONG) { ++irqWaits; return STATUS_IO_TIMEOUT; }
 // P-2 present-side stubs (the real ones are in epi_gpu.cxx / epi_present.cxx): a scripted mailbox. Every request taken must be
 // completed exactly once, and SourceReleased must come before a successful completion.
 struct P2ReqRec { ULONG AtWait; std::vector<EPI_P2_RECT> Rects; const UCHAR* Src; LONG Pitch; bool Taken=false,Released=false,Done=false; NTSTATUS Status=1; ULONG Chunks=0,MaxInFlight=0,FailReason=0; };
@@ -413,6 +420,10 @@ static void GpuHeapUnitCases() {
 }
 int main(int argc,char** argv) {
     GpuHeapUnitCases();
+    assert(EpiGmuProbe2Valid(0xBFFFFE80,0x7FFF));
+    assert(EpiGmuWddmProbeValid(1,2,0xBFFFFE80,0x7FFF));
+    assert(!EpiGmuWddmProbeValid(1,2,0xBFFFFE80,0x5FFF));
+    assert(!EpiGmuWddmProbeValid(1,1,0xBFFFFE80,0x7FFF));
     std::vector<UCHAR> f=Image(); BOOLEAN keep=false;
     // Probe2 is optional, but R-1 must have exactly the full S-1 value and no unknown bits.
     assert(EpiGmuProbe2Valid(0,0) && EpiGmuProbe2Valid(0x80,0) && EpiGmuProbe2Valid(0xBFFFFE80,1));
@@ -2994,6 +3005,28 @@ int main(int argc,char** argv) {
                 if(bad==0) assert(p1.Cp.Reason==16 && j.GpuUs>=100000 && j.FenceSeen==0 && z3.Cp.After.Done==0);
                 assert(w3Pubs==1 && hwork.W2Extra==0); w3Active=false; testW2FaultScript=false;
             }
+            // W-3b-0 actual trial producer: wrapping ring, separate DWORD,
+            // IRQ event format, no base rewrite; then W-3a continues at +5.
+            for(ULONG cursor:{1363UL,4094UL}) {
+                prepW3(cursor); w3bTrial=true; irqWaits=0;
+                probe.Irq={}; w3Fence[0]=55;
+                assert(GmuW3bTrial(&wx,w3Fence)==STATUS_IO_TIMEOUT && irqWaits==1);
+                assert(probe.Irq.TrialIssued==1 && probe.Irq.MarkerSeen==0xB3000001);
+                assert(w3Fence[0]==55 && w3Fence[1]==0xB3000001 && hwork.W2Extra==cursor-1363+5);
+                assert(*GmuCfgReg(0x806)==(cursor+5)%4096 && w2Switches==0);
+                w3bTrial=false; w3Fence[0]=0; EPI_W3_JOB j=fenceJob(1);
+                assert(GmuW3Run(&wx,&j,&z3)==0 && j.FenceSeen==1 && w3Pubs==2);
+                w3Active=false;
+            }
+            // NOT_READY is retried by the actual owner loop, without a trial
+            // submission. Stop still reaches disarm before local map teardown.
+            probe.W3=nullptr; w3Active=false; cpSmmu.wddm=false; testFaultFsr=2;
+            prepP2(true); attachW3(); probe.W3=&z3; probe.W3b0=true; probe.Irq={};
+            cpSmmu.wddm=true; testFaultFsr=0; w3Script.clear(); w3Mailbox=nullptr;
+            w3Open=w3WakePending=false; irqArms=irqDisarms=irqWaits=0; p1StopAfter=4;
+            const NTSTATUS notReadyResult=runP2();
+            assert(notReadyResult==0 && irqArms>=2 && irqWaits==0 && irqDisarms==1 && w3Pubs==0);
+            finalP2(EPI_GMU_OK,false); EpiW3Close(); probe.W3b0=false; probe.W3=nullptr; w3Active=false;
             // Real owner-loop integration: publication wakes immediately rather
             // than incurring each simulated 100ms wait; heartbeat and W-3 share
             // the actual ring cursor. Failure completes the taken job once.

@@ -242,6 +242,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
         }
     }
     m_Flags.DriverStarted = TRUE;
+    EpiWddmSetIsrInterface(&m_DxgkInterface);   // W-3b: EpiWddmSyncIsr from here until StopDevice
     *pNumberOfViews = MAX_VIEWS;
     *pNumberOfChildren = MAX_CHILDREN;
 
@@ -256,6 +257,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StopDevice(VOID)
     // Stop the receiver first, while WDDM's borrowed root/data are still alive.
     // Detach completes/cancels any pending W-2b job before the worker is freed.
     EpiGpuSessionStop(1);
+    EpiWddmSetIsrInterface(NULL);   // the GPU owner (the only EpiWddmSyncIsr caller) is gone
     EpiWddmStop(&m_Wddm);
     EpiVsyncStop(&m_Vsync);
     EpiDsiStop(&m_Dsi);
@@ -961,10 +963,16 @@ NTSTATUS BASIC_DISPLAY_DRIVER::GetScanLine(_Inout_ DXGKARG_GETSCANLINE* pGetScan
 
 BOOLEAN BASIC_DISPLAY_DRIVER::InterruptRoutine(_In_  ULONG MessageNumber)
 {
-    UNREFERENCED_PARAMETER(MessageNumber);
-
-    // Epinephrine (WP2b-3e): INTF1 frame interrupt in hardware VSync mode; everything else is not ours.
-    return EpiVsyncIsr(&m_Vsync);
+    // Epinephrine W-3b-0 (section 9.21.97): the GPU first (EpiGpuIsr touches no MMIO unless armed), then the INTF1
+    // frame interrupt in hardware VSync mode (WP2b-3e). Both are asked every time: whether IRQ 332 and the MDP
+    // interrupt share a line is not known.
+    ULONG64 qpc = 0;
+    const ULONGLONG t0 = KeQueryInterruptTimePrecise(&qpc);
+    EPI_GPU_ISR_RESULT gpuResult = {};
+    const BOOLEAN gpu = EpiGpuIsr(&gpuResult);
+    const BOOLEAN vsync = EpiVsyncIsr(&m_Vsync);
+    EpiWddmIsrRecord(MessageNumber, gpu, vsync, &gpuResult, t0);
+    return (gpu || vsync) ? TRUE : FALSE;
 }
 
 VOID BASIC_DISPLAY_DRIVER::ResetDevice(VOID)

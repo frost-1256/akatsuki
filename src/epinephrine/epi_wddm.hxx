@@ -11,6 +11,7 @@
 #pragma once
 #include "epi_w2b.hxx"
 #include "epi_w3.hxx"
+#include "epi_w3b.hxx"
 // Include after BDD.hxx.
 
 // Segments (same layout as ROS): 1 = aperture (DMA and paging buffers), 2 = video memory (physically contiguous
@@ -206,10 +207,28 @@ typedef struct _EPI_WDDM_TRACE
     ULONG W3Reserved;            // 0; keeps W3Last 8-byte aligned
     EPI_W3_JOB W3Last;
     EPI_W3_JOB W3LastBad;        // first failed job, retained
+    // Version 18 (section 9.21.97 W-3b). ISR calls since driver load (copied from the ISR counters when written).
+    ULONG IsrCalls;
+    ULONG IsrByMessage[4];       // by MessageNumber (3 = 3 or more)
+    ULONG IsrGpuOurs, IsrVsyncOurs, IsrNeither, IsrBoth; // EpiGpuIsr TRUE / VSync TRUE / neither / both
+    ULONG IsrGpuErrors;          // EpiGpuIsr TRUE with Result.Error
+    ULONG IsrMaxUs;              // longest InterruptRoutine (EpiGpuIsr + VSync ISR)
+    EPI_GPU_ISR_RESULT IsrLastGpu; // last Result of an EpiGpuIsr TRUE
+    // W-3b-1 / W-3b-2 (zero until then)
+    ULONG W3bIrqFences, W3bIsrDup, W3bIsrUnknown, W3bLastIrqFence;
+    ULONG W3bInFlightMax, W3bDrainFences;
+    ULONG W3bSubmitToIrqSumUs, W3bSubmitToIrqMaxUs;
 } EPI_WDDM_TRACE;
-// No implicit padding in the version 17 tail (tools/decw1.py reads it by position).
+// No implicit padding in the version 17/18 tails (tools/decw1.py reads them by position).
 static_assert(FIELD_OFFSET(EPI_WDDM_TRACE, W3Last) == FIELD_OFFSET(EPI_WDDM_TRACE, W2Disabled) + 40, "WddmTrace v17 layout");
-static_assert(sizeof(EPI_WDDM_TRACE) == FIELD_OFFSET(EPI_WDDM_TRACE, W3LastBad) + sizeof(EPI_W3_JOB), "WddmTrace v17 size");
+static_assert(FIELD_OFFSET(EPI_WDDM_TRACE, IsrCalls) == FIELD_OFFSET(EPI_WDDM_TRACE, W3LastBad) + sizeof(EPI_W3_JOB), "WddmTrace v18 layout");
+static_assert(sizeof(EPI_WDDM_TRACE) == FIELD_OFFSET(EPI_WDDM_TRACE, W3bSubmitToIrqMaxUs) + sizeof(ULONG), "WddmTrace v18 size");
+
+// Section 9.21.97 W-3b-0. bdd.cxx publishes its DXGKRNL_INTERFACE for EpiWddmSyncIsr at the end of a successful
+// StartDevice and withdraws it (NULL) in StopDevice after the GPU session has stopped.
+VOID EpiWddmSetIsrInterface(_In_opt_ const DXGKRNL_INTERFACE* Dxgk);
+// Called by BASIC_DISPLAY_DRIVER::InterruptRoutine (DIRQL) after both ISRs ran. T0 = KeQueryInterruptTimePrecise.
+VOID EpiWddmIsrRecord(ULONG MessageNumber, BOOLEAN Gpu, BOOLEAN Vsync, _In_ const EPI_GPU_ISR_RESULT* Result, ULONGLONG T0);
 
 typedef struct _EPI_WDDM EPI_WDDM;
 struct EPI_WDDM_ROOT_STATE {

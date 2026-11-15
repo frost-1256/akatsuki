@@ -7788,6 +7788,113 @@ v129 の実機結果（2026-11-15）：W-3a 成功。WDDM の fence がすべて
 - 問題：worker 側の `W3SumUs` / `W3MaxUs` が 0 だった。`EpiW3Fence` が `KeQueryInterruptTime` で測っていたため、クロック tick より短い待ちは 0 になる。tick を超えた job は 1 件もなかったので、平均 1 ms 未満という条件はこの範囲では満たしている。ただし、正確な値は取れていない。`KeQueryInterruptTimePrecise`（100 ns 単位を µs に切り上げ）に直した（v130 用。ホスト試験、scratchpad の写しでの ARM64 build、stack check、SMMU / GMU / w3 の全ホスト試験に合格）。
 - 取得物は scratchpad の `Trace_v129a.bin`、`Fence_v129a.bin`（動作中）、`Trace_v129b.bin`、`Fence_v129b.bin`（停止後）、`steps_v129.txt`。
 
+#### 9.21.97 W-3b の仕様：fence の完了を GPU の割り込み（IRQ 332）で受け、複数の job を同時に GPU に置く（仕様のみ、未実装）
+
+**目的：** W-3a（v129）では、fence の完了を owner thread の polling で確かめ、worker は 1 件ごとに完了を待っていた。W-3b では、CP が fence を書いた時点で GPU の割り込みを上げさせ、ISR から dxgkrnl に完了を通知する。また、worker は完了を待たずに次の submission に進み、複数の job を同時に GPU に置く。W-3b で確かめたいのは次の 3 つ：
+
+- IRQ 332（GIC SPI 300、§1 の表）が Epinephrine の `DxgkDdiInterruptRoutine` に届くこと。
+- ISR → `DxgkCbNotifyInterrupt`（DMA_COMPLETED）→ DPC → `DxgkCbNotifyDpc` の経路で、すべての fence が順に完了すること。
+- 複数の job を同時に GPU に置いても、fence が順番どおりに完了し、取りこぼしも重複もないこと。
+
+**前提：** v129 の W-3a（`EpiGpuProbe2=0x3FFF`）。W-3b の opt-in は別の bit にする（案：bit14 = 0x4000、W-3a を前提とする。名前と値はユーザーが決める）。opt-in がない起動では、W-3a の動きを変えない。
+
+**段階：** 割り込みの経路が未確認なので、3 段に分ける。各段は前の段が実機で通ってから進む。
+
+| 段 | 内容 | 合格の目安 |
+|---|---|---|
+| W-3b-0 | 割り込みが届くかだけを確かめる。owner が StartDevice の戻った後（session の loop の中、armed にした後）に、IRQ ビット付きの `CP_EVENT_WRITE` を 1 つだけ投入する。armed にする `EpiWddmSyncIsr` は StartDevice が成功して戻るまで使えない（STATUS_DEVICE_NOT_READY）。DXGK の ISR は数えるだけにする。完了の判定は W-3a の polling のまま | ISR が GPU の割り込みとして 1 回以上呼ばれ、割り込みが止まる（storm にならない）。VSync の ISR が今までどおり動く |
+| W-3b-1 | 完了の通知を ISR に移す。同時に GPU に置く job は 1 件のまま。owner は polling で完了を待たない（watchdog だけ残す） | すべての fence が ISR の経路で完了する。`W3Fallback=0` |
+| W-3b-2 | worker が完了を待たずに次の job を置く。同時に GPU に置く job を最大 N 件（案：8）にする | fence の順序が保たれる。in flight の最大が 2 以上になる |
+
+**仕事は今までどおり CPU が先に終える：** W-3b でも、submission の仕事（paging の記録の実行）は worker が CPU で行ってから job を置く。CP がするのは fence の書き込みだけ。W-3a と同じく、CP が失敗しても CPU engine に戻ればデータは壊れない。ただし W-3b-2 では、GPU に置いたまま完了していない job が残っていることがある。CPU engine に戻るときは、その job の fence より後の fence を先に報告しないこと（後述）。
+
+**割り込みの経路（W-3b-0 から）：**
+
+- GPU 側（ユーザー）：
+  - `RBBM_INT_0_MASK`（0x038）で、CACHE_FLUSH_TS（`RBBM_INT_0_STATUS` の bit20、§9.21.9 の G-3b の記録）だけを有効にする。エラー系の bit（CP_AHB_ERROR bit1、CP_HW_ERROR bit9、HANG_DETECT bit23、UCHE_OOB_ACCESS bit24）を有効にするかどうかは、ユーザーが決める。有効にする場合、ISR はそれをエラーとして owner に伝えるだけにする。
+  - W-3 の fence の `CP_EVENT_WRITE` に IRQ ビット（event DWORD の bit31。G-3b では 0 にしていた、§9.21.8）を立てる。heartbeat / W-2b / P-2 の packet には立てない。
+  - 割り込みの確認と clear（`RBBM_INT_0_STATUS` を読み、立っている bit を clear の register に書く）は、ユーザーが owner 側の関数として書く。clear の register と書き方は、Linux の a6xx の定義で確かめてから決める [U]。
+- DXGK 側（私）：`BASIC_DISPLAY_DRIVER::InterruptRoutine`（`bdd.cxx:962`）は、今は `EpiVsyncIsr` しか呼ばない。W-3b では、先に GPU 側の ISR の関数を呼び、次に `EpiVsyncIsr` を呼ぶ。どちらかが自分の割り込みと答えたら TRUE を返す。IRQ 332 と MDP の割り込みが別の線か同じ線かは確かめていない [U]。したがって、両方を毎回確かめる形にする。
+- MessageNumber：line-based の割り込みでの `MessageNumber` の値と、3 つの interrupt resource（`Resources` の `irq v81A` / `vB1B` / `vA1B`）のどれが IRQ 332 かは、確かめていない [U]。W-3b-0 の ISR は、`MessageNumber` ごとの呼び出し回数と、GPU 側の関数が「自分の割り込み」と答えた回数を記録する。
+
+**GPU 側の ISR の関数（ユーザーが書く。DXGK 側からは呼ぶだけ）：**
+
+- 形（案）：`BOOLEAN EpiGpuIsr(EPI_GPU_ISR_RESULT* Result)`。DIRQL で呼ばれ、ブロックせず、registry や allocation を使わない。
+- 割り込みが GPU のものでない、または GPU が armed でない（後述）ときは、MMIO に触らずに FALSE を返す。
+- GPU のものなら、割り込みを確認して clear し、TRUE を返す。`Result` には次を入れる。
+  - `FenceSeq`：fence page から読んだ最後の `Seq`（32 bit）
+  - `Status`：立っていた bit（INT0 の生の値）
+  - `Error`：エラー系の bit が立っていたかどうか
+- **armed の規則：** ISR が GPU の MMIO に触ってよいのは、GX が ON で、MMIO の map が有効な間だけである。owner は、GX が ON になって割り込みを有効にした後に armed にする。また、GX を OFF にする前、または map を外す前に armed を外す。armed を外すのは、ISR と同期した状態（下の `EpiWddmSyncIsr`）で行う。そうすれば、armed を外した後に ISR が MMIO に触ることはない。armed の間でも、GX の電源が落ちていないことを ISR が毎回確かめられる軽い方法があるか（MMIO を読まずに済むか）は、ユーザーが決める。
+- DXGK 側が用意するもの：`NTSTATUS EpiWddmSyncIsr(BOOLEAN (*Fn)(PVOID), PVOID Ctx)`。`DxgkCbSynchronizeExecution` で、`Fn` を ISR と同じ DIRQL で同期して実行する。owner はこの関数で armed を付けたり外したりする。WDDM adapter がない（DOD の）ときは STATUS_DEVICE_NOT_READY を返す。そのときは armed にしない。
+
+**完了の通知（W-3b-1 から、DXGK 側）：**
+
+- worker は job を置くとき、DXGK 側の小さな表（in flight の表、最大 N 件の ring）に `Seq → SubmissionFenceId` を書き、memory barrier の後で job を公開する。ISR はこの表を lock なしで読む（DIRQL）。表に書くのは worker だけで、ISR は読むだけにする。
+- ISR は GPU 側の関数が返した `FenceSeq` から、完了した中で最も新しい job を表で探す。完了した `SubmissionFenceId` を `DXGK_INTERRUPT_DMA_COMPLETED` で `DxgkCbNotifyInterrupt` に渡し、`DxgkCbQueueDpc` を呼ぶ。fence は単調に増えるので、間の job も完了したことになる。dxgkrnl の規則（DMA_COMPLETED は最後に完了した fence を報告する）とも合う。
+- `LastDoneFence` の更新と trace の数え上げは ISR で行う（Interlocked）。DPC（今の `BASIC_DISPLAY_DRIVER::DpcRoutine`）は今までどおり `DxgkCbNotifyDpc` を呼ぶ。
+- 同じ `FenceSeq` が 2 回来た場合や、表にない値が来た場合は、通知しない。どちらも数えておく（`W3bIsrDup` / `W3bIsrUnknown`）。
+
+**owner の役目（W-3b-1 から、ユーザー）：**
+
+- job を取ったら、W-3a と同じ 5 DWORD（IRQ ビット付き）を ring に置き、WPTR を進める。完了を polling では待たない。
+- watchdog：最も古い in flight の job が 100 ms 以内に完了しない場合（fence page の値で判定する）は、W-3a と同じく session を止める。止める前に armed を外す。
+- 完了した job は、`EpiW3Complete` で worker 側にも返す（診断のため）。ただし、dxgkrnl への通知は ISR が先に行っている。worker はこの完了を待たない（W-3b-2）。
+
+**mailbox の変更（W-3b-2、DXGK 側と owner 側）：** W-3a の 1 件だけの受け渡しを、N 件の queue にする。`EPI_W3_JOB` の形（64 byte）は変えない。関数の名前と形（Open / Take / Complete / Close）も、W-3a と同じにする。Take は古い順に 1 件ずつ返す。Complete は `Seq` の順に来ることを前提にする（順序が違えば失敗として扱う）。
+
+**CPU engine に戻るとき（W-3b-2）：** job が失敗したとき、または mailbox が閉じたときは、次の順で戻る。
+
+1. 新しい job を置くのを止める。
+2. owner の detach を待つ。detach の後、owner は `EpiW3Close` で、GPU に置いたまま完了しなかった job をすべて STATUS_CANCELLED で返す。
+3. worker は、返ってきた job の fence を、古い順に CPU engine で報告する（仕事は CPU で終わっている）。その後の submission は今までどおり CPU engine で報告する。
+
+ISR が報告した fence より古い fence を、CPU engine が後から報告しないこと（`LastDoneFence` より大きいものだけを報告する）。
+
+**preemption：** いまの CPU engine は、DMA buffer の境目で preemption を報告している（`DXGK_INTERRUPT_DMA_PREEMPTED`）。W-3b では、GPU に置いた job は取り消さず、完了を待つ。まだ置いていない submission だけを preemption で落とす。報告する `LastCompletedFenceId` は、ISR が最後に報告した fence にする。GPU の中断を伴う本当の preemption は W-3d で扱う。
+
+**診断（DXGK 側）：** `WddmTrace` を version 18 にする。
+
+- ISR：`IsrCalls`、`IsrByMessage[4]`、`IsrGpuOurs`、`IsrVsyncOurs`、`IsrNeither`、`IsrMaxUs`
+- 完了：`W3bIrqFences`（ISR が報告した fence の数）、`W3bIsrDup`、`W3bIsrUnknown`、`W3bLastIrqFence`、`W3bInFlightMax`、`W3bDrainFences`（CPU engine に戻るときに報告した fence の数）
+- 時間：`W3bSubmitToIrqSumUs` / `MaxUs`（job を置いてから ISR がその fence を報告するまで。`KeQueryInterruptTimePrecise` を使う）
+
+owner 側の診断（armed の状態、INT0 の生の値、watchdog など）は、`GpuWddmFence` を拡張するかどうかも含めて、ユーザーが決める。
+
+**実機の合格条件：**
+
+- W-3b-0：`IsrGpuOurs` が 1 以上で、`IsrCalls` が増え続けない（storm にならない）。VSync の通知（`VsyncNotifies`）が今までどおり増え、DWM の表示が変わらない。
+- W-3b-1：opt-in の後、すべての fence が `W3bIrqFences` で報告される。`W3Fallback=0`、TDR なし、`LastSubmitFence = LastDoneFence`。
+- W-3b-2：上に加えて `W3bInFlightMax` が 2 以上。`W3bIsrDup` / `W3bIsrUnknown` が 0。停止時に `KeepCx=0` で、armed が外れていること。
+
+**分担：**
+
+- 私：`bdd.cxx` の `InterruptRoutine` の呼び分け、`EpiWddmSyncIsr`、in flight の表と ISR からの DMA_COMPLETED、worker を待たない形と CPU engine への戻り（mailbox の DXGK 側）、preemption の扱い、`WddmTrace` v18、ホスト試験の DXGK 側。
+- ユーザー：`RBBM_INT_0_MASK` と IRQ ビット、`EpiGpuIsr`（確認と clear、armed の規則）、owner の非 polling の投入と watchdog、mailbox の owner 側、owner の診断。
+
+**範囲外：** paging の中身の CP での実行（W-3c）、TDR と reset、GPU を中断する preemption（W-3d）、render の IB（W-5）、電源管理（W-7。W-3b の間、GX は session 中ずっと ON の前提）。
+
+W-3b-0 の DXGK 側の実装（v130 の owner 側と合わせて実機で合格。下記）：
+
+- `src/epinephrine/epi_w3b.hxx`（新規）：`EPI_GPU_ISR_RESULT`（12 byte：FenceSeq、Int0、Error、予約 3 byte）、`EpiGpuIsr`（owner 側が実装。DOD / WDDM のどちらでも、この adapter のすべての割り込みで DIRQL で呼ばれる。armed でなければ MMIO に触らずに FALSE）、`EpiWddmSyncIsr(Fn, Ctx, Ret)`（DXGK 側）。
+- `EpiWddmSyncIsr`：`bdd.cxx` が StartDevice の成功の最後に `EpiWddmSetIsrInterface(&m_DxgkInterface)` で公開し、StopDevice で GPU session を止めた直後に NULL に戻す。その間だけ `DxgkCbSynchronizeExecution` で `Fn` を ISR と同期して実行する。それ以外のときは `Fn` を呼ばずに STATUS_DEVICE_NOT_READY を返す。IRQL は DISPATCH_LEVEL 以下。
+- `BASIC_DISPLAY_DRIVER::InterruptRoutine`（`bdd.cxx`、non-paged）：毎回 `EpiGpuIsr` → `EpiVsyncIsr` の順に呼び、どちらかが TRUE なら TRUE を返す。呼び出しの記録は `EpiWddmIsrRecord`（Interlocked のみ）。記録は driver の load の間ずっと残り、DOD や `EpiWddmStart` の前の割り込みも数える。
+- `WddmTrace` version 18（1288 byte）：W3LastBad の後に `IsrCalls`、`IsrByMessage[4]`、`IsrGpuOurs`、`IsrVsyncOurs`、`IsrNeither`、`IsrBoth`、`IsrGpuErrors`、`IsrMaxUs`、`IsrLastGpu`、W-3b-1 / -2 用の `W3bIrqFences`、`W3bIsrDup`、`W3bIsrUnknown`、`W3bLastIrqFence`、`W3bInFlightMax`、`W3bDrainFences`、`W3bSubmitToIrqSumUs` / `MaxUs`（W-3b-0 では 0）。layout は `static_assert` で確かめる。
+- 確認：scratchpad の写しで `EpiGpuIsr` の仮実装（常に FALSE）を足し、ARM64 Release build と stack check（PASS、最大 frame は従来どおり 1904 byte）、SMMU / GMU / w3 のホスト試験に合格。scratchpad の `decw1.py` に v18 の decode を足した。リポジトリの中では、owner 側の `EpiGpuIsr` がそろうまでリンクできない。
+
+W-3b-0 の owner 側（v130、ユーザー実装。`src/epinephrine/epi_gpu_irq.cxx`、診断 ABI は [W3B0_OWNER.md](W3B0_OWNER.md)）：`EpiGpuProbe2` bit14（`EPI_GMU_PROBE2_W3B0=0x4000`、全 flags 0x7FFF）。`EpiGpuIsr` と同期 callback 3 つは既定の non-paged `.text`、状態 `g_EpiGpuIrqState` は `.bss`（`tools/check_gpu_irq.ps1` が map で確認）。arm は NOT_READY の間は何もしない → GX 確認 → CLEAR(0x37) に bit20 → 同期 arm → MASK(0x38)=bit20。試し fence は `70460004 80000004 70300004 FFFFFFFF B3000001`（fence page の DWORD1、W-3a の Seq は DWORD0 のまま）。停止はすべて MASK=0 → CLEAR → 同期 disarm の後に GX off / unmap。storm の守りは clear 後も STATUS が残る呼び出しが 32 回を超えたら MASK=0 / Armed=0。
+
+v130 の実機結果（2026-11-15、再起動後 1 回、v130a）：**合格。**
+
+- 手順：`EpiWddmMode=2`、Profile 2、`EpiGpuProbe=0xBFFFFE80`、`EpiGpuProbe2=0x7FFF` → `pnputil /restart-device`。約 30 秒で step 0x2247、WDDM mode 2。flags は自動で 0 に戻った。
+- `GpuWddmIrq`：ArmAttempts 1、ArmStatus 0。CLEAR の前後とも STATUS 0、GMU UNMASKED 0x10000001（bit20 なし）。MASK の読み返し 0x00100000。目印 0xB3000001 を確認、RingPos 1417 → Target 1422（+5）。TrialDone 1、Isrs 1、LastInt0 0x00100000、AfterClear 0、StormTrips 0。**fence 投入から ISR まで 17 us**。
+- `WddmTrace` v18：`IsrCalls=1610`、`IsrByMessage=[1610,0,0,0]`、`IsrGpuOurs=1`、`IsrVsyncOurs=1609`、`IsrNeither=0`、`IsrBoth=0`、`IsrMaxUs=69`、`VsyncNotifies=1609`（VSync は従来どおり）。`IsrLastGpu`：FenceSeq 0（最初の W-3 job より前の試し fence）、Int0 0x00100000。
+- W-3a は 53/53（Fallback 0、GPU 平均 10.7 us / 最大 33 us）、W-2b は 43/43。TDR なし、System ログに Display / dxgkrnl の事象なし、DWM は同じ pid のまま。
+- teardown（flags 0 を確かめてから 2 回目の restart-device）：DisarmStatus 0、Armed 0、KeepCx 0、DOD に戻って dev OK。実行中のスナップショットの DisarmStatus 0xC0000225 は未 disarm の初期値（STATUS_NOT_FOUND）。
+- 分かったこと：IRQ 332 の GPU 割り込み（RBBM bit20）は、この adapter の割り込みとして `InterruptRoutine` に届く。GPU と VSync はどちらも MessageNumber 0 で届いた。line 割り込みの MessageNumber は常に 0 なので、同じ線か別の線かはこの値からは決められない。W-3b-1 以降も `EpiGpuIsr` は VSync と合わせて毎フレーム呼ばれる前提で軽く保つ。
+- 残り：`PagingError=9`、`VaWalkFail=4` は以前から（W-3b とは無関係）。
+- 記録：scratchpad の `irq_v130a.bin`、`irq_v130a_stop.bin`、`trace_v130a.bin`、`fence_v130a.bin`。
+
 ## 参照
 
 - 本家 Linux（master）：`drivers/gpu/drm/msm/adreno/{a6xx_gmu.c, a6xx_gmu.xml, a6xx_gpu.c, a6xx_hfi.c, a6xx_hfi.h, a6xx_catalog.c, adreno_gpu.c}`、`drivers/iommu/arm/arm-smmu/{arm-smmu.h, arm-smmu.c}`、`drivers/iommu/io-pgtable-arm.c`、`drivers/clk/qcom/{gpucc-sc7280.c, gcc-sc7280.c}`、`arch/arm64/boot/dts/qcom/{kodiak.dtsi, sm7325-nothing-spacewar.dts}`

@@ -41,6 +41,10 @@ if ($code -ne 0) { throw "build failed ($code), see $log" }
     -ImagePath (Join-Path $out 'Epinephrine.sys') -EwdkRoot $ewdk -LogPath $log
 $stackCode = $LASTEXITCODE
 if ($stackCode -ne 0) { throw "stack check failed ($stackCode), see $log; do not sign this build" }
+# DIRQL owner code and ISR-visible state must remain resident in the linked image.
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'check_gpu_irq.ps1') `
+    -MapPath (Join-Path $out 'Epinephrine.map') -LogPath $log
+if ($LASTEXITCODE -ne 0) { throw "GPU ISR residency check failed; do not sign this build" }
 # The sandbox's bare Windows PowerShell host may not load Get-FileHash.
 $buildSha = [System.Security.Cryptography.SHA256]::Create()
 try {

@@ -1,0 +1,131 @@
+﻿// SPDX-License-Identifier: MIT
+#ifdef EPI_GPU_IRQ_HOST_TEST
+#include "irq_shim.hxx"
+#else
+#include "BDD.hxx"
+#endif
+#include "epi_gpu_irq.hxx"
+
+// Explicit default code section: ISR and synchronize callbacks must never inherit PAGE.
+#pragma code_seg(push)
+#pragma code_seg()
+struct EPI_GPU_IRQ_STATE {
+    volatile LONG Armed,Isrs,StormTrips,Streak,LastInt0,AfterClear;
+    volatile LONG64 FirstIsrAt;
+    volatile ULONG* Gpu;
+    volatile ULONG* Fence;
+};
+// Default .data/.bss (nonpaged), independent of the pageable session allocation.
+EPI_GPU_IRQ_STATE g_EpiGpuIrqState={};
+struct EPI_GPU_IRQ_ARM { volatile ULONG* Gpu; volatile ULONG* Fence; };
+__declspec(noinline) BOOLEAN EpiGpuIrqReadyFn(PVOID) { return TRUE; }
+__declspec(noinline) BOOLEAN EpiGpuIrqArmFn(PVOID Context)
+{
+    EPI_GPU_IRQ_ARM* a=static_cast<EPI_GPU_IRQ_ARM*>(Context);
+    auto& s=g_EpiGpuIrqState;
+    s.Gpu=a->Gpu; s.Fence=a->Fence;
+    InterlockedExchange(&s.Isrs,0); InterlockedExchange(&s.StormTrips,0);
+    InterlockedExchange(&s.Streak,0); InterlockedExchange(&s.LastInt0,0);
+    InterlockedExchange(&s.AfterClear,0); InterlockedExchange64(&s.FirstIsrAt,0);
+    KeMemoryBarrier(); InterlockedExchange(&s.Armed,1);
+    return TRUE;
+}
+__declspec(noinline) BOOLEAN EpiGpuIrqDisarmFn(PVOID)
+{
+    auto& s=g_EpiGpuIrqState;
+    InterlockedExchange(&s.Armed,0); KeMemoryBarrier();
+    s.Gpu=NULL; s.Fence=NULL; return TRUE;
+}
+__declspec(noinline) BOOLEAN EpiGpuIsr(EPI_GPU_ISR_RESULT* Result)
+{
+    auto& s=g_EpiGpuIrqState;
+    if (InterlockedCompareExchange(&s.Armed,0,0)==0) { return FALSE; }
+    volatile ULONG* gpu=s.Gpu;
+    const ULONG status=READ_REGISTER_ULONG(gpu+0x201);
+    if (status==0) { return FALSE; }
+    WRITE_REGISTER_ULONG(gpu+0x37,status);
+    const ULONG after=READ_REGISTER_ULONG(gpu+0x201);
+    Result->FenceSeq=*s.Fence; Result->Int0=status; Result->Error=FALSE;
+    Result->Reserved[0]=Result->Reserved[1]=Result->Reserved[2]=0;
+    InterlockedExchange(&s.LastInt0,static_cast<LONG>(status));
+    InterlockedExchange(&s.AfterClear,static_cast<LONG>(after));
+    ULONGLONG qpc=0;
+    InterlockedCompareExchange64(&s.FirstIsrAt,static_cast<LONG64>(KeQueryInterruptTimePrecise(&qpc)),0);
+    InterlockedIncrement(&s.Isrs);
+    if (after==0) { InterlockedExchange(&s.Streak,0); }
+    else if (InterlockedIncrement(&s.Streak)>EPI_GPU_IRQ_STORM_LIMIT)
+    {
+        WRITE_REGISTER_ULONG(gpu+0x38,0);
+        InterlockedExchange(&s.Armed,0); InterlockedIncrement(&s.StormTrips);
+    }
+    return TRUE;
+}
+#pragma code_seg(pop)
+
+ULONG EpiGpuIrqExpectedMask()
+{ return InterlockedCompareExchange(&g_EpiGpuIrqState.Armed,0,0) ? EPI_GPU_IRQ_BIT : 0; }
+VOID EpiGpuIrqSnapshot(EPI_GPU_IRQ_TRACE* T)
+{
+    auto& s=g_EpiGpuIrqState;
+    T->Isrs=InterlockedCompareExchange(&s.Isrs,0,0);
+    T->StormTrips=InterlockedCompareExchange(&s.StormTrips,0,0);
+    T->Streak=InterlockedCompareExchange(&s.Streak,0,0);
+    T->LastInt0=InterlockedCompareExchange(&s.LastInt0,0,0);
+    T->AfterClear=InterlockedCompareExchange(&s.AfterClear,0,0);
+    T->Armed=InterlockedCompareExchange(&s.Armed,0,0);
+    T->FirstIsrAt=InterlockedCompareExchange64(&s.FirstIsrAt,0,0);
+    if (T->SubmittedAt && T->FirstIsrAt>=T->SubmittedAt)
+    { T->FirstIsrUs=static_cast<ULONG>((T->FirstIsrAt-T->SubmittedAt+9)/10); }
+}
+NTSTATUS EpiGpuIrqTryArm(volatile ULONG* Gpu,volatile ULONG* Fence,volatile ULONG* Unmasked,
+                        EPI_GPU_IRQ_LIVE_FN Live,PVOID Ctx,EPI_GPU_IRQ_TRACE* T)
+{
+    ++T->ArmAttempts;
+    BOOLEAN ret=FALSE;
+    NTSTATUS st=EpiWddmSyncIsr(EpiGpuIrqReadyFn,NULL,&ret);
+    if (NT_SUCCESS(st) && !ret) { st=STATUS_UNSUCCESSFUL; }
+    if (!NT_SUCCESS(st)) { T->ArmStatus=st; return st; }
+    if (!Live(Ctx)) { T->ArmStatus=STATUS_INVALID_DEVICE_STATE; return T->ArmStatus; }
+    T->StatusBefore=READ_REGISTER_ULONG(Gpu+0x201);
+    T->UnmaskedBefore=READ_REGISTER_ULONG(Unmasked);
+    WRITE_REGISTER_ULONG(Gpu+0x37,EPI_GPU_IRQ_BIT);
+    T->StatusAfter=READ_REGISTER_ULONG(Gpu+0x201);
+    T->UnmaskedAfter=READ_REGISTER_ULONG(Unmasked);
+    EPI_GPU_IRQ_ARM a={Gpu,Fence};
+    ret=FALSE; st=EpiWddmSyncIsr(EpiGpuIrqArmFn,&a,&ret);
+    if (NT_SUCCESS(st) && !ret) { st=STATUS_UNSUCCESSFUL; }
+    if (NT_SUCCESS(st))
+    {
+        WRITE_REGISTER_ULONG(Gpu+0x38,EPI_GPU_IRQ_BIT);
+        T->MaskReadback=READ_REGISTER_ULONG(Gpu+0x38);
+        if (T->MaskReadback!=EPI_GPU_IRQ_BIT) { st=STATUS_IO_DEVICE_ERROR; }
+    }
+    T->ArmStatus=st; EpiGpuIrqSnapshot(T); return st;
+}
+NTSTATUS EpiGpuIrqDisarm(EPI_GPU_IRQ_TRACE* T)
+{
+    volatile ULONG* gpu=g_EpiGpuIrqState.Gpu;
+    if (gpu==NULL) { T->DisarmStatus=STATUS_SUCCESS; return STATUS_SUCCESS; }
+    WRITE_REGISTER_ULONG(gpu+0x38,0);
+    const ULONG mask=READ_REGISTER_ULONG(gpu+0x38);
+    WRITE_REGISTER_ULONG(gpu+0x37,EPI_GPU_IRQ_BIT);
+    BOOLEAN ret=FALSE;
+    NTSTATUS st=EpiWddmSyncIsr(EpiGpuIrqDisarmFn,NULL,&ret);
+    if (NT_SUCCESS(st) && !ret) { st=STATUS_UNSUCCESSFUL; }
+    if (NT_SUCCESS(st) && mask!=0) { st=STATUS_IO_DEVICE_ERROR; }
+    T->DisarmStatus=st; T->KeepCx=NT_SUCCESS(st) ? 0 : 1;
+    EpiGpuIrqSnapshot(T); return st;
+}
+NTSTATUS EpiGpuIrqWaitDelivery(EPI_GPU_IRQ_TRACE* T,ULONG Baseline)
+{
+    ULONGLONG qpc=0;
+    const ULONGLONG begin=KeQueryInterruptTimePrecise(&qpc);
+    do {
+        EpiGpuIrqSnapshot(T);
+        if (T->StormTrips) { T->TrialStatus=STATUS_IO_DEVICE_ERROR; break; }
+        if (T->Isrs>Baseline) { T->TrialDone=1; T->TrialStatus=STATUS_SUCCESS; return STATUS_SUCCESS; }
+        if (KeQueryInterruptTimePrecise(&qpc)-begin>=100000) { T->TrialStatus=STATUS_IO_TIMEOUT; break; }
+        KeStallExecutionProcessor(20);
+    } while (TRUE);
+    EpiGpuIrqDisarm(T); return T->TrialStatus;
+}
