@@ -184,9 +184,16 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
         }
         BOOLEAN presentPending=FALSE;
         ULONGLONG nextBeat=KeQueryInterruptTime();
+#ifndef EPI_GMU_HOST_TEST
+        const BOOLEAN persistent=g_EpiWddmPersistent;
+#else
+        const BOOLEAN persistent=FALSE;
+#endif
+        const ULONG maxBeats=persistent ? 0xFF0000UL : GmuP1MaxBeats;
+        const ULONGLONG hbTicks=persistent ? (1000ULL*GmuTicksPerMs) : GmuHeartbeatTicks;
         while (NT_SUCCESS(st))
         {
-            if (G->BeatsSubmitted>=GmuP1MaxBeats || KeQueryInterruptTime()-g_GmuP1Handover>=GmuSessionLimitTicks) { EpiGpuSessionSetCause(3); break; }
+            if (G->BeatsSubmitted>=maxBeats || (!persistent && KeQueryInterruptTime()-g_GmuP1Handover>=GmuSessionLimitTicks)) { EpiGpuSessionSetCause(3); break; }
             // A pending IRQ fence has a 100 ms deadline. Timer wakes only
             // service the watchdog; the ISR/DPC wakes the actual worker.
             const ULONG waitMs=(S->W3Irq.Pending || (S->W3b2 && S->Pipe.T.RingUsed)) ? GmuFencePollMs : GmuIdleWaitMs;
@@ -226,7 +233,7 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
                 {
                     const ULONG n=G->BeatsSubmitted;
                     st=GmuSubmitHeartbeat(S,Cc,T,G,W,cp,gpu,rptr,hw,words);
-                    nextBeat=KeQueryInterruptTime()+GmuHeartbeatTicks;
+                    nextBeat=KeQueryInterruptTime()+hbTicks;
                     if (!NT_SUCCESS(st))
                     {
                         G->FailBeat=n; G->FailFence=hw[0x400/4]; G->FailRptr=C->Rptr; G->FailWptr=C->WptrAfter;
@@ -333,7 +340,7 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
             {
                 const ULONG n=G->BeatsSubmitted;
                 st=GmuSubmitHeartbeat(S,Cc,T,G,W,cp,gpu,rptr,hw,words);
-                nextBeat=KeQueryInterruptTime()+GmuHeartbeatTicks; // keep heartbeats during a stream of wakeups
+                nextBeat=KeQueryInterruptTime()+hbTicks; // keep heartbeats during a stream of wakeups
                 if (!NT_SUCCESS(st))
                 {
                     G->FailBeat=n; G->FailFence=hw[0x400/4]; G->FailRptr=C->Rptr; G->FailWptr=C->WptrAfter;

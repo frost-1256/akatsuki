@@ -968,6 +968,51 @@ static NTSTATUS EpiGpuClearProbes(HANDLE Params)
     if (!NT_SUCCESS(second)) { return second; }
     return ZwFlushKey(Params);
 }
+
+static VOID EpiGpuQueryEffectiveProbes(HANDLE Params, BOOLEAN ForWddm, ULONG* OutProbe, ULONG* OutProbe2, BOOLEAN* OutAuto)
+{
+    const ULONG p = EpiQueryDword(Params, L"EpiGpuProbe", 0);
+    const ULONG p2 = EpiQueryDword(Params, L"EpiGpuProbe2", 0);
+    if (p != 0 || p2 != 0)
+    {
+        *OutProbe = p;
+        *OutProbe2 = p2;
+        if (OutAuto != NULL) { *OutAuto = FALSE; }
+        return;
+    }
+    if (ForWddm && g_EpiWddmPersistent && EpiQueryDword(Params, L"EpiGpuAuto", 0) != 0)
+    {
+        // Persistent WDDM desktop auto-GPU: W-5a protected PM4 IB1 + W-3c GPU paging + W-3b-2 IRQ fences.
+        *OutProbe = 0xBFFFFE80UL;
+        *OutProbe2 = 0x87FFFFUL;
+        if (OutAuto != NULL) { *OutAuto = TRUE; }
+        return;
+    }
+    *OutProbe = 0;
+    *OutProbe2 = 0;
+    if (OutAuto != NULL) { *OutAuto = FALSE; }
+}
+
+// Volatile registry latch: survives driver unload/reload within one boot, cleared automatically on cold boot.
+// Prevents a second GMU start on warm RSCC if the display driver restarts in the same boot.
+static BOOLEAN EpiGpuBootStateTryClaim(VOID)
+{
+    UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\Epinephrine\\BootState");
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    HANDLE hKey = NULL;
+    ULONG disp = 0;
+    NTSTATUS st = ZwCreateKey(&hKey, KEY_READ | KEY_SET_VALUE, &oa, 0, NULL, REG_OPTION_VOLATILE, &disp);
+    if (!NT_SUCCESS(st)) { return FALSE; }
+    const ULONG started = EpiQueryDword(hKey, L"GpuStarted", 0);
+    BOOLEAN claimed = FALSE;
+    if (started == 0 && NT_SUCCESS(EpiSetDword(hKey, L"GpuStarted", 1)))
+    {
+        claimed = TRUE;
+    }
+    ZwClose(hKey);
+    return claimed;
+}
 struct EPI_GPU_CX_CALLOUT_CONTEXT {
     HANDLE Params,Diag;
     ULONG Flags,Flags2;
@@ -1051,8 +1096,7 @@ static VOID EpiGpuProbeRun(_In_ const EPI_HW_RESOURCES* pRes, _In_ PDEVICE_OBJEC
     // bit29 = requires bit28 (0x3FFFFE80), direct SMC/PAS zap test then SET_SECURE_MODE and repeat fill.
     // bit30 = standalone read-only SCM query; no GPU/GMU/SMMU access or firmware loading.
     // bit31 = requires bit29 (0xBFFFFE80, without bit30), one compute invocation/global store after Z-1c succeeds.
-    flags = EpiQueryDword(hParams, L"EpiGpuProbe", 0);
-    flags2 = EpiQueryDword(hParams,L"EpiGpuProbe2",0);
+    EpiGpuQueryEffectiveProbes(hParams, Display != NULL, &flags, &flags2, NULL);
     // No step writes (including the return sentinel) for an unarmed probe.
     if (flags == 0 && flags2 == 0) { status = 1; goto done; }
     if (Display!=NULL && !EpiGmuWddmProbeValid(g_EpiWddmMode,g_EpiWddmProfile,flags,flags2))
@@ -1399,7 +1443,7 @@ static NTSTATUS EpiGpuProbeStart(const EPI_HW_RESOURCES* pRes,PDEVICE_OBJECT Pdo
     {
         HANDLE hp=NULL,hd=NULL;
         const NTSTATUS st=EpiOpenDiag(Pdo,&hp,&hd); if (!NT_SUCCESS(st)) { return st; }
-        flags=EpiQueryDword(hp,L"EpiGpuProbe",0); flags2=EpiQueryDword(hp,L"EpiGpuProbe2",0);
+        EpiGpuQueryEffectiveProbes(hp, Display != NULL, &flags, &flags2, NULL);
         ZwClose(hd); ZwClose(hp);
     }
     if ((flags2&EPI_GMU_PROBE2_W2B)!=0 &&
@@ -1467,18 +1511,33 @@ NTSTATUS EpiGpuWddmProbe(const EPI_HW_RESOURCES* Res,PDEVICE_OBJECT Pdo,const UL
 {
     HANDLE params=NULL,diag=NULL;
     NTSTATUS st=EpiOpenDiag(Pdo,&params,&diag); if (!NT_SUCCESS(st)) { return st; }
-    const ULONG probe=EpiQueryDword(params,L"EpiGpuProbe",0),probe2=EpiQueryDword(params,L"EpiGpuProbe2",0);
+    ULONG probe=0,probe2=0;
+    BOOLEAN isAuto=FALSE;
+    EpiGpuQueryEffectiveProbes(params, TRUE, &probe, &probe2, &isAuto);
     const BOOLEAN requested=(probe2&EPI_GMU_PROBE2_W2B)!=0;
+    EpiSetDword(diag,L"GpuWddmAuto",isAuto ? 1UL : 0UL);
+    EpiSetDword(diag,L"GpuWddmAutoSkippedWarm",0);
     EpiSetDword(diag,L"GpuWddmRequested",requested ? 1UL : 0UL);
     EpiSetDword(diag,L"GpuWddmReady",0);
     if (!requested) { st=STATUS_NOT_FOUND; }
+    else if (isAuto && !EpiGpuBootStateTryClaim())
+    {
+        EpiSetDword(diag,L"GpuWddmAutoSkippedWarm",1);
+        st=STATUS_NOT_FOUND;
+    }
     else if (Display==NULL || !EpiGmuWddmProbeValid(g_EpiWddmMode,g_EpiWddmProfile,probe,probe2) ||
              ((probe2&EPI_GMU_PROBE2_W4A)!=0 && (VidMemPa==0 || VidMemSize==0)))
     { st=NT_SUCCESS(EpiGpuClearProbes(params)) ? STATUS_INVALID_PARAMETER : STATUS_IO_DEVICE_ERROR; }
     else { st=EpiGpuProbeStart(Res,Pdo,Display,VidMemPa,VidMemSize); }
-    if (requested && !NT_SUCCESS(st)) { EpiGpuClearProbes(params); }
+    if (requested && !NT_SUCCESS(st) && !isAuto) { EpiGpuClearProbes(params); }
     EpiSetDword(diag,L"GpuWddmStartStatus",static_cast<ULONG>(st));
     EpiSetDword(diag,L"GpuWddmReady",requested && NT_SUCCESS(st) ? 1UL : 0UL);
     ZwFlushKey(diag); ZwClose(diag); ZwClose(params);
+    if (isAuto && !NT_SUCCESS(st) && st != STATUS_NOT_FOUND)
+    {
+        // Persistent desktop mode: never kill the visible display if GMU fails on warm RSCC or error.
+        EpiGpuSessionStop(1);
+        return STATUS_NOT_FOUND;
+    }
     return st;
 }

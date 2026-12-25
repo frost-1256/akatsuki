@@ -262,6 +262,18 @@ static VOID EpiWddmWatch(_In_ PVOID Context)
         W->T.WatchWrites++;
         EpiWddmProbeFrame(W, thumb, EPI_FRAME_THUMB_MAX);
         EpiWddmWriteTrace(W);
+        if (g_EpiWddmPersistent && !W->BootStrikesCleared && W->T.WatchWrites >= 15 && W->T.ScanCopies >= 1)
+        {
+            EpiClearWddmBootStrikes();
+            W->BootStrikesCleared = TRUE;
+            if (NT_SUCCESS(EpiOpenDiag(W->Pdo, &hParams, &hDiag)))
+            {
+                EpiSetDword(hDiag, L"WddmBootHealthy", 1);
+                ZwFlushKey(hDiag);
+                ZwClose(hDiag);
+                ZwClose(hParams);
+            }
+        }
         if (thumb != NULL && NT_SUCCESS(EpiOpenDiag(W->Pdo, &hParams, &hDiag)))
         {
             EpiSetValue(hDiag, L"WddmFrameThumb", REG_BINARY, thumb, min(W->Frame.Samples, (ULONG)EPI_FRAME_THUMB_MAX) * sizeof(ULONG));

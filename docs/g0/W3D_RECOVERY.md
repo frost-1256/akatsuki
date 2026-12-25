@@ -353,3 +353,24 @@ v34 一時起動・サインイン済みデスクトップ（`Desktop=True`、`D
 | D3D11 フリップモデル SwapChain 試験 | **1,459 フレーム（38 秒）・Present 失敗 0・Device Removed 0・WARP 確保失敗 0** |
 | Vulkan 認識維持 | `vulkaninfo --summary` で `Turnip Adreno 7c+ Gen 3` 認識継続 |
 | ビルド・ホスト検証・復帰 | `stack_check=PASS`（544 関数、最大 1,920 B）、IRQ 検査全 PASS、C++ 全 12 スイート＋Python 7 本 PASS、`POST_STOP_PNP=OK`（mode 0 復帰済み） |
+
+## v159〜v170 常時 WDDM デスクトップ化・斜めズレ・DWM クラッシュ修正（2026-12-26）
+
+### 実装概要
+
+- **安全フォールバック付き永続 WDDM（`EpiWddmMode=3`）**：[epi_vsync.cxx](../../src/epinephrine/epi_vsync.cxx) / [scanout_worker.inc](../../src/epinephrine/wddm/scanout_worker.inc) により、起動前に `EpiWddmBootStrikes` をインクリメントしてディスクへフラッシュし、15 秒の正常スキャンアウト稼働後に `0` へ自動クリア（`WddmBootHealthy=1`）。2 回連続で正常到達前に落ちた場合は自動で安全な表示専用モード（`0`）へフォールバック。
+- **コールドブート自動 GPU 常駐（`EpiGpuAuto=1`）＋長期セッション対応**：[epi_gpu.cxx](../../src/epinephrine/epi_gpu.cxx) に揮発性レジストリラッチ（`REG_OPTION_VOLATILE` `Services\Epinephrine\BootState\GpuStarted`）を追加し、コールドブート初回のみ W-5a GPU（`0xBFFFFE80` / `0x87FFFF`）を自動起動（同一ブート内の再読み込みではウォーム RSCC を避けてデスクトップを維持）。[session.inc](../../src/epinephrine/runtime/session.inc) で永続モード時の 11 分上限を解除し、アイドル heartbeat を 1 Hz・最大 193 日（24 bit シーケンス上限 `0xFF0000`）へ変更。
+- **永続 60 Hz W-4b ゼロコピー Flip（`EpiW4bFlip=2`）**：[bdd.cxx](../../src/epinephrine/bdd.cxx) / [epi_w4b.inc](../../src/epinephrine/epi_w4b.inc) / [display.inc](../../src/epinephrine/wddm/display.inc) により、`MmWriteCombined` VidMem に対する 10 MB キャッシュフラッシュを `__dsb` に置き換えて高速化し、`SetPowerState != D0`（シャットダウン・再起動・スリープ）時に MDP `VIG0` を `0xE1000000` へ確実に復帰。
+- **DWM クラッシュ修正 ＆ 斜めズレ・アイコン崩れ根治**：
+  - [epiumd_warp.inc](../../src/epinephrine/umd/epiumd_warp.inc) の `EpiWarpDeallocate` / `EpiWarpUnlockCb` / `EpiWarpDestroyDevice` で Epinephrine 側の解放・アンマップ前に `EpiWarpWait` で WARP 非同期ワーカースレッドを確実に待機し、フェンス追跡を 16 スロット＋待機済みスロット再利用へ拡張（`dwm.exe` の `0xC0000005` / `0xC00000AA` Use-After-Free クラッシュを解消）。
+  - `d3d10warp.dll` が `OpenResource` で渡された pitch を無視し常に幅・高さを 2 ピクセル単位切り上げ（`pitch = ((w+1)&~1)*4`, `rows = (h+1)&~1`）で計算することを実測特定。[epi_surface.hxx](../../src/epinephrine/epi_surface.hxx) を新設して KMD（[objects.inc](../../src/epinephrine/wddm/objects.inc)）と UMD のレイアウト規則を完全統一し、[pblt_test.cxx](../../tools/smmu_test/pblt_test.cxx) にアサーションを追加。
+
+### 実測結果（v20.0.2.168 / 最終署名版 v20.0.2.170）
+
+| 項目 | 実測値 |
+|---|---:|
+| 斜めズレ・アイコン崩れ検証（幅・奇数高さ 62 ウィンドウ総当たり） | **62 / 62 ウィンドウ全ピクセル一致（0 ズレ）**（タスクマネージャ全タブ・タイトルバーアイコン・設定・エクスプローラー目視確認済み） |
+| `dwm.exe` 安定性（タスクマネージャ／設定／エクスプローラー往復負荷） | **クラッシュ 0 回**（同一 PID 継続） |
+| `WddmFlipMdp`（60 Hz ゼロコピー MDP Flip） | **GMU オン 1,288 / 1,288・GMU オフ 602 / 602、タイムアウト 0** |
+| PnP 停止→再開（アプリ起動中） | **43 / 43 回成功（0.4〜2.6 秒）**（既知課題：GMU オン時の一度だけの再現未解明、メモ帳開閉時の `cdd.dll` 14.7 MB リーク、同一ブート ~70 回連続リロード時の連続 32 MB 枯渇） |
+| ビルド・ホスト検証 | `stack_check=PASS`（547 関数、最大 1,952 B）、IRQ 検査 5/5 PASS、C++ 全 12 スイート＋Python 7 本 PASS |

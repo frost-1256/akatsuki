@@ -20,6 +20,7 @@
 
 BOOLEAN g_EpiSoftVsync = TRUE;
 ULONG g_EpiWddmMode = 0;
+BOOLEAN g_EpiWddmPersistent = FALSE;
 ULONG g_EpiWddmProfile = 2;
 ULONG g_EpiWddmVersionOverride = 0;
 ULONG g_EpiWddmDdiVersionOverride = 0;
@@ -52,7 +53,31 @@ VOID EpiReadDriverSwitches(_In_ PUNICODE_STRING RegistryPath)
         g_EpiQai24 = EpiQueryDword(hKey, L"EpiQai24", 0);
         g_EpiCapsX = EpiQueryDword(hKey, L"EpiCapsX", 0);
         const ULONG mode = EpiQueryDword(hKey, L"EpiWddmMode", 0);
-        if (mode == 2)
+        g_EpiWddmPersistent = FALSE;
+        if (mode == 3)
+        {
+            // Safe persistent WDDM desktop: persist strike increment before enabling full WDDM; after
+            // EPI_WDDM_BOOT_STRIKE_LIMIT consecutive failures without healthy uptime, auto-fallback to mode 0.
+            const ULONG strikes = EpiQueryDword(hKey, L"EpiWddmBootStrikes", 0);
+            if (strikes >= EPI_WDDM_BOOT_STRIKE_LIMIT)
+            {
+                if (canWrite)
+                {
+                    EpiSetDword(hKey, L"EpiWddmMode", 0);
+                    EpiSetDword(hKey, L"EpiWddmBootStrikes", 0);
+                    EpiSetDword(hKey, L"EpiWddmAutoFallback", 1);
+                    ZwFlushKey(hKey);
+                }
+                g_EpiWddmMode = 0;
+            }
+            else if (canWrite && NT_SUCCESS(EpiSetDword(hKey, L"EpiWddmBootStrikes", strikes + 1)) &&
+                     NT_SUCCESS(ZwFlushKey(hKey)))
+            {
+                g_EpiWddmMode = 2;
+                g_EpiWddmPersistent = TRUE;
+            }
+        }
+        else if (mode == 2)
         {
             // One shot: only when the reset is on disk (otherwise a crash could repeat at every boot).
             if (canWrite && NT_SUCCESS(EpiSetDword(hKey, L"EpiWddmMode", 0)) && NT_SUCCESS(ZwFlushKey(hKey)))
@@ -69,6 +94,22 @@ VOID EpiReadDriverSwitches(_In_ PUNICODE_STRING RegistryPath)
     if (g_EpiWddmMode != 0)
     {
         g_EpiSoftVsync = TRUE;   // a full driver must report VSync (and the modes then carry real frequencies)
+    }
+}
+
+VOID EpiClearWddmBootStrikes(VOID)
+{
+    PAGED_CODE();
+    UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\Epinephrine");
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    HANDLE hKey = NULL;
+    if (NT_SUCCESS(ZwOpenKey(&hKey, KEY_SET_VALUE, &oa)))
+    {
+        EpiSetDword(hKey, L"EpiWddmBootStrikes", 0);
+        EpiSetDword(hKey, L"EpiWddmAutoFallback", 0);
+        ZwFlushKey(hKey);
+        ZwClose(hKey);
     }
 }
 

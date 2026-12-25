@@ -162,8 +162,13 @@ static BOOLEAN EpiW4bScanout(_Inout_ EPI_WDDM* W, ULONG SrcOffset, ULONG Width, 
         return FALSE;
     }
 
-    // Clean cached VidMem lines so non-coherent MDP VIG0 reads fresh pixels from DRAM.
-    EpiW4aCleanVidMem(W, W->VidMem + SrcOffset, EPI_W4B_WANT_BYTES);
+    // VidMem is allocated MmWriteCombined (Normal Non-Cacheable) and primaries are never cached;
+    // drain write-combining store buffers to DRAM before non-coherent MDP VIG0 reads them.
+#ifdef _M_ARM64
+    __dsb(_ARM64_BARRIER_SY);
+#else
+    KeMemoryBarrier();
+#endif
 
     LARGE_INTEGER freq;
     const LONGLONG t0 = KeQueryPerformanceCounter(&freq).QuadPart;

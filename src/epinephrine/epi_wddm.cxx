@@ -192,6 +192,7 @@ struct _EPI_WDDM
     } Flip;
     LONG   ScanDoneSeq;
     volatile LONG ScanForce;     // copy the current primary again (mode set or visibility change)
+    BOOLEAN BootStrikesCleared;  // EpiWddmMode=3: boot-strike counter cleared after 15 s healthy scanout
     EPI_W4A_WORKER_TRACE W4a;
     EPI_W4B_STATE W4b;
     EPI_W5_WORKER_TRACE W5;

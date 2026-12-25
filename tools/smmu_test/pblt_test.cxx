@@ -75,6 +75,7 @@ struct EPI_WDDM
     struct { PFN_NUMBER Pfns[2][EPI_BATCH_PAGES]; EPI_BATCH_ITEM Dst[EPI_BATCH_PAGES], Src[EPI_BATCH_PAGES]; } Batch;
 };
 #include "../../src/epinephrine/epi_pblt.hxx"
+#include "../../src/epinephrine/epi_surface.hxx"
 
 // Physical memory: one host page per page frame. Va -> pa through g_va.
 struct alignas(PAGE_SIZE) PAGE { UCHAR Bytes[PAGE_SIZE]; };   // the engine takes page ends from the address
@@ -252,6 +253,12 @@ int main()
     g_failMap = false;
     k->Dst.Pitch = w * 4 - 4;
     assert(!EpiPbltRun(&W, &S, k, &none));
+
+    // Standard surface layout: pitch and rows that d3d10warp.dll 10.0.22621.4249 ARM64 used on the phone.
+    static const UINT warpPitch[][2] = {
+        {24, 96}, {1025, 4104}, {1026, 4104}, {1028, 4112}, {1030, 4120}};
+    for (const auto& known : warpPitch) { assert(EpiSurfacePitch32(known[0]) == known[1]); }
+    assert(EpiSurfaceRows(45) == 46 && EpiSurfaceRows(749) == 750 && EpiSurfaceRows(2400) == 2400);
     puts("Present blt: command layouts, handles, multipass, scattered pages, clipping, swap, fill and failures passed");
     return 0;
 }

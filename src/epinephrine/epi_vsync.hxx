@@ -71,9 +71,14 @@ typedef struct _EPI_VSYNC
 extern BOOLEAN g_EpiSoftVsync;
 // W-1 (G0_GPU_SURVEY section 9.21.72), read with the same key (Services\Epinephrine\EpiWddmMode, DWORD, default 0):
 // 0 = display-only driver, 1 = full WDDM driver, 2 = full WDDM driver for this load only (DriverEntry resets the
-// value to 0 and flushes it before registering, so a crash in full mode comes back as the display-only driver).
+// value to 0 and flushes it before registering, so a crash in full mode comes back as the display-only driver),
+// 3 = safe persistent full WDDM driver (increments EpiWddmBootStrikes on disk before starting; cleared to 0 after
+// 15 s of healthy scanout; >= 2 consecutive strikes automatically reset EpiWddmMode to 0 and fall back to display-only).
 // Full mode forces g_EpiSoftVsync and reports DXGK_INTERRUPT_CRTC_VSYNC instead of DISPLAYONLY_VSYNC.
+#define EPI_WDDM_BOOT_STRIKE_LIMIT 2UL
 extern ULONG g_EpiWddmMode;
+extern BOOLEAN g_EpiWddmPersistent;
+_IRQL_requires_(PASSIVE_LEVEL) VOID EpiClearWddmBootStrikes(VOID);
 // W-1b (section 9.21.74), same key, used only when g_EpiWddmMode != 0. EpiWddmProfile (DWORD, default 2):
 // 0 = WDDM 1.3 caps, 1 = WDDM 2.6 physical addressing, 2 = WDDM 2.6 with GpuMmu emulated on the CPU.
 // EpiWddmVersion (DWORD, default 0): when not 0, replaces the WDDMVersion of the profile.

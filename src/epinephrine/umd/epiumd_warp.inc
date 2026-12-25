@@ -15,6 +15,8 @@
 // KMD flips, blits and scans them out. The D3D DDI table is WARP's own; the few entries that touch those allocations
 // are replaced.
 
+#include "../epi_surface.hxx"
+
 #define EPI_WARP_RES_MAGIC   0x52575045u   // 'EPWR'
 #define EPI_UMD_ALLOC_CACHED 0x20          // EPI_ALLOC_CACHED: cached system memory behind the aperture segment
 #define EPI_UMD_INFO_MAGIC   0x4D555045u   // 'EPUM'
@@ -25,7 +27,7 @@ struct EPI_WARP_BLOB
     UINT Dim;                       // D3D10DDIRESOURCE_TYPE
     UINT Width, Height, Depth;
     UINT Format;                    // DXGI_FORMAT
-    UINT Pitch;                     // bytes, multiple of 16
+    UINT Pitch;                     // bytes; written by WARP, ignored when it opens a surface (epi_surface.hxx)
     UINT Bytes;                     // all mips and array slices
     UINT ArraySize, MipLevels, Usage, BindFlags, Samples;
     UINT Rest[12];
@@ -50,6 +52,14 @@ struct EPI_WARP_ALLOC
     BOOL Primary, Opened, Cleared;
 };
 
+struct EPI_WARP_FENCE
+{
+    D3DKMT_HANDLE hFence;
+    UINT64 LastValue;
+    UINT64 WaitedValue;
+};
+static const UINT EPI_WARP_MAX_FENCES = 16;
+
 struct EPI_WARP_DEVICE
 {
     EPI_WARP_DEVICE* Next;
@@ -62,10 +72,9 @@ struct EPI_WARP_DEVICE
     DXGI_DDI_BASE_CALLBACKS Dx;
     D3DWDDM2_0DDI_DEVICEFUNCS F;    // what WARP implements
     DXGI1_4_DDI_BASE_FUNCTIONS X;
-    SRWLOCK Lock;                   // Allocs, LastFence, LastValue
+    SRWLOCK Lock;                   // Allocs, Fences
     EPI_WARP_ALLOC* Allocs;
-    D3DKMT_HANDLE LastFence;
-    UINT64 LastValue, WaitedValue;
+    EPI_WARP_FENCE Fences[EPI_WARP_MAX_FENCES];
     volatile LONG OuterAllocs, OuterTotal, Presents, Flushes, Waits, WaitFails, Submits;
 };
 
@@ -160,29 +169,49 @@ static BOOL EpiWarpForget(EPI_WARP_DEVICE* w, HANDLE hRt)
 }
 
 // Waits on the CPU until everything WARP has submitted is drawn. Epinephrine's contexts know nothing about WARP's
-// fences, so this runs before the surface is handed to the kernel (present) or to another process (flush).
+// fences, so this runs before a surface is handed to the kernel (present), to another process (flush), or unmapped /
+// freed on Epinephrine (unlock / deallocate, otherwise WARP's async threads race with page unmap and corrupt memory).
 static void EpiWarpWait(EPI_WARP_DEVICE* w)
 {
+    D3DKMT_HANDLE fences[EPI_WARP_MAX_FENCES];
+    UINT64 values[EPI_WARP_MAX_FENCES];
+    UINT count = 0;
     AcquireSRWLockShared(&w->Lock);
-    const D3DKMT_HANDLE fence = w->LastFence;
-    const UINT64 value = w->LastValue;
-    const BOOL done = (fence == 0 || w->WaitedValue >= value) ? TRUE : FALSE;
+    for (UINT i = 0; i < EPI_WARP_MAX_FENCES; ++i)
+    {
+        if (w->Fences[i].hFence != 0 && w->Fences[i].WaitedValue < w->Fences[i].LastValue)
+        {
+            fences[count] = w->Fences[i].hFence;
+            values[count] = w->Fences[i].LastValue;
+            ++count;
+        }
+    }
     ReleaseSRWLockShared(&w->Lock);
-    if (done) { return; }
+    if (count == 0) { return; }
     D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU a = {};
     a.hDevice = w->hKmt;
-    a.ObjectCount = 1;
-    a.ObjectHandleArray = &fence;
-    a.FenceValueArray = &value;
+    a.ObjectCount = count;
+    a.ObjectHandleArray = fences;
+    a.FenceValueArray = values;
     const NTSTATUS st = D3DKMTWaitForSynchronizationObjectFromCpu(&a);
     InterlockedIncrement(&w->Waits);
     if (st < 0)
     {
-        if (InterlockedIncrement(&w->WaitFails) <= 4) { EpiLog("warp wait fence %llu -> 0x%08X", value, (UINT)st); }
+        if (InterlockedIncrement(&w->WaitFails) <= 4) { EpiLog("warp wait %u fences (val0=%llu) -> 0x%08X", count, values[0], (UINT)st); }
         return;
     }
     AcquireSRWLockExclusive(&w->Lock);
-    if (w->LastFence == fence && w->WaitedValue < value) { w->WaitedValue = value; }
+    for (UINT j = 0; j < count; ++j)
+    {
+        for (UINT i = 0; i < EPI_WARP_MAX_FENCES; ++i)
+        {
+            if (w->Fences[i].hFence == fences[j] && w->Fences[i].WaitedValue < values[j])
+            {
+                w->Fences[i].WaitedValue = values[j];
+                break;
+            }
+        }
+    }
     ReleaseSRWLockExclusive(&w->Lock);
 }
 
@@ -323,11 +352,67 @@ static HRESULT EpiWarpDeallocate(EPI_WARP_DEVICE* w, HANDLE hResource, UINT Coun
 {
     if (hResource != NULL)
     {
+        // Drain WARP's async Basic Render threads before Epinephrine unmaps/frees the surface.
+        EpiWarpWait(w);
         (void)EpiWarpForget(w, hResource);
         D3DDDICB_DEALLOCATE2 d = {};
         d.hResource = hResource;
         d.Flags = Flags;
         return w->D.Kt->pfnDeallocate2Cb(w->D.hRtDevice.handle, &d);
+    }
+    // Check if any bare handle belongs to Epinephrine before forwarding to Basic Render.
+    BOOL hasOuter = FALSE;
+    for (UINT i = 0; List != NULL && i < Count; ++i)
+    {
+        if (EpiWarpIsOuter(w, List[i], NULL)) { hasOuter = TRUE; break; }
+    }
+    if (hasOuter)
+    {
+        EpiWarpWait(w);
+        for (UINT i = 0; i < Count;)
+        {
+            D3DKMT_HANDLE inner[64], outer[64];
+            UINT nIn = 0, nOut = 0;
+            const UINT chunk = min(Count - i, (UINT)ARRAYSIZE(inner));
+            for (UINT j = 0; j < chunk; ++j)
+            {
+                if (EpiWarpIsOuter(w, List[i + j], NULL)) { outer[nOut++] = List[i + j]; }
+                else { inner[nIn++] = List[i + j]; }
+            }
+            if (nOut != 0)
+            {
+                AcquireSRWLockExclusive(&w->Lock);
+                for (UINT k = 0; k < nOut; ++k)
+                {
+                    for (EPI_WARP_ALLOC** pp = &w->Allocs; *pp != NULL;)
+                    {
+                        EPI_WARP_ALLOC* al = *pp;
+                        if (al->hAlloc != outer[k]) { pp = &al->Next; continue; }
+                        *pp = al->Next;
+                        HeapFree(GetProcessHeap(), 0, al);
+                        InterlockedDecrement(&w->OuterAllocs);
+                    }
+                }
+                ReleaseSRWLockExclusive(&w->Lock);
+                D3DDDICB_DEALLOCATE2 d = {};
+                d.HandleList = outer;
+                d.NumAllocations = nOut;
+                d.Flags = Flags;
+                (void)w->D.Kt->pfnDeallocate2Cb(w->D.hRtDevice.handle, &d);
+            }
+            if (nIn != 0)
+            {
+                D3DKMT_DESTROYALLOCATION2 a = {};
+                a.hDevice = w->hKmt;
+                a.phAllocationList = inner;
+                a.AllocationCount = nIn;
+                a.Flags = Flags;
+                const HRESULT hr = EpiNt(D3DKMTDestroyAllocation2(&a));
+                if (FAILED(hr)) { return hr; }
+            }
+            i += chunk;
+        }
+        return S_OK;
     }
     D3DKMT_DESTROYALLOCATION2 a = {};
     a.hDevice = w->hKmt;
@@ -403,11 +488,13 @@ static HRESULT APIENTRY EpiWarpLock2Cb(HANDLE hDevice, D3DDDICB_LOCK2* p)
 static HRESULT APIENTRY EpiWarpUnlockCb(HANDLE hDevice, const D3DDDICB_UNLOCK* p)
 {
     EPI_WARP_DEVICE* w = EpiWarpDev(hDevice);
+    BOOL drained = FALSE;
     for (UINT i = 0; i < p->NumAllocations;)
     {
         D3DKMT_HANDLE inner[64];
         const UINT count = min(p->NumAllocations - i, (UINT)ARRAYSIZE(inner));
-        const UINT n = EpiWarpSplit(w, p->phAllocations + i, count, inner, ARRAYSIZE(inner), [w](D3DKMT_HANDLE h) {
+        const UINT n = EpiWarpSplit(w, p->phAllocations + i, count, inner, ARRAYSIZE(inner), [w, &drained](D3DKMT_HANDLE h) {
+            if (!drained) { EpiWarpWait(w); drained = TRUE; }
             D3DDDICB_UNLOCK2 u = {};
             u.hAllocation = h;
             (void)w->D.Kt->pfnUnlock2Cb(w->D.hRtDevice.handle, &u);
@@ -520,8 +607,24 @@ static HRESULT APIENTRY EpiWarpCreateSync2Cb(HANDLE hDevice, D3DDDICB_CREATESYNC
     p->hSyncObject = a.hSyncObject;
     return hr;
 }
-static HRESULT APIENTRY EpiWarpDestroySyncCb(HANDLE, const D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT* p)
+static HRESULT APIENTRY EpiWarpDestroySyncCb(HANDLE hDevice, const D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT* p)
 {
+    EPI_WARP_DEVICE* w = EpiWarpDev(hDevice);
+    if (w != NULL && p != NULL && p->hSyncObject != 0)
+    {
+        AcquireSRWLockExclusive(&w->Lock);
+        for (UINT i = 0; i < EPI_WARP_MAX_FENCES; ++i)
+        {
+            if (w->Fences[i].hFence == p->hSyncObject)
+            {
+                w->Fences[i].hFence = 0;
+                w->Fences[i].LastValue = 0;
+                w->Fences[i].WaitedValue = 0;
+                break;
+            }
+        }
+        ReleaseSRWLockExclusive(&w->Lock);
+    }
     D3DKMT_DESTROYSYNCHRONIZATIONOBJECT a = { p->hSyncObject };
     return EpiNt(D3DKMTDestroySynchronizationObject(&a));
 }
@@ -549,8 +652,26 @@ static void EpiWarpNoteFence(EPI_WARP_DEVICE* w, UINT Count, const D3DKMT_HANDLE
 {
     if (Count == 0 || Objects == NULL || Values == NULL) { return; }
     AcquireSRWLockExclusive(&w->Lock);
-    if (w->LastFence != Objects[0]) { w->LastFence = Objects[0]; w->LastValue = 0; w->WaitedValue = 0; }
-    if (Values[0] > w->LastValue) { w->LastValue = Values[0]; }
+    for (UINT j = 0; j < Count; ++j)
+    {
+        if (Objects[j] == 0) { continue; }
+        UINT slot = EPI_WARP_MAX_FENCES;
+        UINT empty = EPI_WARP_MAX_FENCES;
+        for (UINT i = 0; i < EPI_WARP_MAX_FENCES; ++i)
+        {
+            if (w->Fences[i].hFence == Objects[j]) { slot = i; break; }
+            // A fence that was waited for up to its last value has nothing left to lose.
+            if (empty == EPI_WARP_MAX_FENCES && w->Fences[i].WaitedValue >= w->Fences[i].LastValue) { empty = i; }
+        }
+        if (slot == EPI_WARP_MAX_FENCES)
+        {
+            slot = (empty != EPI_WARP_MAX_FENCES) ? empty : (EPI_WARP_MAX_FENCES - 1);
+            w->Fences[slot].hFence = Objects[j];
+            w->Fences[slot].LastValue = 0;
+            w->Fences[slot].WaitedValue = 0;
+        }
+        if (Values[j] > w->Fences[slot].LastValue) { w->Fences[slot].LastValue = Values[j]; }
+    }
     ReleaseSRWLockExclusive(&w->Lock);
 }
 static HRESULT APIENTRY EpiWarpSignalFromGpu2Cb(HANDLE hDevice, const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2* p)
@@ -727,8 +848,16 @@ static void APIENTRY EpiWarpOpenResource(D3D10DDI_HDEVICE hDevice, const D3D10DD
         blob.Depth = 1;
         blob.Format = (ad->Format == D3DDDIFMT_X8R8G8B8) ? DXGI_FORMAT_B8G8R8X8_UNORM
                     : (ad->Format == D3DDDIFMT_A8B8G8R8) ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
-        blob.Pitch = ad->Pitch;
-        blob.Bytes = ad->SizeBytes;
+        blob.Pitch = EpiSurfacePitch32(ad->Width);
+        blob.Bytes = blob.Pitch * EpiSurfaceRows(ad->Height);
+        if (ad->Pitch != blob.Pitch || ((ad->SizeBytes + 0xFFFu) & ~0xFFFu) < blob.Bytes)
+        {
+            // Not the kernel driver this DLL was built with: the surface would shear or WARP would leave the mapping.
+            EpiLog("warp open hAlloc 0x%X %ux%u: kernel pitch %u bytes 0x%X, WARP needs %u and 0x%X -> E_INVALIDARG",
+                   oi.hAllocation, ad->Width, ad->Height, ad->Pitch, ad->SizeBytes, blob.Pitch, blob.Bytes);
+            w->D.Um->pfnSetErrorCb(w->D.hRtCoreLayer, E_INVALIDARG);
+            return;
+        }
         blob.ArraySize = blob.MipLevels = blob.Samples = 1;
         blob.BindFlags = D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE;
         blob.Rest[10] = 0x00280080;
@@ -744,11 +873,12 @@ static void APIENTRY EpiWarpOpenResource(D3D10DDI_HDEVICE hDevice, const D3D10DD
     const HRESULT hrRes = EpiMakeResident(&w->D, oi.hAllocation);
     const EPI_WARP_ALLOC t = { NULL, oi.hAllocation, hRtResource.handle, hResource.pDrvPrivate, bytes, FALSE, TRUE, TRUE };
     if (!EpiWarpTrack(w, &t)) { w->D.Um->pfnSetErrorCb(w->D.hRtCoreLayer, E_OUTOFMEMORY); return; }
+    const BOOL isKmdSurface = !(rd != NULL && o->PrivateDriverDataSize == sizeof(*rd) && rd->Magic == EPI_WARP_RES_MAGIC) && w->OwnKmd;
     static volatile LONG s_Opens;
     if (InterlockedIncrement(&s_Opens) <= 16 || FAILED(hrRes))
     {
         EpiLog("warp open hAlloc 0x%X %ux%u fmt %u pitch %u resident 0x%08X%s", oi.hAllocation, blob.Width, blob.Height,
-               blob.Format, blob.Pitch, (UINT)hrRes, (rd != NULL || !w->OwnKmd) ? "" : " (KMD surface)");
+               blob.Format, blob.Pitch, (UINT)hrRes, isKmdSurface ? " (KMD surface)" : "");
     }
     D3DDDI_OPENALLOCATIONINFO2 qi = oi;
     qi.pPrivateDriverData = &blob;
@@ -778,6 +908,7 @@ static void APIENTRY EpiWarpDestroyDevice(D3D10DDI_HDEVICE hDevice)
 {
     EPI_WARP_DEVICE* w = EpiWarpByKey(hDevice.pDrvPrivate);
     if (w == NULL) { return; }
+    EpiWarpWait(w);
     EpiLog("warp DestroyDevice outer allocations %ld (total %ld) presents %ld flushes %ld submits %ld waits %ld failed %ld",
            w->OuterAllocs, w->OuterTotal, w->Presents, w->Flushes, w->Submits, w->Waits, w->WaitFails);
     w->F.pfnDestroyDevice(hDevice);

@@ -146,8 +146,27 @@ static NTSTATUS APIENTRY EpiWddmSetPowerState(
 {
     EPI_WDDM* W = EpiW(const_cast<HANDLE>(pDeviceContext));
     if (W != NULL) { EpiDdi(W, EpiDdiSetPowerState); }
+    if (W != NULL && HardwareUid == DISPLAY_ADAPTER_HW_ID && DevicePowerState != PowerDeviceD0)
+    {
+        // Restore MDP VIG0 back to 0xE1000000 before D3/shutdown/restart (StopDevice is not always called on reboot).
+        KeWaitForSingleObject(&W->ScanLock, Executive, KernelMode, FALSE, NULL);
+        PUCHAR fbVa = NULL;
+        CURRENT_BDD_MODE* m = (W->Bdd != NULL) ? W->Bdd->EpiModeMut(0) : NULL;
+        if (m != NULL && m->FrameBuffer.Ptr != NULL && m->Flags.FrameBufferIsActive &&
+            m->DispInfo.Width == EPI_W4B_WANT_WIDTH && m->DispInfo.Height == EPI_W4B_WANT_HEIGHT &&
+            m->DispInfo.Pitch == EPI_W4B_WANT_PITCH)
+        {
+            fbVa = static_cast<PUCHAR>(m->FrameBuffer.Ptr);
+        }
+        EpiW4bRestoreBootFb(W, fbVa, 2);
+        KeSetEvent(&W->ScanLock, 0, FALSE);
+    }
     const NTSTATUS st = BddDdiSetPowerState(pDeviceContext, HardwareUid, DevicePowerState, ActionType);
     if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiSetPowerState, st); }
+    if (W != NULL && NT_SUCCESS(st) && HardwareUid == DISPLAY_ADAPTER_HW_ID && DevicePowerState == PowerDeviceD0)
+    {
+        EpiWddmRescan(W);
+    }
     return st;
 }
 

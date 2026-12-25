@@ -226,9 +226,9 @@ static NTSTATUS EpiStdSurface(_Out_ EPI_ALLOC_DESC* d, ULONG Flags, UINT Width, 
     d->Flags = Flags;
     d->Width = Width;
     d->Height = Height;
-    d->Pitch = Width * 4;
+    d->Pitch = EpiSurfacePitch32(Width);   // must be WARP's own stride, see epi_surface.hxx
     d->Format = Format;
-    d->SizeBytes = d->Pitch * Height;
+    d->SizeBytes = d->Pitch * EpiSurfaceRows(Height);
     return STATUS_SUCCESS;
 }
 

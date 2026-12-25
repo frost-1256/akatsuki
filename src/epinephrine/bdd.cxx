@@ -138,11 +138,17 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
     BOOLEAN w4bFlip = FALSE;
     if (g_EpiWddmMode != 0)
     {
-        // W-4b: opt-in one-shot MDP VIG0 zero-copy flip (cleared & flushed before any hardware touch).
+        // W-4b: MDP VIG0 zero-copy flip. 1 = one-shot (cleared & flushed before hardware touch),
+        // 2 = persistent across boots (used with EpiWddmMode=3).
         HANDLE hW4bParams = NULL, hW4bDiag = NULL;
         if (NT_SUCCESS(EpiOpenDiag(m_DeviceInfo.PhysicalDeviceObject, &hW4bParams, &hW4bDiag)))
         {
-            if (EpiQueryDword(hW4bParams, L"EpiW4bFlip", 0) != 0)
+            const ULONG w4bReq = EpiQueryDword(hW4bParams, L"EpiW4bFlip", 0);
+            if (w4bReq == 2)
+            {
+                w4bFlip = TRUE;
+            }
+            else if (w4bReq != 0)
             {
                 if (NT_SUCCESS(EpiSetDword(hW4bParams, L"EpiW4bFlip", 0)) && NT_SUCCESS(ZwFlushKey(hW4bParams)))
                 {
