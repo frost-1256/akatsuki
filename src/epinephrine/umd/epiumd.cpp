@@ -73,9 +73,9 @@ static void EpiLog(_In_z_ _Printf_format_string_ const char* Fmt, ...)
 // (D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X); W-1c-2 starts on the WDDM 1.3 DDI.
 struct EPI_UMD_CFG
 {
-    UINT Shader, Threading, Pipeline, Versions, Options, GpuRender;
+    UINT Shader, Threading, Pipeline, Versions, Options, GpuRender, Gpu3d;
 };
-static EPI_UMD_CFG g_Cfg = { 0x7, 0, 0x7F, 1, 0x3, 0 };
+static EPI_UMD_CFG g_Cfg = { 0x7, 0, 0x7F, 1, 0x3, 0, 0 };
 
 static UINT EpiCfgValue(const WCHAR* Key, UINT Default)
 {
@@ -93,6 +93,7 @@ static void EpiCfgRead()
     g_Cfg.Pipeline = EpiCfgValue(L"Pipeline", 0x7F);
     g_Cfg.Versions = EpiCfgValue(L"Versions", 1);
     g_Cfg.GpuRender = EpiCfgValue(L"GpuRender", 0);
+    g_Cfg.Gpu3d = EpiCfgValue(L"Gpu3d", 0);
 }
 
 static EPI_UMD_ADAPTER* EpiAdapter(D3D10DDI_HADAPTER h) { return static_cast<EPI_UMD_ADAPTER*>(h.pDrvPrivate); }
@@ -152,6 +153,19 @@ struct EPI_UMD_DEVICE
     volatile ULONG* CmdCpu;
     UINT CmdCapDw, CmdDw;
     LONG GpuSubmits, GpuClears, GpuCopies;
+    // W-6a: minimal 3D pipeline state (opt-in via umd.cfg GpuRender=1 + Gpu3d=1)
+    BOOL Gpu3dReady, Gpu3dVbDirty;
+    D3DKMT_HANDLE h3dAlloc;
+    D3DGPU_VIRTUAL_ADDRESS Gpu3dVa;
+    volatile ULONG* Gpu3dCpu;
+    LONG GpuDraws;
+    void* CurRtv;
+    void* CurVb;
+    UINT CurVbStride, CurVbOffset;
+    D3D10_DDI_PRIMITIVE_TOPOLOGY CurTopology;
+    D3D10_DDI_VIEWPORT CurViewport;
+    BOOL HasViewport, HasScissor;
+    D3D10_DDI_RECT CurScissor;
     volatile LONG Resources, Allocations;
 };
 
@@ -220,8 +234,9 @@ static void APIENTRY EpiDestroyDevice(D3D10DDI_HDEVICE hDevice)
 {
     EPI_UMD_DEVICE* d = static_cast<EPI_UMD_DEVICE*>(hDevice.pDrvPrivate);
     if (d == NULL) { return; }
-    EpiLog("DestroyDevice magic=0x%08X resources %ld allocations %ld gpu(ready=%d submits=%ld clears=%ld copies=%ld)",
-           d->Magic, d->Resources, d->Allocations, d->GpuReady ? 1 : 0, d->GpuSubmits, d->GpuClears, d->GpuCopies);
+    EpiLog("DestroyDevice magic=0x%08X resources %ld allocations %ld gpu(ready=%d 3d=%d submits=%ld clears=%ld copies=%ld draws=%ld)",
+           d->Magic, d->Resources, d->Allocations, d->GpuReady ? 1 : 0, d->Gpu3dReady ? 1 : 0,
+           d->GpuSubmits, d->GpuClears, d->GpuCopies, d->GpuDraws);
     EpiLogHits(c_StubTableNames[d->DevTable], c_StubTables[d->DevTable], c_StubTableSlots[d->DevTable]);
     EpiLogHits(c_StubTableNames[d->DxgiTable], c_StubTables[d->DxgiTable], c_StubTableSlots[d->DxgiTable]);
     if (d->DevTable == 2) { EpiDestroyContext20(d); }
@@ -390,10 +405,10 @@ extern "C" HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER* p)
     q.PrivateDriverDataSize = sizeof(a->Info);
     a->InfoHr = a->Cb->pfnQueryAdapterInfoCb(a->hRtAdapter.handle, &q);
     EpiLog("OpenAdapter10_2 Interface=0x%08X Version=0x%08X QueryAdapterInfo=0x%08X Magic=0x%08X Ver=%u Wddm=0x%X "
-           "VidMem=%u cfg Shader=0x%X Threading=0x%X Pipeline=0x%X Versions=%u Options=0x%X GpuRender=%u",
+           "VidMem=%u cfg Shader=0x%X Threading=0x%X Pipeline=0x%X Versions=%u Options=0x%X GpuRender=%u Gpu3d=%u",
            p->Interface, p->Version, (UINT)a->InfoHr, a->Info.Magic, a->Info.Version,
            a->Info.WddmVersion, a->Info.VidMemBytes, g_Cfg.Shader, g_Cfg.Threading, g_Cfg.Pipeline, g_Cfg.Versions,
-           g_Cfg.Options, g_Cfg.GpuRender);
+           g_Cfg.Options, g_Cfg.GpuRender, g_Cfg.Gpu3d);
     const D3D10_2DDI_ADAPTERFUNCS f = { EpiCalcPrivateDeviceSize, EpiCreateDevice, EpiCloseAdapter,
                                         EpiGetSupportedVersions, EpiGetCaps };
     *p->pAdapterFuncs_2 = f;

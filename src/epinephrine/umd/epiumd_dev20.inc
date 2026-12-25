@@ -231,6 +231,7 @@ static void EpiGpuWait(EPI_UMD_DEVICE* d)
     if (FAILED(hr)) { EpiLog("GpuWait fence=%llu -> 0x%08X", (unsigned long long)d->RenderFenceVal, (UINT)hr); }
     MemoryBarrier();
     d->PendingGpu = FALSE;
+    d->Gpu3dVbDirty = FALSE;
 }
 
 static void EpiGpuFlush(EPI_UMD_DEVICE* d, BOOL WaitForCompletion)
@@ -552,6 +553,7 @@ static void APIENTRY EpiDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESO
     EPI_UMD_DEVICE* d = EpiDev(hDevice);
     EPI_UMD_RESOURCE* r = EpiRes(hResource);
     if (r == NULL) { return; }
+    if (d != NULL && d->CurVb == r) { d->CurVb = NULL; d->CurVbStride = 0; d->CurVbOffset = 0; }
     if (d != NULL && d->GpuReady && r->B.GpuVa != 0) { EpiGpuFlush(d, TRUE); }
     if (r->B.Heap) { HeapFree(GetProcessHeap(), 0, r->B.Data); }
     else if (r->B.hAlloc != 0 && r->B.Data != NULL)
@@ -745,8 +747,10 @@ static void APIENTRY EpiCreateRtv(D3D10DDI_HDEVICE hDevice, const D3DWDDM2_0DDIA
 
 static void APIENTRY EpiDestroyRtv(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRENDERTARGETVIEW hView)
 {
-    UNREFERENCED_PARAMETER(hDevice);
-    static_cast<EPI_UMD_RTV*>(hView.pDrvPrivate)->Magic = 0;
+    EPI_UMD_DEVICE* d = EpiDev(hDevice);
+    EPI_UMD_RTV* v = static_cast<EPI_UMD_RTV*>(hView.pDrvPrivate);
+    if (d != NULL && d->CurRtv == v) { d->CurRtv = NULL; }
+    if (v != NULL) { v->Magic = 0; }
 }
 
 static BYTE EpiUnorm8(FLOAT f)
@@ -842,6 +846,223 @@ static BOOL APIENTRY EpiFlush20(D3D10DDI_HDEVICE hDevice, UINT ContextType, UINT
     EPI_UMD_DEVICE* d = EpiDev(hDevice);
     if (d != NULL && d->GpuReady) { EpiGpuFlush(d, FALSE); }
     return TRUE;
+}
+
+// ---- W-6a: Minimal 3D pipeline state tracking & GPU TRILIST Draw ----
+
+static const UINT EPI_UMD_3D_VS_OFF    = 0x000u; // 128 B
+static const UINT EPI_UMD_3D_FS_OFF    = 0x080u; // 128 B
+static const UINT EPI_UMD_3D_FLUSH_OFF = 0x100u; // 4 B scratch for PC_CCU_FLUSH_COLOR_TS
+static const UINT EPI_UMD_3D_VB_OFF    = 0x200u; // 3584 B staging VB (up to 111 verts x 32 B)
+static const UINT EPI_UMD_3D_MAX_VERTS = 111u;
+
+static void APIENTRY EpiSetRenderTargets20(
+    D3D10DDI_HDEVICE hDevice, const D3D10DDI_HRENDERTARGETVIEW* pRtv, UINT NumRTVs, UINT ClearSlots,
+    D3D10DDI_HDEPTHSTENCILVIEW hDsv, const D3D11DDI_HUNORDEREDACCESSVIEW* pUav, const UINT* pInitialCounts,
+    UINT UavStartSlot, UINT NumUavs, UINT UavRangeStart, UINT UavRangeSize)
+{
+    UNREFERENCED_PARAMETER(ClearSlots);
+    UNREFERENCED_PARAMETER(hDsv);
+    UNREFERENCED_PARAMETER(pUav);
+    UNREFERENCED_PARAMETER(pInitialCounts);
+    UNREFERENCED_PARAMETER(UavStartSlot);
+    UNREFERENCED_PARAMETER(NumUavs);
+    UNREFERENCED_PARAMETER(UavRangeStart);
+    UNREFERENCED_PARAMETER(UavRangeSize);
+    EPI_UMD_DEVICE* d = EpiDev(hDevice);
+    if (d != NULL)
+    {
+        d->CurRtv = (NumRTVs > 0 && pRtv != NULL) ? pRtv[0].pDrvPrivate : NULL;
+    }
+    EPI_HIT(hDevice, SetRenderTargets);
+}
+
+static void APIENTRY EpiSetViewports20(D3D10DDI_HDEVICE hDevice, UINT NumViewports, UINT ClearViewports,
+                                       const D3D10_DDI_VIEWPORT* pViewports)
+{
+    UNREFERENCED_PARAMETER(ClearViewports);
+    EPI_UMD_DEVICE* d = EpiDev(hDevice);
+    if (d != NULL)
+    {
+        if (NumViewports > 0 && pViewports != NULL)
+        {
+            d->CurViewport = pViewports[0];
+            d->HasViewport = TRUE;
+        }
+        else
+        {
+            d->HasViewport = FALSE;
+        }
+    }
+    EPI_HIT(hDevice, SetViewports);
+}
+
+static void APIENTRY EpiSetScissorRects20(D3D10DDI_HDEVICE hDevice, UINT NumRects, UINT ClearRects,
+                                          const D3D10_DDI_RECT* pRects)
+{
+    UNREFERENCED_PARAMETER(ClearRects);
+    EPI_UMD_DEVICE* d = EpiDev(hDevice);
+    if (d != NULL)
+    {
+        if (NumRects > 0 && pRects != NULL)
+        {
+            d->CurScissor = pRects[0];
+            d->HasScissor = TRUE;
+        }
+        else
+        {
+            d->HasScissor = FALSE;
+        }
+    }
+    EPI_HIT(hDevice, SetScissorRects);
+}
+
+static void APIENTRY EpiIaSetTopology20(D3D10DDI_HDEVICE hDevice, D3D10_DDI_PRIMITIVE_TOPOLOGY Topology)
+{
+    EPI_UMD_DEVICE* d = EpiDev(hDevice);
+    if (d != NULL) { d->CurTopology = Topology; }
+    EPI_HIT(hDevice, IaSetTopology);
+}
+
+static void APIENTRY EpiIaSetVertexBuffers20(D3D10DDI_HDEVICE hDevice, UINT StartSlot, UINT NumBuffers,
+                                             const D3D10DDI_HRESOURCE* pBuffers, const UINT* pStrides,
+                                             const UINT* pOffsets)
+{
+    EPI_UMD_DEVICE* d = EpiDev(hDevice);
+    if (d != NULL && StartSlot == 0 && NumBuffers > 0 && pBuffers != NULL && pStrides != NULL && pOffsets != NULL)
+    {
+        d->CurVb = EpiRes(pBuffers[0]);
+        d->CurVbStride = pStrides[0];
+        d->CurVbOffset = pOffsets[0];
+    }
+    EPI_HIT(hDevice, IaSetVertexBuffers);
+}
+
+static BOOL EpiIsBgraFormat(DXGI_FORMAT f)
+{
+    return f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+           f == DXGI_FORMAT_B8G8R8A8_TYPELESS || f == DXGI_FORMAT_B8G8R8X8_UNORM ||
+           f == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB || f == DXGI_FORMAT_B8G8R8X8_TYPELESS;
+}
+
+static BOOL EpiIsRgbaFormat(DXGI_FORMAT f)
+{
+    return f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+           f == DXGI_FORMAT_R8G8B8A8_TYPELESS;
+}
+
+static void APIENTRY EpiDraw20(D3D10DDI_HDEVICE hDevice, UINT VertexCount, UINT StartVertexLocation)
+{
+    EPI_HIT(hDevice, Draw);
+    EPI_UMD_DEVICE* d = EpiDev(hDevice);
+    if (d == NULL || !d->GpuReady || !d->Gpu3dReady || d->Gpu3dCpu == NULL || d->Gpu3dVa == 0) { return; }
+    if (d->CurTopology != D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST) { return; }
+    if (VertexCount < 3u || (VertexCount % 3u) != 0 || VertexCount > EPI_UMD_3D_MAX_VERTS) { return; }
+
+    EPI_UMD_RTV* rtv = static_cast<EPI_UMD_RTV*>(d->CurRtv);
+    if (rtv == NULL || rtv->Magic != EPI_UMD_RTV_MAGIC || rtv->Res == NULL || rtv->Res->Magic != EPI_UMD_RES_MAGIC)
+    {
+        return;
+    }
+    const BOOL bgra = EpiIsBgraFormat(rtv->Format);
+    const BOOL rgba = EpiIsRgbaFormat(rtv->Format);
+    if (!bgra && !rgba) { return; }
+
+    EPI_UMD_RESOURCE* rt = rtv->Res;
+    if (rt->B.GpuVa == 0 || rt->BlockW != 1u || rt->BlockBytes != 4u) { return; }
+    SIZE_T rtOff = 0;
+    UINT rtMip = 0;
+    if (!EpiSub(rt, rtv->FirstSlice * rt->MipLevels + rtv->Mip, &rtOff, &rtMip)) { return; }
+    const UINT rtW = EpiMipDim(rt->Width, rtMip);
+    const UINT rtH = EpiMipDim(rt->Height, rtMip);
+    const UINT rtPitch = EpiRowPitch(rt, rtMip);
+    const ULONGLONG rtVa = rt->B.GpuVa + rtOff;
+    if (rtW < 16u || rtH < 16u || (rtPitch & 63u) != 0 || (rtVa & 63ULL) != 0) { return; }
+
+    EPI_UMD_RESOURCE* vb = static_cast<EPI_UMD_RESOURCE*>(d->CurVb);
+    if (vb == NULL || vb->Magic != EPI_UMD_RES_MAGIC || vb->B.Data == NULL || d->CurVbStride != 32u) { return; }
+    const SIZE_T vbStart = (SIZE_T)d->CurVbOffset + (SIZE_T)StartVertexLocation * 32u;
+    const SIZE_T vbBytes = (SIZE_T)VertexCount * 32u;
+    if (vbStart > vb->B.Bytes || vbBytes > vb->B.Bytes - vbStart) { return; }
+
+    // Wait if a previous 3D draw still owns the staging VB slot.
+    if (d->Gpu3dVbDirty) { EpiGpuFlush(d, TRUE); }
+    EpiGpuEnsureSpace(d, EPI_UMD_PM4_TRI3D_DW);
+
+    // Viewport transform (NDC [-1, 1] -> pixel coords) + optional RGBA->BGRA color swizzle.
+    const FLOAT vpX = (d->HasViewport && d->CurViewport.Width > 0.f && d->CurViewport.Height > 0.f) ? d->CurViewport.TopLeftX : 0.f;
+    const FLOAT vpY = (d->HasViewport && d->CurViewport.Width > 0.f && d->CurViewport.Height > 0.f) ? d->CurViewport.TopLeftY : 0.f;
+    const FLOAT vpW = (d->HasViewport && d->CurViewport.Width > 0.f && d->CurViewport.Height > 0.f) ? d->CurViewport.Width : (FLOAT)rtW;
+    const FLOAT vpH = (d->HasViewport && d->CurViewport.Width > 0.f && d->CurViewport.Height > 0.f) ? d->CurViewport.Height : (FLOAT)rtH;
+
+    const FLOAT* srcV = reinterpret_cast<const FLOAT*>(vb->B.Data + vbStart);
+    volatile FLOAT* dstV = reinterpret_cast<volatile FLOAT*>(reinterpret_cast<volatile BYTE*>(d->Gpu3dCpu) + EPI_UMD_3D_VB_OFF);
+    for (UINT i = 0; i < VertexCount; ++i)
+    {
+        const FLOAT* s = srcV + i * 8u;
+        volatile FLOAT* t = dstV + i * 8u;
+        const FLOAT invW = (s[3] != 0.f) ? (1.0f / s[3]) : 1.0f;
+        const FLOAT nx = s[0] * invW;
+        const FLOAT ny = s[1] * invW;
+        t[0] = vpX + (nx + 1.0f) * 0.5f * vpW;
+        t[1] = vpY + (1.0f - ny) * 0.5f * vpH;
+        t[2] = 0.0f;
+        t[3] = 1.0f;
+        if (bgra)
+        {
+            t[4] = s[6]; // B
+            t[5] = s[5]; // G
+            t[6] = s[4]; // R
+            t[7] = s[7]; // A
+        }
+        else
+        {
+            t[4] = s[4];
+            t[5] = s[5];
+            t[6] = s[6];
+            t[7] = s[7];
+        }
+    }
+    MemoryBarrier();
+
+    LONG scL = 0, scT = 0, scR = (LONG)rtW, scB = (LONG)rtH;
+    if (d->HasScissor)
+    {
+        if (d->CurScissor.left > scL) { scL = d->CurScissor.left; }
+        if (d->CurScissor.top > scT) { scT = d->CurScissor.top; }
+        if (d->CurScissor.right < scR) { scR = d->CurScissor.right; }
+        if (d->CurScissor.bottom < scB) { scB = d->CurScissor.bottom; }
+    }
+    if (scL >= scR || scT >= scB) { return; }
+
+    EPI_UMD_3D_DRAW_DESC dd = {};
+    dd.VsVa = d->Gpu3dVa + EPI_UMD_3D_VS_OFF;
+    dd.FsVa = d->Gpu3dVa + EPI_UMD_3D_FS_OFF;
+    dd.VbVa = d->Gpu3dVa + EPI_UMD_3D_VB_OFF;
+    dd.RtVa = rtVa;
+    dd.FlushVa = d->Gpu3dVa + EPI_UMD_3D_FLUSH_OFF;
+    dd.VbBytes = (UINT)vbBytes;
+    dd.VertexCount = VertexCount;
+    dd.RtPitchBytes = rtPitch;
+    dd.ScissorMinX = (UINT)scL;
+    dd.ScissorMinY = (UINT)scT;
+    dd.ScissorMaxX = (UINT)scR;
+    dd.ScissorMaxY = (UINT)scB;
+
+    EPI_UMD_PM4_BUF buf = { reinterpret_cast<volatile uint32_t*>(d->CmdCpu), d->CmdCapDw, d->CmdDw };
+    if (EpiUmdPm4EmitTri3d(&buf, &dd))
+    {
+        const UINT emitted = buf.Count - d->CmdDw;
+        d->CmdDw = buf.Count;
+        d->Gpu3dVbDirty = TRUE;
+        const LONG n = InterlockedIncrement(&d->GpuDraws);
+        if (n <= 16)
+        {
+            EpiLog("Draw3D #%ld verts=%u rt=%c%ld %ux%u pitch=%u rtVa=0x%llX vbVa=0x%llX dw=%u",
+                   n, VertexCount, EpiResKind(rt), rt->Id, rtW, rtH, rtPitch,
+                   (unsigned long long)rtVa, (unsigned long long)dd.VbVa, emitted);
+        }
+    }
 }
 
 // ---- DXGI 1.4 ----
@@ -1010,6 +1231,54 @@ static void EpiCreateContext20(EPI_UMD_DEVICE* d)
                     d->GpuReady = TRUE;
                     EpiLog("GpuRender READY cmdAlloc=0x%X cmdVa=0x%llX fence=0x%X", d->hCmdAlloc,
                            (unsigned long long)d->CmdGpuVa, d->hRenderFence);
+                    if (g_Cfg.Gpu3d != 0)
+                    {
+                        EPI_UMD_ALLOC_DESC a3 = {};
+                        a3.Magic = EPI_UMD_ALLOC_MAGIC;
+                        a3.Flags = EPI_UMD_ALLOC_CPUVIS;
+                        a3.Width = 1024;
+                        a3.Height = 1;
+                        a3.Pitch = 4096;
+                        a3.Format = D3DDDIFMT_A8R8G8B8;
+                        a3.SizeBytes = 4096;
+                        D3DDDI_ALLOCATIONINFO2 ai3 = {};
+                        ai3.pPrivateDriverData = &a3;
+                        ai3.PrivateDriverDataSize = sizeof(a3);
+                        D3DDDICB_ALLOCATE al3 = {};
+                        al3.NumAllocations = 1;
+                        al3.pAllocationInfo2 = &ai3;
+                        const HRESULT hrA3 = d->Kt->pfnAllocateCb(d->hRtDevice.handle, &al3);
+                        if (SUCCEEDED(hrA3))
+                        {
+                            d->h3dAlloc = ai3.hAllocation;
+                            const HRESULT hrR3 = EpiMakeResident(d, d->h3dAlloc);
+                            const HRESULT hrM3 = SUCCEEDED(hrR3) ? EpiMapGpuVa(d, d->h3dAlloc, a3.SizeBytes, TRUE, &d->Gpu3dVa) : hrR3;
+                            D3DDDICB_LOCK2 lk3 = {};
+                            lk3.hAllocation = d->h3dAlloc;
+                            const HRESULT hrL3 = SUCCEEDED(hrM3) ? d->Kt->pfnLock2Cb(d->hRtDevice.handle, &lk3) : hrM3;
+                            if (SUCCEEDED(hrL3) && d->Gpu3dVa != 0 && (d->Gpu3dVa & 127ULL) == 0 && lk3.pData != NULL)
+                            {
+                                d->Gpu3dCpu = static_cast<volatile ULONG*>(lk3.pData);
+                                for (UINT i = 0; i < 32u; ++i)
+                                {
+                                    d->Gpu3dCpu[EPI_UMD_3D_VS_OFF / 4u + i] = EPI_UMD_3D_VS_WORDS[i];
+                                    d->Gpu3dCpu[EPI_UMD_3D_FS_OFF / 4u + i] = EPI_UMD_3D_FS_WORDS[i];
+                                }
+                                d->Gpu3dCpu[EPI_UMD_3D_FLUSH_OFF / 4u] = 0u;
+                                MemoryBarrier();
+                                d->Gpu3dReady = TRUE;
+                                EpiLog("Gpu3d READY alloc=0x%X va=0x%llX", d->h3dAlloc, (unsigned long long)d->Gpu3dVa);
+                            }
+                            else
+                            {
+                                EpiLog("Gpu3d setup failed res=0x%08X map=0x%08X lock=0x%08X", (UINT)hrR3, (UINT)hrM3, (UINT)hrL3);
+                            }
+                        }
+                        else
+                        {
+                            EpiLog("Gpu3d AllocateCb -> 0x%08X", (UINT)hrA3);
+                        }
+                    }
                 }
                 else
                 {
@@ -1031,6 +1300,33 @@ static void EpiCreateContext20(EPI_UMD_DEVICE* d)
 static void EpiDestroyContext20(EPI_UMD_DEVICE* d)
 {
     if (d->GpuReady) { EpiGpuFlush(d, TRUE); d->GpuReady = FALSE; }
+    d->Gpu3dReady = FALSE;
+    if (d->h3dAlloc != 0)
+    {
+        if (d->Gpu3dCpu != NULL)
+        {
+            D3DDDICB_UNLOCK2 ul = {};
+            ul.hAllocation = d->h3dAlloc;
+            (void)d->Kt->pfnUnlock2Cb(d->hRtDevice.handle, &ul);
+            d->Gpu3dCpu = NULL;
+        }
+        if (d->Kt->pfnEvictCb != NULL)
+        {
+            D3DDDICB_EVICT ev = {};
+            ev.NumAllocations = 1;
+            ev.AllocationList = &d->h3dAlloc;
+            (void)d->Kt->pfnEvictCb(d->hRtDevice.handle, &ev);
+        }
+        if (d->Kt->pfnDeallocate2Cb != NULL)
+        {
+            D3DDDICB_DEALLOCATE2 da = {};
+            da.NumAllocations = 1;
+            da.HandleList = &d->h3dAlloc;
+            (void)d->Kt->pfnDeallocate2Cb(d->hRtDevice.handle, &da);
+        }
+        d->h3dAlloc = 0;
+        d->Gpu3dVa = 0;
+    }
     if (d->hCmdAlloc != 0)
     {
         if (d->CmdCpu != NULL)
@@ -1112,6 +1408,12 @@ static void EpiFillDevice20(D3DWDDM2_0DDI_DEVICEFUNCS* f)
     f->pfnCreateRenderTargetView = EpiCreateRtv;
     f->pfnDestroyRenderTargetView = EpiDestroyRtv;
     f->pfnClearRenderTargetView = EpiClearRtv;
+    f->pfnSetRenderTargets = EpiSetRenderTargets20;
+    f->pfnSetViewports = EpiSetViewports20;
+    f->pfnSetScissorRects = EpiSetScissorRects20;
+    f->pfnIaSetTopology = EpiIaSetTopology20;
+    f->pfnIaSetVertexBuffers = EpiIaSetVertexBuffers20;
+    f->pfnDraw = EpiDraw20;
     f->pfnFlush = EpiFlush20;
 }
 

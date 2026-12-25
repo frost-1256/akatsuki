@@ -1025,9 +1025,315 @@ static int EpiRunD3d11GpuTest(UINT RoundsArg)
     return exitCode;
 }
 
+// W-6a: Real HLSL-compiled DXBC shaders (fxc.exe /T vs_4_0 and /T ps_4_0):
+//   VS: float4 pos : POSITION, float4 col : COLOR0 -> float4 pos : SV_POSITION, float4 col : COLOR0
+//   PS: float4 col : COLOR0 -> float4 : SV_TARGET
+static const BYTE g_TriVsDxbc[] = {
+     68,  88,  66,  67,  28, 192, 160,  77,  47, 175, 202,  71,  59, 101,  88, 110,
+    127, 105,   6,  31,   1,   0,   0,   0,  16,   2,   0,   0,   5,   0,   0,   0,
+     52,   0,   0,   0, 128,   0,   0,   0, 208,   0,   0,   0,  36,   1,   0,   0,
+    148,   1,   0,   0,  82,  68,  69,  70,  68,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,  28,   0,   0,   0,   0,   4, 254, 255,
+      0,   1,   0,   0,  28,   0,   0,   0,  77, 105,  99, 114, 111, 115, 111, 102,
+    116,  32,  40,  82,  41,  32,  72,  76,  83,  76,  32,  83, 104,  97, 100, 101,
+    114,  32,  67, 111, 109, 112, 105, 108, 101, 114,  32,  49,  48,  46,  49,   0,
+     73,  83,  71,  78,  72,   0,   0,   0,   2,   0,   0,   0,   8,   0,   0,   0,
+     56,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   3,   0,   0,   0,
+      0,   0,   0,   0,  15,  15,   0,   0,  65,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   3,   0,   0,   0,   1,   0,   0,   0,  15,  15,   0,   0,
+     80,  79,  83,  73,  84,  73,  79,  78,   0,  67,  79,  76,  79,  82,   0, 171,
+     79,  83,  71,  78,  76,   0,   0,   0,   2,   0,   0,   0,   8,   0,   0,   0,
+     56,   0,   0,   0,   0,   0,   0,   0,   1,   0,   0,   0,   3,   0,   0,   0,
+      0,   0,   0,   0,  15,   0,   0,   0,  68,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   3,   0,   0,   0,   1,   0,   0,   0,  15,   0,   0,   0,
+     83,  86,  95,  80,  79,  83,  73,  84,  73,  79,  78,   0,  67,  79,  76,  79,
+     82,   0, 171, 171,  83,  72,  68,  82, 104,   0,   0,   0,  64,   0,   1,   0,
+     26,   0,   0,   0,  95,   0,   0,   3, 242,  16,  16,   0,   0,   0,   0,   0,
+     95,   0,   0,   3, 242,  16,  16,   0,   1,   0,   0,   0, 103,   0,   0,   4,
+    242,  32,  16,   0,   0,   0,   0,   0,   1,   0,   0,   0, 101,   0,   0,   3,
+    242,  32,  16,   0,   1,   0,   0,   0,  54,   0,   0,   5, 242,  32,  16,   0,
+      0,   0,   0,   0,  70,  30,  16,   0,   0,   0,   0,   0,  54,   0,   0,   5,
+    242,  32,  16,   0,   1,   0,   0,   0,  70,  30,  16,   0,   1,   0,   0,   0,
+     62,   0,   0,   1,  83,  84,  65,  84, 116,   0,   0,   0,   3,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   4,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   1,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   2,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0
+};
+
+static const BYTE g_TriPsDxbc[] = {
+     68,  88,  66,  67,   5, 145, 138,  89, 190, 121, 149,  24,  25,  10,  55, 219,
+     55, 198,  37, 159,   1,   0,   0,   0, 196,   1,   0,   0,   5,   0,   0,   0,
+     52,   0,   0,   0, 128,   0,   0,   0, 212,   0,   0,   0,   8,   1,   0,   0,
+     72,   1,   0,   0,  82,  68,  69,  70,  68,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,  28,   0,   0,   0,   0,   4, 255, 255,
+      0,   1,   0,   0,  28,   0,   0,   0,  77, 105,  99, 114, 111, 115, 111, 102,
+    116,  32,  40,  82,  41,  32,  72,  76,  83,  76,  32,  83, 104,  97, 100, 101,
+    114,  32,  67, 111, 109, 112, 105, 108, 101, 114,  32,  49,  48,  46,  49,   0,
+     73,  83,  71,  78,  76,   0,   0,   0,   2,   0,   0,   0,   8,   0,   0,   0,
+     56,   0,   0,   0,   0,   0,   0,   0,   1,   0,   0,   0,   3,   0,   0,   0,
+      0,   0,   0,   0,  15,   0,   0,   0,  68,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   3,   0,   0,   0,   1,   0,   0,   0,  15,  15,   0,   0,
+     83,  86,  95,  80,  79,  83,  73,  84,  73,  79,  78,   0,  67,  79,  76,  79,
+     82,   0, 171, 171,  79,  83,  71,  78,  44,   0,   0,   0,   1,   0,   0,   0,
+      8,   0,   0,   0,  32,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      3,   0,   0,   0,   0,   0,   0,   0,  15,   0,   0,   0,  83,  86,  95,  84,
+     65,  82,  71,  69,  84,   0, 171, 171,  83,  72,  68,  82,  56,   0,   0,   0,
+     64,   0,   0,   0,  14,   0,   0,   0,  98,  16,   0,   3, 242,  16,  16,   0,
+      1,   0,   0,   0, 101,   0,   0,   3, 242,  32,  16,   0,   0,   0,   0,   0,
+     54,   0,   0,   5, 242,  32,  16,   0,   0,   0,   0,   0,  70,  30,  16,   0,
+      1,   0,   0,   0,  62,   0,   0,   1,  83,  84,  65,  84, 116,   0,   0,   0,
+      2,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   2,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   1,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   1,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0
+};
+
+// W-6a: End-to-end Direct3D 11 3D triangle test on Epinephrine Adreno 642L GPU:
+//   CreateVertexShader / CreatePixelShader / CreateInputLayout / CreateBuffer(VB) ->
+//   ClearRenderTargetView -> OMSetRenderTargets / RSSetViewports / IASetVertexBuffers / Draw(3, 0) ->
+//   CopyResource -> Flush -> Map -> verify barycentric RGB interpolation & untouched background!
+static int EpiRunD3d11TriTest(UINT rounds)
+{
+    if (rounds == 0u) { rounds = 1u; }
+    IDXGIFactory1* f = NULL;
+    HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&f));
+    if (FAILED(hr)) { printf("d3d11-tri FAIL CreateDXGIFactory1 0x%08lX\n", (unsigned long)hr); return 1; }
+    IDXGIAdapter1* target = NULL;
+    IDXGIAdapter1* a = NULL;
+    for (UINT i = 0; f->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; ++i)
+    {
+        DXGI_ADAPTER_DESC1 d = {};
+        a->GetDesc1(&d);
+        if (target == NULL && d.VendorId != 0x1414)
+        {
+            printf("d3d11-tri adapter: %ls (ven %04X dev %04X vid %zu MiB)\n",
+                   d.Description, d.VendorId, d.DeviceId, d.DedicatedVideoMemory / (1024u * 1024u));
+            target = a;
+            a->AddRef();
+        }
+        a->Release();
+    }
+    f->Release();
+    if (target == NULL) { printf("d3d11-tri FAIL no non-Microsoft DXGI adapter\n"); return 2; }
+
+    const D3D_FEATURE_LEVEL fl[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+    ID3D11Device* dev = NULL;
+    ID3D11DeviceContext* ctx = NULL;
+    D3D_FEATURE_LEVEL got = (D3D_FEATURE_LEVEL)0;
+    hr = D3D11CreateDevice(target, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, fl, ARRAYSIZE(fl), D3D11_SDK_VERSION,
+                           &dev, &got, &ctx);
+    target->Release();
+    if (FAILED(hr) || dev == NULL || ctx == NULL)
+    {
+        printf("d3d11-tri FAIL D3D11CreateDevice 0x%08lX\n", (unsigned long)hr);
+        return 3;
+    }
+    printf("d3d11-tri device created: feature_level=0x%X rounds=%u\n", (unsigned)got, rounds);
+
+    const UINT W = 256u, H = 256u;
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = W; td.Height = H; td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    ID3D11Texture2D* rt = NULL;
+    ID3D11Texture2D* stg = NULL;
+    ID3D11RenderTargetView* rtv = NULL;
+    ID3D11VertexShader* vs = NULL;
+    ID3D11PixelShader* ps = NULL;
+    ID3D11InputLayout* il = NULL;
+    ID3D11Buffer* vb = NULL;
+    int exitCode = 0;
+
+    if (FAILED(hr = dev->CreateTexture2D(&td, NULL, &rt))) { printf("d3d11-tri FAIL CreateTex rt 0x%08lX\n", (unsigned long)hr); exitCode = 4; }
+    td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (exitCode == 0 && FAILED(hr = dev->CreateTexture2D(&td, NULL, &stg))) { printf("d3d11-tri FAIL CreateTex stg 0x%08lX\n", (unsigned long)hr); exitCode = 5; }
+    if (exitCode == 0 && FAILED(hr = dev->CreateRenderTargetView(rt, NULL, &rtv))) { printf("d3d11-tri FAIL CreateRTV 0x%08lX\n", (unsigned long)hr); exitCode = 6; }
+    if (exitCode == 0 && FAILED(hr = dev->CreateVertexShader(g_TriVsDxbc, sizeof(g_TriVsDxbc), NULL, &vs))) { printf("d3d11-tri FAIL CreateVS 0x%08lX\n", (unsigned long)hr); exitCode = 7; }
+    if (exitCode == 0 && FAILED(hr = dev->CreatePixelShader(g_TriPsDxbc, sizeof(g_TriPsDxbc), NULL, &ps))) { printf("d3d11-tri FAIL CreatePS 0x%08lX\n", (unsigned long)hr); exitCode = 8; }
+
+    const D3D11_INPUT_ELEMENT_DESC ied[] = {
+        { "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0,  0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+    };
+    if (exitCode == 0 && FAILED(hr = dev->CreateInputLayout(ied, ARRAYSIZE(ied), g_TriVsDxbc, sizeof(g_TriVsDxbc), &il)))
+    {
+        printf("d3d11-tri FAIL CreateInputLayout 0x%08lX\n", (unsigned long)hr);
+        exitCode = 9;
+    }
+
+    // Standard D3D11 NDC vertices -> on 256x256 viewport map to exact pixels:
+    //   V0 = (128, 32)  Red   (1, 0, 0, 1)
+    //   V1 = ( 32, 224) Green (0, 1, 0, 1)
+    //   V2 = (224, 224) Blue  (0, 0, 1, 1)
+    struct TriVert { FLOAT pos[4]; FLOAT col[4]; };
+    const TriVert verts[3] = {
+        { {  0.00f,  0.75f, 0.0f, 1.0f }, { 1.0f, 0.0f, 0.0f, 1.0f } },
+        { { -0.75f, -0.75f, 0.0f, 1.0f }, { 0.0f, 1.0f, 0.0f, 1.0f } },
+        { {  0.75f, -0.75f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f, 1.0f } },
+    };
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = sizeof(verts);
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    D3D11_SUBRESOURCE_DATA init = { verts, 0, 0 };
+    if (exitCode == 0 && FAILED(hr = dev->CreateBuffer(&bd, &init, &vb)))
+    {
+        printf("d3d11-tri FAIL CreateBuffer VB 0x%08lX\n", (unsigned long)hr);
+        exitCode = 10;
+    }
+
+    const ULONGLONG t0 = GetTickCount64();
+    UINT64 coreInTotal = 0, coreOutTotal = 0, coreInErr = 0, coreOutErr = 0;
+    UINT maxChErr[3] = { 0, 0, 0 };
+
+    if (exitCode == 0)
+    {
+        const D3D11_VIEWPORT vp = { 0.f, 0.f, (FLOAT)W, (FLOAT)H, 0.f, 1.f };
+        const UINT stride = sizeof(TriVert), offset = 0u;
+        ctx->OMSetRenderTargets(1, &rtv, NULL);
+        ctx->RSSetViewports(1, &vp);
+        ctx->IASetInputLayout(il);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+        ctx->VSSetShader(vs, NULL, 0);
+        ctx->PSSetShader(ps, NULL, 0);
+    }
+
+    for (UINT r = 0; exitCode == 0 && r < rounds; ++r)
+    {
+        const FLOAT bg[4] = { (16.f + r * 11.f) / 255.f, (32.f + r * 7.f) / 255.f, (48.f + r * 13.f) / 255.f, 1.0f };
+        const UINT wantBg = EpiPackBgra(bg);
+
+        ctx->ClearRenderTargetView(rtv, bg);
+        ctx->Draw(3, 0);
+        ctx->CopyResource(stg, rt);
+        ctx->Flush();
+
+        D3D11_MAPPED_SUBRESOURCE m = {};
+        hr = ctx->Map(stg, 0, D3D11_MAP_READ, 0, &m);
+        if (FAILED(hr) || m.pData == NULL)
+        {
+            printf("d3d11-tri FAIL Map r=%u 0x%08lX\n", r, (unsigned long)hr);
+            exitCode = 11;
+            break;
+        }
+        const BYTE* base = static_cast<const BYTE*>(m.pData);
+        UINT rIn = 0, rOut = 0, rInBad = 0, rOutBad = 0;
+
+        // Exact barycentric weights for V0=(128,32), V1=(32,224), V2=(224,224):
+        //   w0 = (224 - y) / 192
+        //   w1 = (128 + (y - 32)/2 - x) / 192 = (224 + y - 2*x) / 384
+        //   w2 = (x - (128 - (y - 32)/2)) / 192 = (2*x + y - 288) / 384
+        for (UINT y = 0; y < H; ++y)
+        {
+            const UINT* row = reinterpret_cast<const UINT*>(base + (SIZE_T)y * m.RowPitch);
+            for (UINT x = 0; x < W; ++x)
+            {
+                const FLOAT px = (FLOAT)x + 0.5f;
+                const FLOAT py = (FLOAT)y + 0.5f;
+                const FLOAT w0 = (224.0f - py) / 192.0f;
+                const FLOAT w1 = (224.0f + py - 2.0f * px) / 384.0f;
+                const FLOAT w2 = (2.0f * px + py - 288.0f) / 384.0f;
+                const FLOAT minW = (w0 < w1 ? (w0 < w2 ? w0 : w2) : (w1 < w2 ? w1 : w2));
+                const UINT gotPx = row[x];
+
+                if (minW > 0.02f)
+                {
+                    ++rIn;
+                    const UINT wantB = (UINT)(w2 * 255.0f + 0.5f);
+                    const UINT wantG = (UINT)(w1 * 255.0f + 0.5f);
+                    const UINT wantR = (UINT)(w0 * 255.0f + 0.5f);
+                    const UINT gotB = gotPx & 0xFFu;
+                    const UINT gotG = (gotPx >> 8) & 0xFFu;
+                    const UINT gotR = (gotPx >> 16) & 0xFFu;
+                    const UINT gotA = (gotPx >> 24) & 0xFFu;
+                    const UINT dB = gotB > wantB ? gotB - wantB : wantB - gotB;
+                    const UINT dG = gotG > wantG ? gotG - wantG : wantG - gotG;
+                    const UINT dR = gotR > wantR ? gotR - wantR : wantR - gotR;
+                    if (dB > maxChErr[0]) { maxChErr[0] = dB; }
+                    if (dG > maxChErr[1]) { maxChErr[1] = dG; }
+                    if (dR > maxChErr[2]) { maxChErr[2] = dR; }
+                    if (gotA != 0xFFu || dB > 2u || dG > 2u || dR > 2u)
+                    {
+                        if (rInBad < 4)
+                        {
+                            printf("d3d11-tri IN-MISMATCH r=%u (%u,%u) got=0x%08X want=0xFF%02X%02X%02X\n",
+                                   r, x, y, gotPx, wantR, wantG, wantB);
+                        }
+                        ++rInBad;
+                    }
+                }
+                else if (minW < -0.02f)
+                {
+                    ++rOut;
+                    if (gotPx != wantBg)
+                    {
+                        if (rOutBad < 4)
+                        {
+                            printf("d3d11-tri OUT-MISMATCH r=%u (%u,%u) got=0x%08X wantBg=0x%08X\n",
+                                   r, x, y, gotPx, wantBg);
+                        }
+                        ++rOutBad;
+                    }
+                }
+            }
+        }
+        const auto pxAt = [&](UINT x, UINT y) -> UINT {
+            return reinterpret_cast<const UINT*>(base + (SIZE_T)y * m.RowPitch)[x];
+        };
+        if (r == 0)
+        {
+            printf("d3d11-tri samples: center(128,160)=0x%08X topR(128,40)=0x%08X leftG(42,218)=0x%08X "
+                   "rightB(214,218)=0x%08X bg(10,10)=0x%08X\n",
+                   pxAt(128, 160), pxAt(128, 40), pxAt(42, 218), pxAt(214, 218), pxAt(10, 10));
+        }
+        ctx->Unmap(stg, 0);
+        coreInTotal += rIn; coreOutTotal += rOut;
+        coreInErr += rInBad; coreOutErr += rOutBad;
+        printf("d3d11-tri round %u/%u: core_in=%u(err=%u) core_out=%u(err=%u) maxErr(B,G,R)=(%u,%u,%u) elapsed=%llu ms\n",
+               r + 1u, rounds, rIn, rInBad, rOut, rOutBad, maxChErr[0], maxChErr[1], maxChErr[2],
+               (unsigned long long)(GetTickCount64() - t0));
+    }
+
+    if (vb)  { vb->Release(); }
+    if (il)  { il->Release(); }
+    if (ps)  { ps->Release(); }
+    if (vs)  { vs->Release(); }
+    if (rtv) { rtv->Release(); }
+    if (stg) { stg->Release(); }
+    if (rt)  { rt->Release(); }
+    ctx->Release();
+    dev->Release();
+
+    if (exitCode == 0 && (coreInErr != 0 || coreOutErr != 0 || coreInTotal == 0)) { exitCode = 20; }
+    printf("d3d11-tri %s: rounds=%u core_in=%llu(err=%llu) core_out=%llu(err=%llu) maxErr(B,G,R)=(%u,%u,%u) elapsed=%llu ms\n",
+           exitCode == 0 ? "PASS" : "FAIL", rounds,
+           (unsigned long long)coreInTotal, (unsigned long long)coreInErr,
+           (unsigned long long)coreOutTotal, (unsigned long long)coreOutErr,
+           maxChErr[0], maxChErr[1], maxChErr[2],
+           (unsigned long long)(GetTickCount64() - t0));
+    return exitCode;
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc >= 2 && wcscmp(argv[1], L"--d3d11-tri") == 0)
+    {
+        const UINT r = (argc >= 3) ? (UINT)wcstoul(argv[2], NULL, 0) : 4u;
+        return EpiRunD3d11TriTest(r);
+    }
     if (argc >= 2 && wcscmp(argv[1], L"--d3d11-gpu") == 0)
     {
         const UINT r = (argc >= 3) ? (UINT)wcstoul(argv[2], NULL, 0) : 8u;

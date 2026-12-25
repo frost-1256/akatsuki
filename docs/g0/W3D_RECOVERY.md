@@ -272,3 +272,26 @@ v34 一時起動・サインイン済みデスクトップ（`Desktop=True`、`D
 | GPU 実行時間（1 D3D11 フレームあたり） | **平均 514 µs**（最大 **529 µs**、合計 4,115 µs） |
 | 保護違反 / CP HW フォールト / IB 残数 / PagingError | **`0x00000000` / `0x00000000` / `0` / 0 件** |
 | 表示専用復帰（`w5b_stop`） | `WddmMode=0`, `GpuSession state=2`, `checks=0x3F`, `beats=238/238`, `POST_STOP_PNP=OK` |
+
+## v152（W-6a）実機試験（2026-12-25、Direct3D 11 初 3D 三角形描画）
+
+### 実装概要
+
+- **A6xx 3D パイプライン PM4 ビルダー**：[epi_umd_pm4.hxx](../../src/epinephrine/umd/epi_umd_pm4.hxx) に `EpiUmdPm4RegN` と `EpiUmdPm4EmitTri3d` を追加。G-5b / R-1 / V-1 で Adreno 642L 実機確認済みの sysmem 3D パイプライン（VFD 1 ストリーム 32 B/頂点 → `ir3` VS `nop; end` → VPC/PC/GRAS 重心補間 → `ir3` FS `(rpt3)bary.f (ei)r1.x, (r)0, r0.x; (rpt5)nop; end` → RB MRT0 `FMT6_8_8_8_8_UNORM` → `PC_CCU_FLUSH_COLOR_TS` + `CACHE_INVALIDATE`）を 1 本のユーザーモード保護 IB1 として生成する。[umd_pm4_test.cxx](../../tools/smmu_test/umd_pm4_test.cxx) で全 PKT4/PKT7 奇数パリティと `CP_PROTECT_REG` 41 範囲すべてとの非衝突（0 件）をホスト検証済み。
+- **WDDM 2.0 UMD 3D ステート＆`Draw`**：[epiumd.cpp](../../src/epinephrine/umd/epiumd.cpp)・[epiumd_dev20.inc](../../src/epinephrine/umd/epiumd_dev20.inc) に `umd.cfg` の `Gpu3d=1` オプトインを追加。4 KiB GPU ステージング領域（VS 128 B / FS 128 B / CCU flush スクラッチ / 頂点バッファ）を確保し、`SetRenderTargets` / `SetViewports` / `SetScissorRects` / `IaSetTopology` / `IaSetVertexBuffers` / `Draw` を実装。`Draw` 時に D3D11 NDC 頂点をビューポート変換（および BGRA8 チャネル入替）して 3D PM4（331 DWORD）を発行し、同一 IB1 内で `ClearRenderTargetView` → `Draw` → `CopyResource` をバッチ実行する。
+- **Direct3D 11 実 3D 検証コマンド（`epiprobe --d3d11-tri`）**：[epiprobe.cpp](../../tools/epiprobe/epiprobe.cpp) に `fxc.exe`（`vs_4_0` / `ps_4_0`）でコンパイルした実 DXBC シェーダーを埋め込み、`CreateVertexShader` / `CreatePixelShader` / `CreateInputLayout` / `CreateBuffer(VB)` / `OMSetRenderTargets` / `RSSetViewports` / `Draw(3, 0)` / `CopyResource` / `Map` で RGB 補間三角形とクリア背景をピクセル単位照合するモードを追加。ARM64 Release（`20.0.2.152`）はスタック検査 540 関数・最大 1,920 バイト、IRQ 配置検査 PASS。
+
+### 実測結果（v152、8 コア全開・サインイン済みデスクトップ）
+
+条件：`test/v34b-akat-irm-fix` UEFI 一時起動、`LogicalProcessors=8`、WDDM mode 2、profile 2、Probe `0xBFFFFE80`、Probe2 `0x87FFFF`、`umd.cfg` `Versions=3`, `GpuRender=1`, `Gpu3d=1`。ログは `build/v152/{w6a_live,w6a_stop}` に保存。
+
+| 項目 | 実測値 |
+|---|---:|
+| Direct3D 11 デバイス作成 | `Epinephrine Display (Akatsuki)`、`Feature Level 11_1 (0xB100)`、128 MiB |
+| 3D 三角形検証（`epiprobe --d3d11-tri 4`） | **内部 64,800/64,800 ピクセル一致（`maxErr(B,G,R)=(0,0,0)`）・背景 178,912/178,912 一致**（`D3D11_TRI_EXIT=0`） |
+| 実測サンプル画素（BGRA8） | 重心 `(128,160)=0xFF545556` / 上赤 `0xFFF40506` / 左下緑 `0xFF07ED0A` / 右下青 `0xFF0709EF` / 背景 `0xFF102030` |
+| UMD 統計（`umd.log`） | `Gpu3d READY (va=0x21000)` / **`submits=4, clears=4, copies=4, draws=4`**（3D 描画 = 331 DW/回） |
+| 2D 回帰検証（`epiprobe --d3d11-gpu 4`） | **262,144 / 262,144 ピクセル一致・エラー 0**（`D3D11_GPU_EXIT=0`） |
+| KMD / Adreno 642L 実行（`GpuWddmRender`） | live **16/16 IB1（平均 357 µs）** / stop **31/31 IB1 成功**・計 **131,098 PM4 DWORD**（平均 573 µs） |
+| 保護違反 / CP HW フォールト / IB 残数 | **`0x00000000` / `0x00000000` / `0`**（ハードウェア保護モード下で全 3D レジスタ違反 0） |
+| 表示専用復帰（`w6a_stop`） | `WddmMode=0`, `umd.cfg` 復元済み（`GpuRender=0, Gpu3d=0`）, `POST_STOP_PNP=OK` |
