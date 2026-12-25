@@ -1,0 +1,16 @@
+[binaries]
+c = ['C:/Program Files/LLVM/bin/clang-cl.exe', '--target=aarch64-pc-windows-msvc']
+cpp = ['C:/Program Files/LLVM/bin/clang-cl.exe', '--target=aarch64-pc-windows-msvc']
+ar = 'C:/Program Files/LLVM/bin/llvm-lib.exe'
+c_ld = 'lld-link'
+cpp_ld = 'lld-link'
+
+[built-in options]
+c_args = ['-Wno-unused-command-line-argument', '-D_CRT_SECURE_NO_WARNINGS']
+cpp_args = ['-Wno-unused-command-line-argument', '-D_CRT_SECURE_NO_WARNINGS']
+
+[host_machine]
+system = 'windows'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'

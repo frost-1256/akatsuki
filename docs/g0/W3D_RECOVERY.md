@@ -295,3 +295,25 @@ v34 一時起動・サインイン済みデスクトップ（`Desktop=True`、`D
 | KMD / Adreno 642L 実行（`GpuWddmRender`） | live **16/16 IB1（平均 357 µs）** / stop **31/31 IB1 成功**・計 **131,098 PM4 DWORD**（平均 573 µs） |
 | 保護違反 / CP HW フォールト / IB 残数 | **`0x00000000` / `0x00000000` / `0`**（ハードウェア保護モード下で全 3D レジスタ違反 0） |
 | 表示専用復帰（`w6a_stop`） | `WddmMode=0`, `umd.cfg` 復元済み（`GpuRender=0, Gpu3d=0`）, `POST_STOP_PNP=OK` |
+
+## M2 / W-6b-1 Mesa Turnip Vulkan 1.3 実機試験（2026-12-25、SPIR-V → NIR → `ir3`）
+
+### 実装概要
+
+- **Turnip Epinephrine バックエンド**：[tu_knl_epinephrine.cc](../../src/turnip/tu_knl_epinephrine.cc) を新設し、上流 Mesa Turnip（`27.0.0-devel`, base `80b500ce96678ba025c26a8e80e5eef0956897f2`）を標準 Windows WDDM 2.0+ `D3DKMT*`（`gdi32.dll`）へ直結。Adreno A6xx の 2 段 IB 制約（`RB0 → IB1 → IB2`）に合わせ、各 `tu_cs_entry` をトップレベル IB1 として `D3DKMTSubmitCommand` で投入する。メモリは Write-Combined VidMem（`D3DKMTCreateAllocation2` + `MakeResident` + `MapGpuVirtualAddress` + `Lock2`）、同期は `D3DDDI_MONITORED_FENCE` ベースの binary / timeline `vk_sync`。
+- **Windows ARM64 移植パッチ**：[mesa-win-arm64-epinephrine.patch](../../src/turnip/patches/mesa-win-arm64-epinephrine.patch) により、`clang-cl` + `lld-link`（`aarch64-pc-windows-msvc`、`-Dllvm=disabled`、静的 `zlib`＋`/MT`）で `vulkan_freedreno.dll`（8.44 MB、依存は `GDI32.dll` / `KERNEL32.dll` / `api-ms-win-core-synch-l1-2-0.dll` のみ）をビルド。初回実機試験で検出した Windows ARM64 EL0 の `mrs ctr_el0` / `dc cvac` 特権トラップ（`0xC000001D`）を `src/util/cache_ops_aarch64.c` の `_WIN32` 分岐（64 B 粒度＋`dsb sy`）で解消。
+- **独立 Vulkan 1.3 試験ツール**：[epivkprobe](../../tools/epivkprobe/epivkprobe.cpp) が `vulkan_freedreno.dll` を直接ロードし、`glslangValidator` でコンパイルした GLSL 450 RGB 三角形 SPIR-V（`tri.vert` / `tri.frag`）を実機上で NIR → `ir3` コンパイルし、`VkRenderPass` クリア → `vkCmdDraw(3)` → `vkCmdCopyImageToBuffer` で全 65,536 画素を検証・PNG 出力する。
+
+### 実測結果（v152 KMD、8 コア全開・サインイン済みデスクトップ）
+
+条件：`test/v34b-akat-irm-fix` UEFI 一時起動、`LogicalProcessors=8`、`Epinephrine.sys` v152（WDDM mode 2、profile 2、Probe `0xBFFFFE80`、Probe2 `0x87FFFF`、`umd.cfg` `GpuRender=0, Gpu3d=0`）。出力画像は [tri_sysmem.png](../m2/tri_sysmem.png) / [tri_gmem.png](../m2/tri_gmem.png) に保存。
+
+| 項目 | 実測値 |
+|---|---:|
+| Vulkan ICD 認識 | `Turnip Adreno 7c+ Gen 3` / **Vulkan 1.3.370**（`vendor=0x5143`, `device=0x6030500`, 128 MiB） |
+| 実機シェーダコンパイル | `vkCreateGraphicsPipelines: OK!`（SPIR-V → NIR → `ir3`） |
+| `TU_DEBUG=sysmem`（2 周） | **内部 7,200/7,200・背景 56,288/56,288 完全一致** `maxErr(B,G,R)=(0,0,0)`（`0.69〜0.73 ms`/周） |
+| デフォルト自動モード（2 周） | **内部 7,200/7,200・背景 56,288/56,288 完全一致** `maxErr(B,G,R)=(0,0,0)`（`0.63〜1.07 ms`/周） |
+| KMD / Adreno 642L 実行（`GpuWddmRender`） | **4 / 4 IB1 成功**（251 DW/IB1、計 **1,004 PM4 DWORD**、GPU 実働最大 **174 µs**） |
+| 保護違反 / CP HW フォールト / IB 残数 | **`0x00000000` / `0x00000000` / `0`**（`WddmRenderGpu`: `jobs=4, good=4, fail=0, skipped=0`） |
+| 表示専用復帰 | `WddmMode=0`, `GpuSessionState=2`, `POST_STOP_PNP=OK` |

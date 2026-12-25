@@ -1,0 +1,937 @@
+/*
+ * Epinephrine WDDM 2.3 / D3DKMT kernel backend for Mesa Turnip (Adreno 642L / A6xx).
+ * SPDX-License-Identifier: MIT
+ *
+ * Bridges Turnip's tu_knl interface directly to Akatsuki Epinephrine.sys via standard
+ * Windows WDDM 2.0+ D3DKMT* thunks in gdi32.dll (W-5a protected PM4 IB1 submission,
+ * Write-Combined VidMem BOs with per-process GpuMmu VAs, and WDDM monitored fences).
+ */
+
+#include <errno.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "util/os_misc.h"
+#include "util/timespec.h"
+#include "util/u_debug.h"
+#include "util/u_dynarray.h"
+#include "vk_sync.h"
+#include "vk_sync_timeline.h"
+#include "vk_util.h"
+
+#include "tu_cs.h"
+#include "tu_device.h"
+#include "tu_knl.h"
+#include "tu_queue.h"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+typedef LONG NTSTATUS;
+#ifndef NT_SUCCESS
+#define NT_SUCCESS(Status) (((NTSTATUS)(Status)) >= 0)
+#endif
+#ifndef STATUS_PENDING
+#define STATUS_PENDING ((NTSTATUS)0x00000103L)
+#endif
+#pragma warning(push)
+#pragma warning(disable : 4201)
+#include <d3dkmthk.h>
+#pragma warning(pop)
+
+/* Must match src/epinephrine/epi_wddm.hxx */
+#define EPI_UMD_ADAPTER_MAGIC 0x4D555045u /* 'EPUM' */
+#define EPI_ALLOC_MAGIC       0x43415045u /* 'EPAC' */
+#define EPI_ALLOC_CPUVIS      0x10u
+
+struct epi_adapter_private_info {
+   uint32_t magic;
+   uint32_t version;
+   uint32_t wddm_version;
+   uint32_t vidmem_bytes;
+};
+
+struct epi_alloc_desc {
+   uint32_t magic;
+   uint32_t flags;
+   uint32_t width;
+   uint32_t height;
+   uint32_t pitch;
+   D3DDDIFORMAT format;
+   D3DDDI_VIDEO_PRESENT_SOURCE_ID source_id;
+   D3DDDI_RATIONAL refresh_rate;
+   uint32_t size_bytes;
+};
+static_assert(sizeof(struct epi_alloc_desc) == 40, "EPI_ALLOC_DESC must be 40 bytes");
+
+struct epi_physical_device {
+   LUID adapter_luid;
+   uint32_t vidmem_bytes;
+   uint32_t wddm_version;
+};
+
+struct epi_device {
+   D3DKMT_HANDLE hAdapter;
+   D3DKMT_HANDLE hDevice;
+   D3DKMT_HANDLE hPagingQueue;
+   D3DKMT_HANDLE hPagingFence;
+   volatile uint64_t *paging_fence_cpu;
+   D3DKMT_HANDLE hContext;
+   D3DKMT_HANDLE hRenderFence;
+   volatile uint64_t *render_fence_cpu;
+   uint64_t render_fence_val;
+   mtx_t submit_mutex;
+};
+
+struct epi_submit_entry {
+   uint64_t gpuva;
+   uint32_t size;
+};
+
+struct epi_queue_submit {
+   struct util_dynarray entries;
+};
+
+struct vk_epi_syncobj {
+   struct vk_sync vk;
+   mtx_t lock;
+   bool signaled;
+   uint64_t fence_val;
+};
+
+static inline void
+epi_memory_barrier(void)
+{
+   __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+static VkResult
+epi_wait_fence_val(struct epi_device *edev, uint64_t val, uint64_t abs_timeout_ns)
+{
+   if (val == 0)
+      return VK_SUCCESS;
+   if (edev->render_fence_cpu && *edev->render_fence_cpu >= val) {
+      epi_memory_barrier();
+      return VK_SUCCESS;
+   }
+
+   /* Poll briefly before kernel wait if timeout is 0 */
+   if (abs_timeout_ns == 0) {
+      if (edev->render_fence_cpu && *edev->render_fence_cpu >= val) {
+         epi_memory_barrier();
+         return VK_SUCCESS;
+      }
+      return VK_TIMEOUT;
+   }
+
+   D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU w = {};
+   w.hDevice = edev->hDevice;
+   w.ObjectCount = 1;
+   w.ObjectHandleArray = &edev->hRenderFence;
+   w.FenceValueArray = &val;
+   NTSTATUS st = D3DKMTWaitForSynchronizationObjectFromCpu(&w);
+   epi_memory_barrier();
+   if (!NT_SUCCESS(st))
+      return VK_ERROR_DEVICE_LOST;
+   return VK_SUCCESS;
+}
+
+static NTSTATUS
+epi_wait_paging_fence(struct epi_device *edev, uint64_t val)
+{
+   if (edev->paging_fence_cpu && *edev->paging_fence_cpu >= val)
+      return 0;
+   D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU w = {};
+   w.hDevice = edev->hDevice;
+   w.ObjectCount = 1;
+   w.ObjectHandleArray = &edev->hPagingFence;
+   w.FenceValueArray = &val;
+   return D3DKMTWaitForSynchronizationObjectFromCpu(&w);
+}
+
+/* ---- vk_sync implementation backed by WDDM monitored fences ---- */
+
+static VkResult
+vk_epi_sync_init(struct vk_device *vk_dev, struct vk_sync *sync, uint64_t initial_value)
+{
+   struct vk_epi_syncobj *s = container_of(sync, struct vk_epi_syncobj, vk);
+   mtx_init(&s->lock, mtx_plain);
+   s->signaled = initial_value != 0;
+   s->fence_val = 0;
+   return VK_SUCCESS;
+}
+
+static void
+vk_epi_sync_finish(struct vk_device *vk_dev, struct vk_sync *sync)
+{
+   struct vk_epi_syncobj *s = container_of(sync, struct vk_epi_syncobj, vk);
+   mtx_destroy(&s->lock);
+}
+
+static VkResult
+vk_epi_sync_signal(struct vk_device *vk_dev, struct vk_sync *sync, uint64_t value)
+{
+   struct vk_epi_syncobj *s = container_of(sync, struct vk_epi_syncobj, vk);
+   mtx_lock(&s->lock);
+   s->signaled = true;
+   s->fence_val = 0;
+   mtx_unlock(&s->lock);
+   return VK_SUCCESS;
+}
+
+static VkResult
+vk_epi_sync_reset(struct vk_device *vk_dev, struct vk_sync *sync)
+{
+   struct vk_epi_syncobj *s = container_of(sync, struct vk_epi_syncobj, vk);
+   mtx_lock(&s->lock);
+   s->signaled = false;
+   s->fence_val = 0;
+   mtx_unlock(&s->lock);
+   return VK_SUCCESS;
+}
+
+static VkResult
+vk_epi_sync_move(struct vk_device *vk_dev, struct vk_sync *dst, struct vk_sync *src)
+{
+   struct vk_epi_syncobj *d = container_of(dst, struct vk_epi_syncobj, vk);
+   struct vk_epi_syncobj *s = container_of(src, struct vk_epi_syncobj, vk);
+   mtx_lock(&s->lock);
+   bool sig = s->signaled;
+   uint64_t fv = s->fence_val;
+   s->signaled = false;
+   s->fence_val = 0;
+   mtx_unlock(&s->lock);
+
+   mtx_lock(&d->lock);
+   d->signaled = sig;
+   d->fence_val = fv;
+   mtx_unlock(&d->lock);
+   return VK_SUCCESS;
+}
+
+static VkResult
+vk_epi_sync_wait_many(struct vk_device *vk_dev,
+                      uint32_t wait_count,
+                      const struct vk_sync_wait *waits,
+                      enum vk_sync_wait_flags wait_flags,
+                      uint64_t abs_timeout_ns)
+{
+   struct tu_device *dev = container_of(vk_dev, struct tu_device, vk);
+   struct epi_device *edev = static_cast<struct epi_device *>(dev->epi_dev);
+   if (!edev)
+      return VK_ERROR_DEVICE_LOST;
+
+   const bool wait_any = (wait_flags & VK_SYNC_WAIT_ANY) != 0;
+   uint64_t max_fence = 0;
+
+   for (uint32_t i = 0; i < wait_count; ++i) {
+      struct vk_epi_syncobj *s = container_of(waits[i].sync, struct vk_epi_syncobj, vk);
+      mtx_lock(&s->lock);
+      bool sig = s->signaled;
+      uint64_t fv = s->fence_val;
+      mtx_unlock(&s->lock);
+
+      if (!sig && fv == 0) {
+         if (wait_any)
+            continue;
+         return VK_TIMEOUT;
+      }
+      if (wait_any) {
+         if (fv == 0)
+            return VK_SUCCESS;
+         VkResult r = epi_wait_fence_val(edev, fv, abs_timeout_ns);
+         if (r == VK_SUCCESS)
+            return VK_SUCCESS;
+         continue;
+      }
+      if (fv > max_fence)
+         max_fence = fv;
+   }
+
+   if (wait_any)
+      return wait_count == 0 ? VK_SUCCESS : VK_TIMEOUT;
+
+   if (max_fence > 0)
+      return epi_wait_fence_val(edev, max_fence, abs_timeout_ns);
+   return VK_SUCCESS;
+}
+
+static const struct vk_sync_type vk_epi_sync_type = {
+   .size = sizeof(struct vk_epi_syncobj),
+   .features = static_cast<enum vk_sync_features>(
+      VK_SYNC_FEATURE_BINARY |
+      VK_SYNC_FEATURE_GPU_WAIT |
+      VK_SYNC_FEATURE_GPU_MULTI_WAIT |
+      VK_SYNC_FEATURE_CPU_WAIT |
+      VK_SYNC_FEATURE_CPU_RESET |
+      VK_SYNC_FEATURE_CPU_SIGNAL |
+      VK_SYNC_FEATURE_WAIT_ANY |
+      VK_SYNC_FEATURE_WAIT_PENDING),
+   .init = vk_epi_sync_init,
+   .finish = vk_epi_sync_finish,
+   .signal = vk_epi_sync_signal,
+   .reset = vk_epi_sync_reset,
+   .move = vk_epi_sync_move,
+   .wait_many = vk_epi_sync_wait_many,
+};
+
+/* ---- tu_knl callbacks ---- */
+
+static VkResult
+epi_device_init(struct tu_device *dev)
+{
+   struct epi_physical_device *epdev =
+      static_cast<struct epi_physical_device *>(dev->physical_device->epi_pdev);
+   if (!epdev)
+      return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+
+   struct epi_device *edev = static_cast<struct epi_device *>(
+      vk_zalloc(&dev->vk.alloc, sizeof(*edev), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE));
+   if (!edev)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   mtx_init(&edev->submit_mutex, mtx_plain);
+
+   D3DKMT_OPENADAPTERFROMLUID oa = {};
+   oa.AdapterLuid = epdev->adapter_luid;
+   NTSTATUS st = D3DKMTOpenAdapterFromLuid(&oa);
+   if (!NT_SUCCESS(st)) {
+      mesa_loge("epinephrine: D3DKMTOpenAdapterFromLuid failed (0x%08x)", (unsigned)st);
+      goto fail;
+   }
+   edev->hAdapter = oa.hAdapter;
+
+   {
+      D3DKMT_CREATEDEVICE cd = {};
+      cd.hAdapter = edev->hAdapter;
+      st = D3DKMTCreateDevice(&cd);
+      if (!NT_SUCCESS(st)) {
+         mesa_loge("epinephrine: D3DKMTCreateDevice failed (0x%08x)", (unsigned)st);
+         goto fail;
+      }
+      edev->hDevice = cd.hDevice;
+   }
+
+   {
+      D3DKMT_CREATEPAGINGQUEUE pq = {};
+      pq.hDevice = edev->hDevice;
+      pq.Priority = D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL;
+      st = D3DKMTCreatePagingQueue(&pq);
+      if (!NT_SUCCESS(st)) {
+         mesa_loge("epinephrine: D3DKMTCreatePagingQueue failed (0x%08x)", (unsigned)st);
+         goto fail;
+      }
+      edev->hPagingQueue = pq.hPagingQueue;
+      edev->hPagingFence = pq.hSyncObject;
+      edev->paging_fence_cpu = static_cast<volatile uint64_t *>(pq.FenceValueCPUVirtualAddress);
+   }
+
+   {
+      D3DKMT_CREATECONTEXTVIRTUAL cc = {};
+      cc.hDevice = edev->hDevice;
+      cc.NodeOrdinal = 0;
+      cc.EngineAffinity = 1;
+      st = D3DKMTCreateContextVirtual(&cc);
+      if (!NT_SUCCESS(st)) {
+         mesa_loge("epinephrine: D3DKMTCreateContextVirtual failed (0x%08x)", (unsigned)st);
+         goto fail;
+      }
+      edev->hContext = cc.hContext;
+   }
+
+   {
+      D3DKMT_CREATESYNCHRONIZATIONOBJECT2 cso = {};
+      cso.hDevice = edev->hDevice;
+      cso.Info.Type = D3DDDI_MONITORED_FENCE;
+      cso.Info.MonitoredFence.InitialFenceValue = 0;
+      st = D3DKMTCreateSynchronizationObject2(&cso);
+      if (!NT_SUCCESS(st)) {
+         mesa_loge("epinephrine: D3DKMTCreateSynchronizationObject2 failed (0x%08x)", (unsigned)st);
+         goto fail;
+      }
+      edev->hRenderFence = cso.hSyncObject;
+      edev->render_fence_cpu =
+         static_cast<volatile uint64_t *>(cso.Info.MonitoredFence.FenceValueCPUVirtualAddress);
+      edev->render_fence_val = 0;
+   }
+
+   dev->epi_dev = edev;
+   dev->fd = -1;
+   return VK_SUCCESS;
+
+fail:
+   if (edev->hRenderFence) {
+      D3DKMT_DESTROYSYNCHRONIZATIONOBJECT ds = { edev->hRenderFence };
+      D3DKMTDestroySynchronizationObject(&ds);
+   }
+   if (edev->hContext) {
+      D3DKMT_DESTROYCONTEXT dc = { edev->hContext };
+      D3DKMTDestroyContext(&dc);
+   }
+   if (edev->hPagingQueue) {
+      D3DDDI_DESTROYPAGINGQUEUE dp = { edev->hPagingQueue };
+      D3DKMTDestroyPagingQueue(&dp);
+   }
+   if (edev->hDevice) {
+      D3DKMT_DESTROYDEVICE dd = { edev->hDevice };
+      D3DKMTDestroyDevice(&dd);
+   }
+   if (edev->hAdapter) {
+      D3DKMT_CLOSEADAPTER ca = { edev->hAdapter };
+      D3DKMTCloseAdapter(&ca);
+   }
+   mtx_destroy(&edev->submit_mutex);
+   vk_free(&dev->vk.alloc, edev);
+   return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+}
+
+static void
+epi_device_finish(struct tu_device *dev)
+{
+   struct epi_device *edev = static_cast<struct epi_device *>(dev->epi_dev);
+   if (!edev)
+      return;
+
+   if (edev->render_fence_val > 0)
+      (void)epi_wait_fence_val(edev, edev->render_fence_val, UINT64_MAX);
+
+   if (edev->hRenderFence) {
+      D3DKMT_DESTROYSYNCHRONIZATIONOBJECT ds = { edev->hRenderFence };
+      D3DKMTDestroySynchronizationObject(&ds);
+   }
+   if (edev->hContext) {
+      D3DKMT_DESTROYCONTEXT dc = { edev->hContext };
+      D3DKMTDestroyContext(&dc);
+   }
+   if (edev->hPagingQueue) {
+      D3DDDI_DESTROYPAGINGQUEUE dp = { edev->hPagingQueue };
+      D3DKMTDestroyPagingQueue(&dp);
+   }
+   if (edev->hDevice) {
+      D3DKMT_DESTROYDEVICE dd = { edev->hDevice };
+      D3DKMTDestroyDevice(&dd);
+   }
+   if (edev->hAdapter) {
+      D3DKMT_CLOSEADAPTER ca = { edev->hAdapter };
+      D3DKMTCloseAdapter(&ca);
+   }
+   mtx_destroy(&edev->submit_mutex);
+   vk_free(&dev->vk.alloc, edev);
+   dev->epi_dev = NULL;
+}
+
+static int
+epi_device_get_gpu_timestamp(struct tu_device *dev, uint64_t *ts)
+{
+   LARGE_INTEGER qpc = {}, freq = {};
+   QueryPerformanceCounter(&qpc);
+   QueryPerformanceFrequency(&freq);
+   if (freq.QuadPart > 0)
+      *ts = (uint64_t)((double)qpc.QuadPart * (19200000.0 / (double)freq.QuadPart));
+   else
+      *ts = (uint64_t)qpc.QuadPart;
+   return 0;
+}
+
+static int
+epi_device_get_suspend_count(struct tu_device *dev, uint64_t *suspend_count)
+{
+   *suspend_count = 0;
+   return 0;
+}
+
+static VkResult
+epi_device_check_status(struct tu_device *dev)
+{
+   return VK_SUCCESS;
+}
+
+static int
+epi_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
+{
+   queue->msm_queue_id = 1;
+   return 0;
+}
+
+static void
+epi_submitqueue_close(struct tu_device *dev, struct tu_queue *queue)
+{
+   (void)dev;
+   (void)queue;
+}
+
+static VkResult
+epi_bo_init(struct tu_device *dev, struct vk_object_base *base,
+            struct tu_bo **out_bo, uint64_t size, uint64_t align,
+            uint64_t client_iova,
+            VkMemoryPropertyFlags mem_property,
+            enum tu_bo_alloc_flags flags,
+            struct tu_sparse_vma *lazy_vma,
+            const char *name)
+{
+   (void)align;
+   (void)client_iova;
+   (void)mem_property;
+   (void)lazy_vma;
+
+   struct epi_device *edev = static_cast<struct epi_device *>(dev->epi_dev);
+   if (!edev)
+      return vk_error(dev, VK_ERROR_DEVICE_LOST);
+
+   uint64_t alloc_size = align64(size ? size : 4096ull, 4096ull);
+   if (alloc_size > 0x7FFFFFFFull)
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+   struct tu_bo *bo = static_cast<struct tu_bo *>(
+      vk_zalloc(&dev->vk.alloc, sizeof(*bo), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE));
+   if (!bo)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   struct epi_alloc_desc desc = {};
+   desc.magic = EPI_ALLOC_MAGIC;
+   desc.flags = EPI_ALLOC_CPUVIS;
+   desc.width = 1024;
+   desc.height = (uint32_t)(alloc_size / 4096ull);
+   desc.pitch = 4096;
+   desc.format = D3DDDIFMT_A8R8G8B8;
+   desc.size_bytes = (uint32_t)alloc_size;
+
+   D3DDDI_ALLOCATIONINFO2 ai = {};
+   ai.pPrivateDriverData = &desc;
+   ai.PrivateDriverDataSize = sizeof(desc);
+
+   D3DKMT_CREATEALLOCATION ca = {};
+   ca.hDevice = edev->hDevice;
+   ca.NumAllocations = 1;
+   ca.pAllocationInfo2 = &ai;
+   NTSTATUS st = D3DKMTCreateAllocation2(&ca);
+   if (!NT_SUCCESS(st)) {
+      mesa_loge("epinephrine: CreateAllocation2(%llu, %s) failed 0x%08x",
+                (unsigned long long)alloc_size, name ? name : "", (unsigned)st);
+      vk_free(&dev->vk.alloc, bo);
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
+
+   D3DKMT_HANDLE hAlloc = ai.hAllocation;
+
+   D3DDDI_MAKERESIDENT mr = {};
+   mr.hPagingQueue = edev->hPagingQueue;
+   mr.NumAllocations = 1;
+   mr.AllocationList = &hAlloc;
+   mr.Flags.MustSucceed = 1;
+   st = D3DKMTMakeResident(&mr);
+   if (st == STATUS_PENDING)
+      st = epi_wait_paging_fence(edev, mr.PagingFenceValue);
+   if (!NT_SUCCESS(st)) {
+      mesa_loge("epinephrine: MakeResident(%s) failed 0x%08x", name ? name : "", (unsigned)st);
+      D3DKMT_DESTROYALLOCATION2 da = {};
+      da.hDevice = edev->hDevice;
+      da.phAllocationList = &hAlloc;
+      da.AllocationCount = 1;
+      D3DKMTDestroyAllocation2(&da);
+      vk_free(&dev->vk.alloc, bo);
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
+
+   D3DDDI_MAPGPUVIRTUALADDRESS m = {};
+   m.hPagingQueue = edev->hPagingQueue;
+   m.hAllocation = hAlloc;
+   m.SizeInPages = alloc_size / 4096ull;
+   m.Protection.Write = (flags & TU_BO_ALLOC_GPU_READ_ONLY) ? 0u : 1u;
+   st = D3DKMTMapGpuVirtualAddress(&m);
+   if (st == STATUS_PENDING)
+      st = epi_wait_paging_fence(edev, m.PagingFenceValue);
+   if (!NT_SUCCESS(st) || m.VirtualAddress == 0) {
+      mesa_loge("epinephrine: MapGpuVirtualAddress(%s) failed 0x%08x", name ? name : "", (unsigned)st);
+      D3DKMT_EVICT ev = {};
+      ev.hDevice = edev->hDevice;
+      ev.NumAllocations = 1;
+      ev.AllocationList = &hAlloc;
+      D3DKMTEvict(&ev);
+      D3DKMT_DESTROYALLOCATION2 da = {};
+      da.hDevice = edev->hDevice;
+      da.phAllocationList = &hAlloc;
+      da.AllocationCount = 1;
+      D3DKMTDestroyAllocation2(&da);
+      vk_free(&dev->vk.alloc, bo);
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
+
+   bo->gem_handle = hAlloc;
+   bo->size = alloc_size;
+   bo->iova = m.VirtualAddress;
+   bo->map = NULL;
+   bo->name = name;
+   bo->refcnt = 1;
+   bo->never_unmap = true;
+   bo->base = base;
+   bo->unique_id = hAlloc;
+
+   *out_bo = bo;
+   return VK_SUCCESS;
+}
+
+static VkResult
+epi_bo_init_dmabuf(struct tu_device *dev, struct tu_bo **out_bo,
+                   uint64_t size, uint64_t align,
+                   enum tu_bo_alloc_flags flags, int prime_fd)
+{
+   (void)out_bo; (void)size; (void)align; (void)flags; (void)prime_fd;
+   return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+}
+
+static int
+epi_bo_export_dmabuf(struct tu_device *dev, struct tu_bo *bo)
+{
+   (void)dev; (void)bo;
+   return -1;
+}
+
+static VkResult
+epi_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
+{
+   (void)placed_addr;
+   if (bo->map)
+      return VK_SUCCESS;
+
+   struct epi_device *edev = static_cast<struct epi_device *>(dev->epi_dev);
+   if (!edev)
+      return vk_error(dev, VK_ERROR_DEVICE_LOST);
+
+   D3DKMT_LOCK2 lk = {};
+   lk.hDevice = edev->hDevice;
+   lk.hAllocation = bo->gem_handle;
+   NTSTATUS st = D3DKMTLock2(&lk);
+   if (!NT_SUCCESS(st) || !lk.pData) {
+      mesa_loge("epinephrine: D3DKMTLock2(0x%x) failed 0x%08x", bo->gem_handle, (unsigned)st);
+      return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
+   }
+   bo->map = lk.pData;
+   return VK_SUCCESS;
+}
+
+static void
+epi_bo_allow_dump(struct tu_device *dev, struct tu_bo *bo)
+{
+   (void)dev; (void)bo;
+}
+
+static void
+epi_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+{
+   if (!bo)
+      return;
+   if (!p_atomic_dec_zero(&bo->refcnt))
+      return;
+
+   struct epi_device *edev = static_cast<struct epi_device *>(dev->epi_dev);
+   if (edev && bo->gem_handle) {
+      if (bo->map) {
+         D3DKMT_UNLOCK2 ul = {};
+         ul.hDevice = edev->hDevice;
+         ul.hAllocation = bo->gem_handle;
+         D3DKMTUnlock2(&ul);
+         bo->map = NULL;
+      }
+      D3DKMT_HANDLE hAlloc = bo->gem_handle;
+      D3DKMT_EVICT ev = {};
+      ev.hDevice = edev->hDevice;
+      ev.NumAllocations = 1;
+      ev.AllocationList = &hAlloc;
+      D3DKMTEvict(&ev);
+
+      D3DKMT_DESTROYALLOCATION2 da = {};
+      da.hDevice = edev->hDevice;
+      da.phAllocationList = &hAlloc;
+      da.AllocationCount = 1;
+      D3DKMTDestroyAllocation2(&da);
+   }
+
+   vk_free(&dev->vk.alloc, bo);
+}
+
+static void *
+epi_submit_create(struct tu_device *device)
+{
+   struct epi_queue_submit *sub = static_cast<struct epi_queue_submit *>(
+      vk_zalloc(&device->vk.alloc, sizeof(*sub), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE));
+   if (sub)
+      util_dynarray_init(&sub->entries, NULL);
+   return sub;
+}
+
+static void
+epi_submit_finish(struct tu_device *device, void *_submit)
+{
+   struct epi_queue_submit *sub = static_cast<struct epi_queue_submit *>(_submit);
+   if (!sub)
+      return;
+   util_dynarray_fini(&sub->entries);
+   vk_free(&device->vk.alloc, sub);
+}
+
+static void
+epi_submit_add_entries(struct tu_device *device, void *_submit,
+                       struct tu_cs_entry *entries, unsigned num_entries)
+{
+   (void)device;
+   struct epi_queue_submit *sub = static_cast<struct epi_queue_submit *>(_submit);
+   for (unsigned i = 0; i < num_entries; ++i) {
+      if (entries[i].size == 0 || !entries[i].bo)
+         continue;
+      struct epi_submit_entry e = {
+         .gpuva = entries[i].bo->iova + entries[i].offset,
+         .size = entries[i].size,
+      };
+      util_dynarray_append(&sub->entries, e);
+   }
+}
+
+static void
+epi_submit_add_bind(struct tu_device *device, void *_submit,
+                    struct tu_sparse_vma *vma, uint64_t vma_offset,
+                    struct tu_bo *bo, uint64_t bo_offset, uint64_t size)
+{
+   (void)device; (void)_submit; (void)vma; (void)vma_offset;
+   (void)bo; (void)bo_offset; (void)size;
+}
+
+static VkResult
+epi_queue_submit(struct tu_queue *queue, void *_submit,
+                 struct vk_sync_wait *waits, uint32_t wait_count,
+                 struct vk_sync_signal *signals, uint32_t signal_count,
+                 struct tu_u_trace_submission_data *u_trace_submission_data)
+{
+   (void)u_trace_submission_data;
+   struct tu_device *dev = queue->device;
+   struct epi_device *edev = static_cast<struct epi_device *>(dev->epi_dev);
+   struct epi_queue_submit *sub = static_cast<struct epi_queue_submit *>(_submit);
+   if (!edev)
+      return vk_error(dev, VK_ERROR_DEVICE_LOST);
+
+   if (wait_count > 0) {
+      VkResult wr = vk_epi_sync_wait_many(&dev->vk, wait_count, waits, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      if (wr != VK_SUCCESS)
+         return wr;
+   }
+
+   mtx_lock(&edev->submit_mutex);
+   epi_memory_barrier();
+
+   const unsigned count = util_dynarray_num_elements(&sub->entries, struct epi_submit_entry);
+   struct epi_submit_entry *entries =
+      static_cast<struct epi_submit_entry *>(sub->entries.data);
+
+   for (unsigned i = 0; i < count; ++i) {
+      D3DKMT_SUBMITCOMMAND sc = {};
+      sc.Commands = entries[i].gpuva;
+      sc.CommandLength = entries[i].size;
+      sc.BroadcastContextCount = 1;
+      sc.BroadcastContext[0] = edev->hContext;
+      NTSTATUS st = D3DKMTSubmitCommand(&sc);
+      if (!NT_SUCCESS(st)) {
+         mtx_unlock(&edev->submit_mutex);
+         return vk_device_set_lost(&dev->vk, "D3DKMTSubmitCommand(va=0x%llx, bytes=%u) failed 0x%08x",
+                                   (unsigned long long)entries[i].gpuva, entries[i].size, (unsigned)st);
+      }
+   }
+
+   uint64_t fence_val = ++edev->render_fence_val;
+   D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 sig = {};
+   sig.ObjectCount = 1;
+   sig.ObjectHandleArray = &edev->hRenderFence;
+   sig.BroadcastContextCount = 1;
+   sig.BroadcastContextArray = &edev->hContext;
+   sig.MonitoredFenceValueArray = &fence_val;
+   NTSTATUS st = D3DKMTSignalSynchronizationObjectFromGpu2(&sig);
+   mtx_unlock(&edev->submit_mutex);
+
+   if (!NT_SUCCESS(st)) {
+      return vk_device_set_lost(&dev->vk, "D3DKMTSignalSynchronizationObjectFromGpu2 failed 0x%08x",
+                                (unsigned)st);
+   }
+
+   p_atomic_set(&queue->fence, (int)(uint32_t)fence_val);
+
+   for (uint32_t i = 0; i < signal_count; ++i) {
+      struct vk_epi_syncobj *s = container_of(signals[i].sync, struct vk_epi_syncobj, vk);
+      mtx_lock(&s->lock);
+      s->signaled = true;
+      s->fence_val = fence_val;
+      mtx_unlock(&s->lock);
+   }
+
+   return VK_SUCCESS;
+}
+
+static VkResult
+epi_queue_wait_fence(struct tu_queue *queue, uint32_t fence, uint64_t timeout_ns)
+{
+   struct epi_device *edev = static_cast<struct epi_device *>(queue->device->epi_dev);
+   if (!edev)
+      return VK_ERROR_DEVICE_LOST;
+   return epi_wait_fence_val(edev, (uint64_t)fence, timeout_ns);
+}
+
+static VkResult
+epi_sparse_vma_init(struct tu_device *dev, struct vk_object_base *base,
+                    struct tu_sparse_vma *out_vma, uint64_t *out_iova,
+                    enum tu_sparse_vma_flags flags, uint64_t size,
+                    uint64_t align, uint64_t client_iova)
+{
+   (void)base; (void)out_vma; (void)out_iova; (void)flags;
+   (void)size; (void)align; (void)client_iova;
+   return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+}
+
+static void
+epi_sparse_vma_finish(struct tu_device *device, struct tu_sparse_vma *vma)
+{
+   (void)device; (void)vma;
+}
+
+static const struct tu_knl epi_knl_funcs = {
+   .name = "epinephrine",
+   .device_init = epi_device_init,
+   .device_finish = epi_device_finish,
+   .device_get_gpu_timestamp = epi_device_get_gpu_timestamp,
+   .device_get_suspend_count = epi_device_get_suspend_count,
+   .device_check_status = epi_device_check_status,
+   .submitqueue_new = epi_submitqueue_new,
+   .submitqueue_close = epi_submitqueue_close,
+   .bo_init = epi_bo_init,
+   .bo_init_dmabuf = epi_bo_init_dmabuf,
+   .bo_export_dmabuf = epi_bo_export_dmabuf,
+   .bo_map = epi_bo_map,
+   .bo_allow_dump = epi_bo_allow_dump,
+   .bo_finish = epi_bo_finish,
+   .submit_create = epi_submit_create,
+   .submit_finish = epi_submit_finish,
+   .submit_add_entries = epi_submit_add_entries,
+   .submit_add_bind = epi_submit_add_bind,
+   .queue_submit = epi_queue_submit,
+   .queue_wait_fence = epi_queue_wait_fence,
+   .sparse_vma_init = epi_sparse_vma_init,
+   .sparse_vma_finish = epi_sparse_vma_finish,
+};
+
+VkResult
+tu_knl_epinephrine_load(struct tu_instance *instance)
+{
+   D3DKMT_ENUMADAPTERS2 ea = {};
+   NTSTATUS st = D3DKMTEnumAdapters2(&ea);
+   if (!NT_SUCCESS(st) || ea.NumAdapters == 0)
+      return VK_ERROR_INCOMPATIBLE_DRIVER;
+
+   D3DKMT_ADAPTERINFO *list = static_cast<D3DKMT_ADAPTERINFO *>(
+      vk_zalloc(&instance->vk.alloc, sizeof(*list) * ea.NumAdapters, 8,
+                VK_SYSTEM_ALLOCATION_SCOPE_COMMAND));
+   if (!list)
+      return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   ea.pAdapters = list;
+   st = D3DKMTEnumAdapters2(&ea);
+   if (!NT_SUCCESS(st)) {
+      vk_free(&instance->vk.alloc, list);
+      return VK_ERROR_INCOMPATIBLE_DRIVER;
+   }
+
+   bool found = false;
+   LUID found_luid = {};
+   struct epi_adapter_private_info found_info = {};
+
+   for (ULONG i = 0; i < ea.NumAdapters; ++i) {
+      struct epi_adapter_private_info info = {};
+      D3DKMT_QUERYADAPTERINFO q = {};
+      q.hAdapter = list[i].hAdapter;
+      q.Type = KMTQAITYPE_UMDRIVERPRIVATE;
+      q.pPrivateDriverData = &info;
+      q.PrivateDriverDataSize = sizeof(info);
+      if (!found && NT_SUCCESS(D3DKMTQueryAdapterInfo(&q)) && info.magic == EPI_UMD_ADAPTER_MAGIC) {
+         found = true;
+         found_luid = list[i].AdapterLuid;
+         found_info = info;
+      }
+      D3DKMT_CLOSEADAPTER ca = { list[i].hAdapter };
+      D3DKMTCloseAdapter(&ca);
+   }
+   vk_free(&instance->vk.alloc, list);
+
+   if (!found)
+      return VK_ERROR_INCOMPATIBLE_DRIVER;
+
+   struct tu_physical_device *device = static_cast<struct tu_physical_device *>(
+      vk_zalloc(&instance->vk.alloc, sizeof(*device), 8,
+                VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE));
+   if (!device)
+      return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   struct epi_physical_device *epdev = static_cast<struct epi_physical_device *>(
+      vk_zalloc(&instance->vk.alloc, sizeof(*epdev), 8,
+                VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE));
+   if (!epdev) {
+      vk_free(&instance->vk.alloc, device);
+      return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   epdev->adapter_luid = found_luid;
+   epdev->vidmem_bytes = found_info.vidmem_bytes;
+   epdev->wddm_version = found_info.wddm_version;
+
+   device->instance = instance;
+   device->epi_pdev = epdev;
+   device->local_fd = -1;
+   device->master_fd = -1;
+   device->kgsl_dma_fd = -1;
+
+   /* Nothing Phone (1) SM7325 / Adreno 642L (adreno-635.0) */
+   device->dev_id.gpu_id = 635;
+   device->dev_id.chip_id = 0x06030500u;
+   fd_dev_check_gmem_size(&device->dev_id, 512 * 1024);
+   device->gmem_size = debug_get_num_option("TU_GMEM", 512 * 1024);
+   device->gmem_base = 0x01000000ull;
+   device->uche_trap_base = 0x1fffffffff000ull;
+
+   device->has_gpu_timestamp = true;
+   device->submitqueue_priority_count = 1;
+
+   device->timeline_type = vk_sync_timeline_get_type(&vk_epi_sync_type);
+   device->sync_types[0] = &vk_epi_sync_type;
+   device->sync_types[1] = &device->timeline_type.sync;
+   device->sync_types[2] = NULL;
+
+   device->heap.size = found_info.vidmem_bytes ? (uint64_t)found_info.vidmem_bytes : (128ull * 1024 * 1024);
+   device->heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+
+   device->has_set_iova = false;
+   device->has_iova_align = false;
+   device->has_cached_coherent_memory = false;
+   device->has_cached_non_coherent_memory = false;
+   device->has_sparse = false;
+   device->has_sparse_prr = false;
+   device->has_lazy_bos = false;
+   device->va_start = 0x100000000ull;
+   device->va_size = 0;
+   device->has_preemption = false;
+   device->is_perf_cntr_selectable = false;
+
+   device->ubwc_config.highest_bank_bit = 14;
+   device->ubwc_config.bank_swizzle_levels = 0x6;
+   device->ubwc_config.macrotile_mode = FDL_MACROTILE_8_CHANNEL;
+
+   instance->knl = &epi_knl_funcs;
+
+   VkResult result = tu_physical_device_init(device, instance);
+   if (result != VK_SUCCESS) {
+      vk_free(&instance->vk.alloc, epdev);
+      vk_free(&instance->vk.alloc, device);
+      return result;
+   }
+
+   list_addtail(&device->vk.link, &instance->vk.physical_devices.list);
+   return VK_SUCCESS;
+}
