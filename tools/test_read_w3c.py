@@ -1,7 +1,7 @@
 """Host regression tests for continuous W-3c telemetry."""
 import struct
 import unittest
-from read_w3c import decode_history, decode_session, decode_smmu_id, decode_scanout, decode_scanout_worker
+from read_w3c import decode_apps_smmu, decode_history, decode_mdp_flip, decode_session, decode_smmu_id, decode_scanout, decode_scanout_worker
 
 
 class HistoryTest(unittest.TestCase):
@@ -52,6 +52,30 @@ class HistoryTest(unittest.TestCase):
             decode_scanout(bytes(63))
         with self.assertRaises(ValueError):
             decode_scanout_worker(bytes(31))
+
+    def test_apps_smmu(self):
+        # 2 SMRs: idx 0 invalid, idx 1 matches 0x0900 mask 0x0402 -> bypass (type 1)
+        data = struct.pack("<8I2I2I", 1, 48, 0x00200402, 0x4C017E02, 0x6000003D, 0x5111, 0, 2,
+                           0x00000000, 0x84020900, 0x00000000, 0x00010000)
+        res = decode_apps_smmu(data)
+        self.assertEqual(res["valid_smr_count"], 1)
+        self.assertEqual(len(res["mdp_matches"]), 1)
+        self.assertEqual(res["mdp_matches"][0]["type"], "bypass")
+        self.assertEqual(res["mdp_matches"][0]["matched_mdp_sids"], ["0x0900", "0x0902", "0x0D00", "0x0D02"])
+        with self.assertRaises(ValueError):
+            decode_apps_smmu(bytes(31))
+
+    def test_mdp_flip(self):
+        rec = struct.pack("<14IQ", 1, 64, 2, 0, 0xE1000000, 0xA0000000, 0,
+                          12, 12, 0, 1, 1, 0xE1000000, 18000, 120000)
+        res = decode_mdp_flip(rec)
+        self.assertEqual(res["state"], "closed")
+        self.assertEqual(res["vidmem_pa"], "0xa0000000")
+        self.assertEqual(res["good"], 12)
+        self.assertEqual(res["restore_ok"], 1)
+        self.assertEqual(res["avg_us"], 10000)
+        with self.assertRaises(ValueError):
+            decode_mdp_flip(bytes(63))
 
 
 if __name__ == "__main__":

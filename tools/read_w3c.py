@@ -155,6 +155,59 @@ def decode_scanout_worker(data):
     )
 
 
+def decode_mdp_flip(data):
+    """v148 EpiDiag/WddmFlipMdp v1 (64 bytes, EPI_W4B_TRACE)."""
+    if len(data) != 64 or struct.unpack_from("<II", data) != (1, 64):
+        raise ValueError("expected a 64-byte WddmFlipMdp v1 record")
+    (state, precond, boot_fb, pa_lo, pa_hi, flips, good, timeouts,
+     restores, restore_ok, last_pa, max_us, sum_us) = struct.unpack_from("<12IQ", data, 8)
+    states = {0: "off", 1: "open", 2: "closed", 3: "precond_fail"}
+    return dict(
+        state=states.get(state, str(state)),
+        precond_mask=f"0x{precond:02X}",
+        boot_fb_pa=f"0x{boot_fb:08X}",
+        vidmem_pa=hex((pa_hi << 32) | pa_lo),
+        flips=flips, good=good, timeouts=timeouts,
+        restores=restores, restore_ok=restore_ok,
+        last_pa=f"0x{last_pa:08X}", max_us=max_us, sum_us=sum_us,
+        avg_us=(sum_us // good) if good else 0,
+    )
+
+
+def decode_apps_smmu(data):
+    """v147 EpiDiag/AppsSmmuGr0 v1 (32 + 8*num_smr bytes)."""
+    if len(data) < 32:
+        raise ValueError("AppsSmmuGr0 too short")
+    ver, total, scr0, idr0, idr1, idr2, sgfsr, num_smr = struct.unpack_from("<8I", data, 0)
+    if ver != 1 or total != len(data) or total != 32 + num_smr * 8:
+        raise ValueError("unexpected AppsSmmuGr0 v1 size")
+    smrs = struct.unpack_from(f"<{num_smr}I", data, 32)
+    s2crs = struct.unpack_from(f"<{num_smr}I", data, 32 + num_smr * 4)
+    s2_types = {0: "translation", 1: "bypass", 2: "fault", 3: "reserved"}
+    mdp_sids = (0x0900, 0x0902, 0x0D00, 0x0D02)
+    valid = []
+    mdp_matches = []
+    for i, (smr, s2cr) in enumerate(zip(smrs, s2crs)):
+        if (smr & 0x80000000) == 0:
+            continue
+        sid = smr & 0x7FFF
+        mask = (smr >> 16) & 0x7FFF
+        stype = s2_types[(s2cr >> 16) & 3]
+        cb = s2cr & 0xFF
+        entry = dict(idx=i, smr=f"0x{smr:08X}", sid=f"0x{sid:04X}", mask=f"0x{mask:04X}",
+                     s2cr=f"0x{s2cr:08X}", type=stype, cb=cb)
+        valid.append(entry)
+        hit = [f"0x{s:04X}" for s in mdp_sids if ((s ^ sid) & ~mask) == 0]
+        if hit:
+            mdp_matches.append({**entry, "matched_mdp_sids": hit})
+    return dict(
+        scr0=f"0x{scr0:08X}", clientpd=scr0 & 1, usfcfg=(scr0 >> 10) & 1, ptm=(scr0 >> 12) & 1,
+        idr0=f"0x{idr0:08X}", idr1=f"0x{idr1:08X}", idr2=f"0x{idr2:08X}", sgfsr=f"0x{sgfsr:08X}",
+        num_smr=num_smr, num_cb=idr1 & 0xFF, valid_smr_count=len(valid),
+        mdp_matches=mdp_matches,
+    )
+
+
 def decode_detail(data, timing):
     if len(data) != 40:
         raise ValueError("expected 40 bytes of v140 detail")
@@ -181,6 +234,8 @@ if __name__ == "__main__":
     group.add_argument("--smmu-id", action="store_true", help="read GpuSmmuIdSnapshot")
     group.add_argument("--scanout", action="store_true", help="read GpuWddmScanout (W-4a owner)")
     group.add_argument("--scanout-worker", action="store_true", help="read WddmScanoutGpu (W-4a worker)")
+    group.add_argument("--apps-smmu", action="store_true", help="read AppsSmmuGr0 (W-4b-0)")
+    group.add_argument("--mdp-flip", action="store_true", help="read WddmFlipMdp (W-4b)")
     args = parser.parse_args()
     try:
         reader = decode_fault if args.fault else decode_worker if args.worker else decode
@@ -196,6 +251,10 @@ if __name__ == "__main__":
             reader = decode_scanout
         if args.scanout_worker:
             reader = decode_scanout_worker
+        if args.apps_smmu:
+            reader = decode_apps_smmu
+        if args.mdp_flip:
+            reader = decode_mdp_flip
         data = args.record.read_bytes()
         result = decode_detail(data, args.timing) if args.timing or args.range else reader(data)
         print(json.dumps(result, indent=2))

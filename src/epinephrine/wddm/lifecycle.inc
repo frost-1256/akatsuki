@@ -3,25 +3,32 @@
 // Included by ../epi_wddm.cxx in declaration order.
 // ---- start / stop ----
 
-NTSTATUS EpiWddmAllocVidMem(_Outptr_ PUCHAR* ppVidMem, _Out_ PHYSICAL_ADDRESS* pPa, _Out_ SIZE_T* pSize)
+NTSTATUS EpiWddmAllocVidMem(_Outptr_ PUCHAR* ppVidMem, _Out_ PHYSICAL_ADDRESS* pPa, _Out_ SIZE_T* pSize,
+                            BOOLEAN PreferLow4G)
 {
     *ppVidMem = NULL;
     pPa->QuadPart = 0;
     *pSize = 0;
-    PHYSICAL_ADDRESS low, high, skip;
+    PHYSICAL_ADDRESS low, skip;
     low.QuadPart = 0;
-    high.QuadPart = (1LL << 36) - 1;
     skip.QuadPart = 0;
-    for (SIZE_T size = EPI_WDDM_VIDMEM_MAX; size >= EPI_WDDM_VIDMEM_MIN; size /= 2)
+    const LONGLONG limits[2] = { 0xFFFFFFFFLL, (1LL << 36) - 1 };
+    const ULONG firstPass = PreferLow4G ? 0UL : 1UL;
+    for (ULONG pass = firstPass; pass < 2UL; ++pass)
     {
-        PUCHAR mem = static_cast<PUCHAR>(MmAllocateContiguousMemorySpecifyCache(size, low, high, skip, MmCached));
-        if (mem != NULL)
+        PHYSICAL_ADDRESS high;
+        high.QuadPart = limits[pass];
+        for (SIZE_T size = EPI_WDDM_VIDMEM_MAX; size >= EPI_WDDM_VIDMEM_MIN; size /= 2)
         {
-            RtlZeroMemory(mem, size);
-            *ppVidMem = mem;
-            *pPa = MmGetPhysicalAddress(mem);
-            *pSize = size;
-            return STATUS_SUCCESS;
+            PUCHAR mem = static_cast<PUCHAR>(MmAllocateContiguousMemorySpecifyCache(size, low, high, skip, MmCached));
+            if (mem != NULL)
+            {
+                RtlZeroMemory(mem, size);
+                *ppVidMem = mem;
+                *pPa = MmGetPhysicalAddress(mem);
+                *pSize = size;
+                return STATUS_SUCCESS;
+            }
         }
     }
     return STATUS_INSUFFICIENT_RESOURCES;
@@ -40,7 +47,8 @@ VOID EpiWddmFreeVidMem(_Inout_ PUCHAR* ppVidMem, _Inout_ SIZE_T* pSize)
 }
 
 NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW,
-                      _In_opt_ PUCHAR PreVidMem, PHYSICAL_ADDRESS PreVidMemPa, SIZE_T PreVidMemSize)
+                      _In_opt_ PUCHAR PreVidMem, PHYSICAL_ADDRESS PreVidMemPa, SIZE_T PreVidMemSize,
+                      _In_opt_ const EPI_HW_RESOURCES* Res, BOOLEAN W4bFlip)
 {
     *ppW = NULL;
     EPI_WDDM* W = static_cast<EPI_WDDM*>(ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(EPI_WDDM), EPI_WDDM_TAG));
@@ -94,7 +102,7 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW,
     }
     else
     {
-        if (!NT_SUCCESS(EpiWddmAllocVidMem(&W->VidMem, &W->VidMemPa, &W->VidMemSize)))
+        if (!NT_SUCCESS(EpiWddmAllocVidMem(&W->VidMem, &W->VidMemPa, &W->VidMemSize, W4bFlip)))
         {
             for (ULONG i = 0; i < EPI_PT_LEVELS; ++i) { ExFreePoolWithTag(W->PtCache[i].Mdl, EPI_WDDM_TAG); }
             for (ULONG i = 0; i < RTL_NUMBER_OF(W->MapMdl); ++i) { ExFreePoolWithTag(W->MapMdl[i], EPI_WDDM_TAG); }
@@ -103,6 +111,7 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW,
         }
         ownsVidMem = TRUE;
     }
+    EpiW4bOpen(W, Res, W4bFlip);
     W->ZeroPagePa = (ULONGLONG)MmGetPhysicalAddress(W->ZeroPage).QuadPart;   // ExAllocatePool2 zeroed it
     EpiW2Cache(W->ZeroPage,PAGE_SIZE,FALSE);
     W->T.ZeroPagePaLow = (ULONG)W->ZeroPagePa;
@@ -158,7 +167,8 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW,
     }
     if (!NT_SUCCESS(st))
     {
-        if (ownsVidMem && W->VidMem != NULL)
+        EpiW4bClose(W);
+        if (ownsVidMem && W->VidMem != NULL && W->W4b.SafeToFreeVidMem)
         {
             MmFreeContiguousMemorySpecifyCache(W->VidMem, W->VidMemSize, MmCached);
             W->VidMem = NULL;
@@ -191,11 +201,12 @@ VOID EpiWddmStop(_Inout_ EPI_WDDM** ppW)
     }
     KeRemoveQueueDpc(&W->FlipDpc);
     KeFlushQueuedDpcs();
+    EpiW4bClose(W);
     EpiW3ForgetAfterStop();   // the worker is gone
     EpiPtCacheFlush(W);
     EpiWddmWriteTrace(W);
     *ppW = NULL;
-    EpiWddmFreeVidMem(&W->VidMem, &W->VidMemSize);
+    if (W->W4b.SafeToFreeVidMem) { EpiWddmFreeVidMem(&W->VidMem, &W->VidMemSize); }
     for (ULONG i = 0; i < EPI_PT_LEVELS; ++i) { ExFreePoolWithTag(W->PtCache[i].Mdl, EPI_WDDM_TAG); }
     for (ULONG i = 0; i < RTL_NUMBER_OF(W->MapMdl); ++i) { ExFreePoolWithTag(W->MapMdl[i], EPI_WDDM_TAG); }
     ExFreePoolWithTag(W, EPI_WDDM_TAG);

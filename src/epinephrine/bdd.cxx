@@ -135,10 +135,25 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
     PUCHAR preVidMem = NULL;
     PHYSICAL_ADDRESS preVidMemPa = {};
     SIZE_T preVidMemSize = 0;
+    BOOLEAN w4bFlip = FALSE;
     if (g_EpiWddmMode != 0)
     {
-        // W-4a: allocate VidMem before GPU probe so the SMMU boot root can map it RO when W-4a is opted in.
-        EpiWddmAllocVidMem(&preVidMem, &preVidMemPa, &preVidMemSize);
+        // W-4b: opt-in one-shot MDP VIG0 zero-copy flip (cleared & flushed before any hardware touch).
+        HANDLE hW4bParams = NULL, hW4bDiag = NULL;
+        if (NT_SUCCESS(EpiOpenDiag(m_DeviceInfo.PhysicalDeviceObject, &hW4bParams, &hW4bDiag)))
+        {
+            if (EpiQueryDword(hW4bParams, L"EpiW4bFlip", 0) != 0)
+            {
+                if (NT_SUCCESS(EpiSetDword(hW4bParams, L"EpiW4bFlip", 0)) && NT_SUCCESS(ZwFlushKey(hW4bParams)))
+                {
+                    w4bFlip = TRUE;
+                }
+            }
+            ZwClose(hW4bDiag);
+            ZwClose(hW4bParams);
+        }
+        // W-4a/W-4b: allocate VidMem before GPU probe (prefer <4 GiB when W-4b is opted in so 32-bit VIG0 can scan it out).
+        EpiWddmAllocVidMem(&preVidMem, &preVidMemPa, &preVidMemSize, w4bFlip);
         // W-2b needs its GPU owner in THIS WDDM StartDevice. Use the display
         // just acquired, never the metadata left by an earlier DOD/WDDM start.
         const DXGK_DISPLAY_INFORMATION& d=m_CurrentModes[0].DispInfo;
@@ -229,8 +244,8 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
     }
     if (g_EpiWddmMode != 0)
     {
-        // W-1 (section 9.21.72): video memory segment, CPU engine and CPU scanout. W-4a adds GPU scanout opt-in.
-        const NTSTATUS wst = EpiWddmStart(this, &m_Wddm, preVidMem, preVidMemPa, preVidMemSize);
+        // W-1 (section 9.21.72): video memory segment, CPU engine and CPU scanout. W-4a/W-4b add GPU/MDP scanout opt-in.
+        const NTSTATUS wst = EpiWddmStart(this, &m_Wddm, preVidMem, preVidMemPa, preVidMemSize, &m_EpiRes, w4bFlip);
         if (NT_SUCCESS(wst)) { preVidMem = NULL; preVidMemSize = 0; }
         HANDLE hParams = NULL;
         HANDLE hDiag = NULL;

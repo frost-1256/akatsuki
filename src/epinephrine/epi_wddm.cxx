@@ -191,6 +191,7 @@ struct _EPI_WDDM
     } Flip;
     LONG   ScanDoneSeq;
     EPI_W4A_WORKER_TRACE W4a;
+    EPI_W4B_STATE W4b;
     KEVENT ScanLock;             // synchronization event used as a PASSIVE_LEVEL mutex: scanout vs CommitVidPn
     // Diagnostics
     EPI_WDDM_TRACE T;

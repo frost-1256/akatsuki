@@ -21,6 +21,7 @@ static VOID EpiW4aCleanVidMem(_In_ EPI_WDDM* W, _In_ PUCHAR Base, ULONG Bytes)
 #define EpiW4aCleanVidMem(Base, Bytes) EpiW4aCleanVidMem(W, (Base), (Bytes))
 #include "../epi_w4a_worker.inc"
 #undef EpiW4aCleanVidMem
+#include "../epi_w4b.inc"
 
 // Scanout: try W-4a GPU 2D blit for VidMem primaries, falling back to CPU RtlCopyMemory to the UEFI framebuffer.
 static VOID EpiWddmScanout(_Inout_ EPI_WDDM* W)
@@ -58,18 +59,31 @@ static VOID EpiWddmScanout(_Inout_ EPI_WDDM* W)
             ULONG rowBytes = min(width, m->DispInfo.Width) * 4;
             rowBytes = min(rowBytes, m->DispInfo.Pitch);
             PUCHAR dst = static_cast<PUCHAR>(m->FrameBuffer.Ptr);
-            BOOLEAN gpuDone = FALSE;
+            BOOLEAN directFlip = FALSE;
             if (apSrc == NULL && segment == EPI_WDDM_SEG_VIDMEM && address >= 0 && (ULONGLONG)address <= MAXULONG)
             {
-                gpuDone = EpiW4aScanout(W, (ULONG)address, width, height, pitch,
-                                        dst, m->DispInfo.Width, m->DispInfo.Height, m->DispInfo.Pitch);
+                directFlip = EpiW4bScanout(W, (ULONG)address, width, height, pitch,
+                                           dst, m->DispInfo.Width, m->DispInfo.Height, m->DispInfo.Pitch);
             }
-            if (!gpuDone)
+            if (!directFlip)
             {
-                const PUCHAR src = (apSrc != NULL) ? apSrc : W->VidMem + address;
-                for (ULONG y = 0; y < rows; ++y)
+                BOOLEAN gpuDone = FALSE;
+                if (apSrc == NULL && segment == EPI_WDDM_SEG_VIDMEM && address >= 0 && (ULONGLONG)address <= MAXULONG)
                 {
-                    RtlCopyMemory(dst + (SIZE_T)y * m->DispInfo.Pitch, src + (SIZE_T)y * pitch, rowBytes);
+                    gpuDone = EpiW4aScanout(W, (ULONG)address, width, height, pitch,
+                                            dst, m->DispInfo.Width, m->DispInfo.Height, m->DispInfo.Pitch);
+                }
+                if (!gpuDone)
+                {
+                    const PUCHAR src = (apSrc != NULL) ? apSrc : W->VidMem + address;
+                    for (ULONG y = 0; y < rows; ++y)
+                    {
+                        RtlCopyMemory(dst + (SIZE_T)y * m->DispInfo.Pitch, src + (SIZE_T)y * pitch, rowBytes);
+                    }
+                }
+                if (W->W4b.Active && W->W4b.CurrentPa != W->W4b.BootFbPa)
+                {
+                    EpiW4bRestoreBootFb(W, NULL, 1);
                 }
             }
             copied = TRUE;
@@ -107,6 +121,8 @@ static VOID EpiWddmWriteTrace(_Inout_ EPI_WDDM* W)
     EpiSetDword(hDiag, L"WddmResetState", (ULONG)W->ResetState);
     const EPI_W4A_WORKER_TRACE w4aCopy = W->W4a;
     EpiSetValue(hDiag, L"WddmScanoutGpu", REG_BINARY, &w4aCopy, sizeof(w4aCopy));
+    const EPI_W4B_TRACE w4bCopy = W->W4b.Trace;
+    EpiSetValue(hDiag, L"WddmFlipMdp", REG_BINARY, &w4bCopy, sizeof(w4bCopy));
     EpiSetValue(hDiag, L"WddmTrace", REG_BINARY, &copy, sizeof(copy));
     ZwFlushKey(hDiag);   // section 9.21.93: keep it across a forced reboot
     ZwClose(hDiag);

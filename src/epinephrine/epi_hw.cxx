@@ -16,6 +16,7 @@ typedef struct _EPI_BLOCK { ULONG Offset; ULONG Size; PCWSTR Name; } EPI_BLOCK;
 static const EPI_BLOCK g_EpiBlocks[] = {
     { 0x00000, 0x020, L"mdss"     },  // MDSS wrapper: HW_VERSION +0x0, HW_INTR_STATUS +0x10 (mainline reads these at probe; not in MdssSnap)
     { 0x01000, 0x400, L"mdp_top"  },
+    { 0x05000, 0x1F8, L"vig0"     },  // W-4b-0: active primary SSPP (read safely by MdssSnap v1.2; SRC0_ADDR +0x14, YSTRIDE0 +0x24)
     { 0x16000, 0x200, L"ctl0"     },
     { 0x36000, 0x300, L"intf1"    },
     { 0x81000, 0x200, L"dsc0_enc" },
@@ -202,6 +203,91 @@ VOID EpiHwSnapshot(_In_ const DXGK_DEVICE_INFO* pDeviceInfo, _Out_ EPI_HW_RESOUR
         }
     }
     EpiSetDword(hDiag, L"SnapStatus", status);
+
+    // W-4b-0: opt-in one-shot read-only snapshot of apps SMMU (0x15000000) GR0 (SMR/S2CR for MDP SIDs).
+    // bit0 = GR0 page only (proven readable by DscProbe v3.10); bit1 = also read matched non-secure MDP CB page.
+    const ULONG smmuSnap = EpiQueryDword(hParams, L"EpiAppsSmmuSnap", 0);
+    if (smmuSnap != 0)
+    {
+        EpiSetDword(hParams, L"EpiAppsSmmuSnap", 0);
+        EpiSetDword(hParams, L"EpiAppsSmmuAttempt", 1);
+        ZwFlushKey(hParams);
+        PHYSICAL_ADDRESS pa;
+        pa.QuadPart = 0x15000000LL;
+        PVOID va = MmMapIoSpaceEx(pa, 0x1000, PAGE_READONLY | PAGE_NOCACHE);
+        if (va != NULL)
+        {
+            volatile ULONG* r = static_cast<volatile ULONG*>(va);
+            const ULONG scr0 = READ_REGISTER_ULONG(r + 0x000 / 4);
+            const ULONG idr0 = READ_REGISTER_ULONG(r + 0x020 / 4);
+            const ULONG idr1 = READ_REGISTER_ULONG(r + 0x024 / 4);
+            const ULONG idr2 = READ_REGISTER_ULONG(r + 0x028 / 4);
+            const ULONG sgfsr = READ_REGISTER_ULONG(r + 0x048 / 4);
+            ULONG numSmr = idr0 & 0xFFUL;
+            if (numSmr > 128UL) { numSmr = 128UL; }
+            const ULONG words = 8UL + numSmr * 2UL;
+            PULONG out = static_cast<PULONG>(ExAllocatePool2(POOL_FLAG_NON_PAGED, words * sizeof(ULONG), 'ipEE'));
+            ULONG mdpCb = 0xFFFFFFFFUL;
+            if (out != NULL)
+            {
+                out[0] = 1;
+                out[1] = words * sizeof(ULONG);
+                out[2] = scr0;
+                out[3] = idr0;
+                out[4] = idr1;
+                out[5] = idr2;
+                out[6] = sgfsr;
+                out[7] = numSmr;
+                for (ULONG i = 0; i < numSmr; ++i)
+                {
+                    const ULONG smr = READ_REGISTER_ULONG(r + (0x800 + i * 4) / 4);
+                    const ULONG s2cr = READ_REGISTER_ULONG(r + (0xC00 + i * 4) / 4);
+                    out[8 + i] = smr;
+                    out[8 + numSmr + i] = s2cr;
+                    if (mdpCb == 0xFFFFFFFFUL && (smr & 0x80000000UL) != 0)
+                    {
+                        const ULONG id = smr & 0x7FFFUL;
+                        const ULONG mask = (smr >> 16) & 0x7FFFUL;
+                        if (((0x0900UL ^ id) & ~mask) == 0 && ((s2cr >> 16) & 3UL) == 0)
+                        {
+                            mdpCb = s2cr & 0xFFUL;
+                        }
+                    }
+                }
+                EpiSetValue(hDiag, L"AppsSmmuGr0", REG_BINARY, out, words * sizeof(ULONG));
+                ExFreePoolWithTag(out, 'ipEE');
+            }
+            MmUnmapIoSpace(va, 0x1000);
+            const ULONG numCb = idr1 & 0xFFUL;
+            const ULONG pageShift = (idr1 & 0x80000000UL) ? 16UL : 12UL;
+            const ULONG numPages = 1UL << (((idr1 >> 28) & 7UL) + 1UL);
+            if ((smmuSnap & 2UL) != 0 && mdpCb < numCb)
+            {
+                EpiSetDword(hParams, L"EpiAppsSmmuAttempt", 2);
+                ZwFlushKey(hParams);
+                PHYSICAL_ADDRESS cbPa;
+                cbPa.QuadPart = 0x15000000LL + (static_cast<LONGLONG>(numPages + mdpCb) << pageShift);
+                PVOID cbVa = MmMapIoSpaceEx(cbPa, 0x1000, PAGE_READONLY | PAGE_NOCACHE);
+                if (cbVa != NULL)
+                {
+                    volatile ULONG* cr = static_cast<volatile ULONG*>(cbVa);
+                    ULONG cbOut[8] = {
+                        1, 32, mdpCb,
+                        READ_REGISTER_ULONG(cr + 0x000 / 4), // SCTLR
+                        READ_REGISTER_ULONG(cr + 0x020 / 4), // TTBR0_LO
+                        READ_REGISTER_ULONG(cr + 0x024 / 4), // TTBR0_HI
+                        READ_REGISTER_ULONG(cr + 0x030 / 4), // TCR
+                        READ_REGISTER_ULONG(cr + 0x058 / 4), // FSR
+                    };
+                    MmUnmapIoSpace(cbVa, 0x1000);
+                    EpiSetValue(hDiag, L"AppsSmmuMdpCb", REG_BINARY, cbOut, sizeof(cbOut));
+                }
+            }
+            EpiSetDword(hParams, L"EpiAppsSmmuAttempt", 3);
+            ZwFlushKey(hParams);
+            ZwFlushKey(hDiag);
+        }
+    }
 
     ZwClose(hDiag);
     ZwClose(hParams);

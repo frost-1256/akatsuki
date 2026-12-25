@@ -196,3 +196,32 @@ v34 一時起動・サインイン済みデスクトップ（`Desktop=True`、`D
 | ユーザーモード `Lock2` 往復照合（`delay=0`） | **204,800 ページ（800 MiB）全件一致・エラー 0** |
 | BugCheck 0x101 / OS リセット / TDR | **0 / 0 / 0** |
 | 表示専用復帰（`w4a_stop`） | `WddmMode=0`, `Session=2`, `GmuStatus/GmuNt/Fault/RsccRestore/ClockRestore = すべて 0` |
+
+## v147・v148（W-4b）実機試験（2026-12-25、ハードウェア MDP VIG0 ゼロコピー Flip）
+
+### W-4b-0（v147）実機調査：VIG0 と Apps SMMU の実測
+
+- [epi_hw.cxx](../../src/epinephrine/epi_hw.cxx) に `vig0`（`MDSS + 0x05000`, `0x1F8`）ダンプとワンショットの `EpiAppsSmmuSnap`（Apps SMMU `0x15000000` の GR0 + 一致した MDP CB ページの読み取り専用スナップショット）を追加し、[read_w3c.py](../../tools/read_w3c.py) に `--apps-smmu` を追加。
+- 実機観測（`build/v147/w4b0`）の結果：
+  - `Apps SMMU`（`0x15000000`）：`sCR0=0x00200402`（`CLIENTPD=0`, `USFCFG=1`）、`IDR0=0x4C017E4B`（75 SMR）、`IDR1=0x6000003D`（61 CB, 4 KB ページ）、`sGFSR=0x00000000`。
+  - `SMR[4]=0x84020900`（`SID=0x0900`, `MASK=0x0402` → MDP SID `0x0900/0x0902/0x0D00/0x0D02` に一致）が `S2CR[4]=0x00000004`（`CB4`）へルーティング。
+  - **`CB4`（`0x15084000`）は `SCTLR=0x000000E0`（`M=0` = Stage-1 無効＝物理バイパス）**、`TTBR0=0`、`TCR=0`。`qcdxkm` 非稼働時は MDP がそのまま物理アドレスを直接スキャンアウトできることを確認。
+  - `VIG0`（`0x0AE05000`）：`SRC_SIZE=0x09600438`（1080×2400）、`YSTRIDE0=0x000010E0`（4320）、`SRC0_ADDR=0xE1000000`、`SRC_FORMAT=0x000237FF`、`CTL_0+0xFC=0x00010000`（`BIT(16)=VIG0`）、`INTF_1+0x2B4=0x80000001`（`AUTOREFRESH ON`）。
+
+### W-4b（v148 / `20.0.2.148`）実装と実測結果
+
+- [epi_w4b.hxx](../../src/epinephrine/epi_w4b.hxx)・[epi_w4b.inc](../../src/epinephrine/epi_w4b.inc) を追加し、[lifecycle.inc](../../src/epinephrine/wddm/lifecycle.inc) で 128 MiB 連続 VidMem を 4 GiB 未満（`PreferLow4G`）に優先確保するよう拡張（`VIG0_SSPP_SRC0_ADDR` が 32 ビットのため）。ワンショット `EpiW4bFlip=1` 指定時に [scanout_worker.inc](../../src/epinephrine/wddm/scanout_worker.inc) がハードウェア `VIG0` ゼロコピー Flip（`VIG0+0x14` 書込 → `CTL_0_FLUSH` `BIT(16)` → フラッシュクリア＋次フレーム完了待ち）を実行し、停止時およびフォールバック時は必ず `0xE1000000` へリストアして 2 VSync 確認後（失敗時は `SafeToFreeVidMem=FALSE` で VidMem を隔離）に解放する。
+- ホスト試験：[w4b_test.cxx](../../tools/smmu_test/w4b_test.cxx) を含む C++ 全 9 スイート・`python tools/test_read_w3c.py` 6 件すべて PASS。ARM64 Release（`20.0.2.148`）はスタック検査 533 関数・最大 1,920 バイト、IRQ 配置検査 PASS。
+- **実機試験結果**（`test/v34b-akat-irm-fix` UEFI、8 コア、サインイン済みデスクトップ、`EpiWddmMode=2`, `EpiW4bFlip=1`、ログ `build/v148/{w4b_live,w4b_stop}`）：
+
+| 項目 | 実測値 |
+|---|---:|
+| 4 GiB 未満 連続 VidMem 確保 | **`0xF6B80000`**（128 MiB、初回試行で確保成功） |
+| 事前条件チェック（`precond_mask`） | **`0x00`**（全条件クリア） |
+| ハードウェア MDP `VIG0` Flip | **16 / 16 回成功**（タイムアウト **0**） |
+| 最終スキャンアウト物理アドレス | **`0xF9310000`**（VidMem 内サーフェスへ直接切替） |
+| Flip 所要時間（次 VSync 確認含む） | 平均 **23,552 µs**（最大 **31,413 µs**） |
+| 並列 `epiprobe --stress 24 4096 2`（`Lock2`） | **32,768 ページ PASS**（500 ms・エラー 0） |
+| 目視表示確認 | チラつき・表示崩れなし（正常表示） |
+| 終了時リストア（`w4b_stop`） | `state=closed`, **`restores=1 / restore_ok=1`**, `VIG0+0x14=0xE1000000` |
+| Apps SMMU フォールト（`sGFSR`） | **`0x00000000`**（0 件） |
