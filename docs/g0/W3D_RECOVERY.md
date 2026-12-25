@@ -172,3 +172,27 @@ v34 一時起動・サインイン済みデスクトップ（`Desktop=True`、`D
 - **19 件目以降の連続処理と履歴折り返し**：`stage_b` 時点で累計 **194/194 件（697 MiB）**、PTE 更新 **604,183 エントリ**、提出範囲照合 **295/295 件**、生存確認 **850/850 回**。18 枠リング履歴は 10 周以上折り返し（job #177〜#194、4 MiB COPY 約 8.8 ms、全件 `stage=3`）、ページ境界サンプル検査不一致・再実行・ページングエラー・OS リセットはいずれも 0 件。
 - **ユーザーモード往復データ検証と復帰**：続けて実行した Step C（`epiprobe --stress 8 1024 2 --delay 60`）で **4,096 ページの往復読み戻し一致（`errors=0`）** を確認し、`pnputil /restart-device` による表示専用モード復帰（`Device restarted successfully.`）まで完了。
 - **spacewar 持病の観測**：`D3DKMTLock2` / `Unlock2` を無間隔で連続実行した `40×4MiB×2`（GPU オフの CPU-WDDM モードでも同様に再現）や、表示専用復帰直後の待機中に、WoA 本線からの持病である `CLOCK_WATCHDOG_TIMEOUT`（0x101、プロセッサ間ランデブー凍結）を観測。GPU 側ハードウェア障害ではなく、次起動時はワンショット解除により自動で表示専用モード（`WddmMode=0`、デバイス OK）へ復帰した。
+
+## v146（W-4a）実機試験（2026-12-25、8 コア全開・GPU 2D-blit スキャンアウト）
+
+### 実装と前提（0x101 UEFI 修正）
+
+- **W-4a GPU 2D-blit スキャンアウト（v146 / `20.0.2.146`）**：[epi_w4a.hxx](../../src/epinephrine/epi_w4a.hxx)・[epi_w4a_owner.inc](../../src/epinephrine/epi_w4a_owner.inc)・[epi_w4a_worker.inc](../../src/epinephrine/epi_w4a_worker.inc) を追加。起動時に `VidMem`（128 MiB）を SMMU ブートルート（ASID1）へ `EPI_W4A_VIDMEM_IOVA`（`0x80000000`）で読み取り専用マップし、`EpiGpuProbe2=0x47FFFF`（`EPI_GMU_PROBE2_W4A`）指定時に WDDM スキャンアウト要求を CPU `memcpy` ではなく Adreno 2D-blit（`0x80000000 + offset` → UEFI FB `0x72000000` / `PA 0xE1000000`）で実行・サンプルピクセル照合する。ARM64 Release はスタック検査 518 関数・最大 1,920 バイト、IRQ 配置検査、ホスト C++ 8 スイートおよび `test_read_w3c.py` に合格。
+- **BugCheck 0x101 ランデブーデッドロックの根本修正（Mu-Silicium UEFI）**：オフラインダンプ解析・Unicorn 実メモリエミュレーション・QEMU 11.2 GICv3 ベアメタル再現により、Mu-Silicium の `QcomPkg/Library/ErrataPatchesLib/ShellCode.h`（`HAS_GIC_V3_WITHOUT_IRM_FLAG_SUPPORT_ERRATA = 1`）が `nt!HalpGic3RequestInterrupt+0xEC` へ注入する IRM=1 スタブで callee-saved レジスタ `x20/x21/x22` を退避せず破壊し、`nt!HalpInterruptSendIpi` の `w21`（IRQ 解除フラグ）が 0 になって `msr daifclr, #2` がスキップされるバグを特定。`x22/x20/w21 → x11/x12/w13` へ変更した UEFI（`frost-1256/Mu-Silicium` ブランチ `test/v34b-akat-irm-fix` コミット `200bed8`）で、従来の 100% 0x101 再現条件（`--stress 40 4096 2`、`40 4096 4`、`48 4096 4`、いずれも `nolock=0`・`delay=0`、計 335,872 ページ ≒ 1.31 GiB）を 4 コア実機でエラー 0・フリーズ 0 で通過したことを確認後、`numproc` を削除して 8 コア全開で v146 本試験を実施。
+
+### 実測結果（v146、8 コア全開・サインイン済みデスクトップ）
+
+条件：`test/v34b-akat-irm-fix` UEFI 一時起動、`LogicalProcessors=8`、サインイン済みデスクトップ、WDDM mode 2、profile 2、Probe `0xBFFFFE80`、Probe2 `0x47FFFF`。同一 GPU セッション内でライブデスクトップの W-4a スキャンアウト稼働中に `epiprobe --stress 40 4096 2` と `--stress 48 4096 4`（いずれも `Lock2` 有効・`delay=0 ms`）を連続実行し、`pnputil /restart-device` で表示専用モードへ復帰。生ログは `build/v146/{w4a_stage1,w4a_stage2,w4a_stop}` に保存。
+
+| 項目 | 実測値 |
+|---|---:|
+| **W-4a GPU スキャンアウト（VidMem → UEFI FB）** | **38 / 38 フレーム**（6,042 blit ≒ 394 MB、平均 9.43 ms / 最大 20.43 ms） |
+| W-4a 照合失敗 / CPU フォールバック / リドゥ / 無効化 | **0 / 0 / 0 / 0** |
+| **W-3c GPU Paging FILL + COPY** | **594 / 594 件**（FILL 102 件 431,344 KiB ＋ COPY 492 件 2,019,104 KiB ＝ **2,450,448 KiB ≒ 2.34 GiB**） |
+| W-3c GPU 2D-blit / 照合失敗 / ページングエラー | **38,295 回** / **0** / **0** |
+| GPU 割り込みフェンス完了 / 最大同時処理 | **1,109 / 1,109 件** / **8 件**（フォールバック 0） |
+| SMMU ルート切替（W-2b） / PTE 更新 | **1,690 / 1,690 回** / **2,250,778 エントリ**（`pte_bad=0`） |
+| リング折り返し / GPU 生存確認 / 稼働時間 | **600 回** / **1,016 / 1,016 回** / **130.7 秒** |
+| ユーザーモード `Lock2` 往復照合（`delay=0`） | **204,800 ページ（800 MiB）全件一致・エラー 0** |
+| BugCheck 0x101 / OS リセット / TDR | **0 / 0 / 0** |
+| 表示専用復帰（`w4a_stop`） | `WddmMode=0`, `Session=2`, `GmuStatus/GmuNt/Fault/RsccRestore/ClockRestore = すべて 0` |

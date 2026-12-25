@@ -132,19 +132,27 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
             ZwClose(diag); ZwClose(params);
         }
     }
+    PUCHAR preVidMem = NULL;
+    PHYSICAL_ADDRESS preVidMemPa = {};
+    SIZE_T preVidMemSize = 0;
     if (g_EpiWddmMode != 0)
     {
+        // W-4a: allocate VidMem before GPU probe so the SMMU boot root can map it RO when W-4a is opted in.
+        EpiWddmAllocVidMem(&preVidMem, &preVidMemPa, &preVidMemSize);
         // W-2b needs its GPU owner in THIS WDDM StartDevice. Use the display
         // just acquired, never the metadata left by an earlier DOD/WDDM start.
         const DXGK_DISPLAY_INFORMATION& d=m_CurrentModes[0].DispInfo;
         const ULONG display[]={d.PhysicAddress.LowPart,static_cast<ULONG>(d.PhysicAddress.HighPart),
             d.Width,d.Height,d.Pitch,static_cast<ULONG>(d.ColorFormat)};
-        const NTSTATUS gst=EpiGpuWddmProbe(&m_EpiRes,m_DeviceInfo.PhysicalDeviceObject,display);
+        const NTSTATUS gst=EpiGpuWddmProbe(&m_EpiRes,m_DeviceInfo.PhysicalDeviceObject,display,
+                                           preVidMem != NULL ? static_cast<ULONGLONG>(preVidMemPa.QuadPart) : 0ULL,
+                                           preVidMemSize);
         if (gst!=STATUS_NOT_FOUND && !NT_SUCCESS(gst))
         {
             EpiGpuSessionStop(1);
+            EpiWddmFreeVidMem(&preVidMem, &preVidMemSize);
             CleanUp();
-            return gst; // an armed W-2b test must not silently become a CPU-only run
+            return gst; // an armed W-2b/W-4a test must not silently become a CPU-only run
         }
     }
     // Epinephrine (WP2b-3b): software VSync from the INTF1 frame counter (read-only). If it cannot start,
@@ -221,8 +229,9 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
     }
     if (g_EpiWddmMode != 0)
     {
-        // W-1 (section 9.21.72): video memory segment, CPU engine and CPU scanout. No GPU access.
-        const NTSTATUS wst = EpiWddmStart(this, &m_Wddm);
+        // W-1 (section 9.21.72): video memory segment, CPU engine and CPU scanout. W-4a adds GPU scanout opt-in.
+        const NTSTATUS wst = EpiWddmStart(this, &m_Wddm, preVidMem, preVidMemPa, preVidMemSize);
+        if (NT_SUCCESS(wst)) { preVidMem = NULL; preVidMemSize = 0; }
         HANDLE hParams = NULL;
         HANDLE hDiag = NULL;
         if (NT_SUCCESS(EpiOpenDiag(m_DeviceInfo.PhysicalDeviceObject, &hParams, &hDiag)))
@@ -235,6 +244,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
         if (!NT_SUCCESS(wst))
         {
             EpiGpuSessionStop(1);
+            EpiWddmFreeVidMem(&preVidMem, &preVidMemSize);
             EpiVsyncStop(&m_Vsync);
             EpiDsiStop(&m_Dsi);
             CleanUp();

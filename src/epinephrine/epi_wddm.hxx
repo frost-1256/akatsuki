@@ -13,6 +13,7 @@
 #include "epi_w3.hxx"
 #include "epi_w3b.hxx"
 #include "epi_w3c.hxx"
+#include "epi_w4a.hxx"
 // Include after BDD.hxx.
 
 // Segments (same layout as ROS): 1 = aperture (DMA and paging buffers), 2 = video memory (physically contiguous
@@ -258,9 +259,18 @@ NTSTATUS EpiWddmQueryRoot(EPI_WDDM* W, EPI_WDDM_ROOT_STATE* State);
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS EpiWddmDriverEntry(_In_ DRIVER_OBJECT* pDriverObject, _In_ UNICODE_STRING* pRegistryPath);
 
-// StartDevice (full mode only, after the VSync start): video memory segment, DMA queue, worker thread.
+// W-4a: optional pre-allocation of VidMem before EpiGpuWddmProbe so the SMMU boot root can map it RO.
+// EpiWddmFreeVidMem frees only when EpiGpuSessionQuiesced() is TRUE (never while KeepCx quarantines the GPU).
 _IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW);
+NTSTATUS EpiWddmAllocVidMem(_Outptr_ PUCHAR* ppVidMem, _Out_ PHYSICAL_ADDRESS* pPa, _Out_ SIZE_T* pSize);
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID EpiWddmFreeVidMem(_Inout_ PUCHAR* ppVidMem, _Inout_ SIZE_T* pSize);
+
+// StartDevice (full mode only, after the VSync start): video memory segment, DMA queue, worker thread.
+// Optional PreVidMem transfers ownership to EPI_WDDM only when EpiWddmStart returns STATUS_SUCCESS.
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW,
+                      _In_opt_ PUCHAR PreVidMem = NULL, PHYSICAL_ADDRESS PreVidMemPa = {}, SIZE_T PreVidMemSize = 0);
 // StopDevice: stops the worker, writes the last WddmTrace, frees everything. Idempotent.
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID EpiWddmStop(_Inout_ EPI_WDDM** ppW);

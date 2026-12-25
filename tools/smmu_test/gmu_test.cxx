@@ -59,6 +59,19 @@ static ULONG w3Opens=0,w3Closes=0,w3Wakes=0,w3Completed=0;
 static bool w3cStopped=false;
 VOID EpiW3cStopAccepting() { w3cStopped=true; }
 VOID EpiW3cOpen(ULONG ops) {w3cStopped=false; assert(w3Open); w3cOpenOps=ops; ++w3cOpens;}
+static ULONG w4aOpenSize=0,w4aOpens=0,w4aCompletes=0,w4aCloses=0;
+static bool w4aStopped=false,w4aQueued=false,w4aTaken=false;
+static EPI_W4A_JOB w4aRequest={};
+VOID EpiW4aOpen(ULONG sz) { w4aStopped=false; assert(w3Open); w4aOpenSize=sz; ++w4aOpens; }
+BOOLEAN EpiW4aTake(EPI_W4A_JOB* j) {
+    if (!w4aOpenSize || !w4aQueued || w4aTaken) return false;
+    *j=w4aRequest; w4aTaken=true; return true;
+}
+VOID EpiW4aComplete(const EPI_W4A_JOB* j) {
+    assert(w4aTaken); w4aRequest=*j; ++w4aCompletes; w4aTaken=w4aQueued=false;
+}
+VOID EpiW4aStopAccepting() { w4aStopped=true; }
+VOID EpiW4aClose() { ++w4aCloses; w4aOpenSize=0; w4aTaken=w4aQueued=false; }
 
 static ULONG w3IrqCompleted=0;
 static bool w3DropIrq=false;
@@ -508,7 +521,7 @@ static void GpuHeapUnitCases() {
     assert(!GmuH1Plan(&plan) && plan.Count==1);
     plan={}; plan.Count=1; plan.Regions[0].Iova=0x700FF000; plan.Regions[0].Size=0x2000;
     assert(!GmuH1Plan(&plan) && plan.Count==1);
-    plan={}; plan.Count=16; assert(!GmuH1Plan(&plan));
+    plan={}; plan.Count=EPI_GMU_MAX_REGIONS; assert(!GmuH1Plan(&plan));
 }
 int main(int argc,char** argv) {
     GpuHeapUnitCases();
@@ -3994,6 +4007,28 @@ int main(int argc,char** argv) {
         assert(RunG2(f,sqe,&keep,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true)==EPI_GMU_E_TEARDOWN && keep);
         assert(d1Band==original && d1Maps==8 && d1Unmaps==8); ClearQuarantine(); Reset();
         assert(RunG2(f,sqe,&keep,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,false,true)==EPI_GMU_E_PRECOND && !keep && gmuWrites==0 && allocations.empty());
+    }
+    // W-4a owner unit tests: region plan, PM4 build, and parameter guards.
+    {
+        GMU_TEST s = {};
+        assert(!GmuW4aPlan(&s, 0, 0x8000000));
+        assert(!GmuW4aPlan(&s, 0x100000000ULL, 0x10000001));
+        assert(!GmuW4aPlan(&s, 0x100000001ULL, 0x8000000));
+        assert(GmuP2Plan(&s));
+        assert(GmuW4aPlan(&s, 0x1B879F000ULL, 128ULL << 20));
+        assert(s.Count == 2 && s.Regions[1].Iova == EPI_W4A_VIDMEM_IOVA &&
+               s.Regions[1].Flags == EPI_SMMU_READ && s.Regions[1].External);
+        assert(!GmuW4aPlan(&s, 0x1B879F000ULL, 128ULL << 20)); // overlap rejected
+        GMU_W3C_WORK w = {};
+        const ULONG chunk0 = GmuW4aBuild(&w, GMU_P2_FB_IOVA, EPI_W4A_VIDMEM_IOVA, 1080ULL * 2400ULL * 4ULL, TRUE);
+        assert(chunk0 == 0x4000u * 4u && w.Count > 0 && w.Count <= RTL_NUMBER_OF(w.Words) && !w.PartialFlush);
+        // Verify no CP_SMMU_TABLE_UPDATE (op 0x53) is emitted under boot root.
+        for (ULONG i = 0; i < w.Count; ++i) { assert(((w.Words[i] >> 16) & 0x7Fu) != 0x53u || (w.Words[i] >> 28) != 7u); }
+        const ULONG chunk1 = GmuW4aBuild(&w, GMU_P2_FB_IOVA + chunk0, EPI_W4A_VIDMEM_IOVA + chunk0, 4096, FALSE);
+        assert(chunk1 == 4096 && w.Count > 0 && w.Count <= RTL_NUMBER_OF(w.Words));
+        assert(EpiGmuProbe2Valid(0xBFFFFE80UL, 0x47FFFF) && EpiGmuWddmProbeValid(2, 2, 0xBFFFFE80UL, 0x47FFFF));
+        assert(!EpiGmuProbe2Valid(0xBFFFFE80UL, 0x400000));
+        std::puts("W-4a owner tests passed: VidMem RO region plan, boot-root R32 blit PM4, probe flags");
     }
     std::puts("GMU tests passed: firmware regions, synthetic/real image load, allocation failures, boot timeout, reset and SMMU teardown quarantine.");
 }

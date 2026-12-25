@@ -179,6 +179,7 @@ static NTSTATUS GmuCheckFenceTimeout(GMU_P2_CTX* X)
 }
 #include "../epi_w3_pipeline.inc"
 #include "../epi_w3c_owner.inc"
+#include "../epi_w4a_owner.inc"
 
 static BOOLEAN GmuW3bLive(PVOID Context)
 {

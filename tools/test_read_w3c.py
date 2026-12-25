@@ -1,7 +1,7 @@
 """Host regression tests for continuous W-3c telemetry."""
 import struct
 import unittest
-from read_w3c import decode_history, decode_session, decode_smmu_id
+from read_w3c import decode_history, decode_session, decode_smmu_id, decode_scanout, decode_scanout_worker
 
 
 class HistoryTest(unittest.TestCase):
@@ -34,6 +34,24 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual(res_bad["mismatch_mask"], "0x10")
         with self.assertRaises(ValueError):
             decode_smmu_id(bytes(31))
+
+    def test_scanout(self):
+        owner = struct.pack("<12IQII", 1, 64, 1, 0x80000000, 128 << 20,
+                            0xB879F000, 1, 5, 5, 0, 795, 22100, 108500, 0, 0)
+        res = decode_scanout(owner)
+        self.assertEqual(res["state"], "open")
+        self.assertEqual(res["vidmem_iova"], "0x80000000")
+        self.assertEqual(res["vidmem_pa"], "0x1b879f000")
+        self.assertEqual(res["good"], 5)
+        self.assertEqual(res["blits"], 795)
+        worker = struct.pack("<8I", 1, 32, 5, 5, 1, 0, 0, 0)
+        wres = decode_scanout_worker(worker)
+        self.assertEqual(wres["good"], 5)
+        self.assertEqual(wres["cpu_fallback"], 1)
+        with self.assertRaises(ValueError):
+            decode_scanout(bytes(63))
+        with self.assertRaises(ValueError):
+            decode_scanout_worker(bytes(31))
 
 
 if __name__ == "__main__":

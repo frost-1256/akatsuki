@@ -742,7 +742,7 @@ out:
 //              16 GMU boot test failed (GpuGmuStatus contains the reason), 17 RSCC write test failed,
 //              18 stack expansion failed (CX test not entered)
 static ULONG EpiGpuCxTest(HANDLE hParams, HANDLE hDiag, ULONG Flags, ULONG Flags2, const ULONG* Disp, volatile ULONG* Cc, PWCHAR Text,
-                          const EPI_GMU_FW* Fw, PULONG FwStatus, BOOLEAN* KeepCx)
+                          const EPI_GMU_FW* Fw, PULONG FwStatus, BOOLEAN* KeepCx, ULONGLONG VidMemPa = 0, SIZE_T VidMemSize = 0)
 {
     *KeepCx = FALSE;
     ULONG status = 0;
@@ -879,7 +879,9 @@ static ULONG EpiGpuCxTest(HANDLE hParams, HANDLE hDiag, ULONG Flags, ULONG Flags
                                                (Flags2 & EPI_GMU_PROBE2_W3C_COPY) ? TRUE : FALSE,
                                                (Flags2 & EPI_GMU_PROBE2_ENDPOINTS) ? TRUE : FALSE,
                                                (Flags2 & EPI_GMU_PROBE2_EXTENDED) ? 18u :
-                                               (Flags2 & EPI_GMU_PROBE2_HANDOFF) ? 8u : 0u);
+                                               (Flags2 & EPI_GMU_PROBE2_HANDOFF) ? 8u : 0u,
+                                               (Flags2 & EPI_GMU_PROBE2_W4A) ? TRUE : FALSE,
+                                               VidMemPa, VidMemSize);
         EpiSetDword(hDiag, L"GpuGmuStatus", gmuStatus);
         if (gmuStatus != EPI_GMU_OK) { status = 16; }
         // No further probes after boot, especially when teardown retained the CX window.
@@ -974,6 +976,8 @@ struct EPI_GPU_CX_CALLOUT_CONTEXT {
     const EPI_GMU_FW* Fw;
     ULONG CxStatus,FwStatus;
     BOOLEAN KeepCx;
+    ULONGLONG VidMemPa;
+    SIZE_T VidMemSize;
 };
 _Function_class_(EXPAND_STACK_CALLOUT)
 static VOID NTAPI EpiGpuCxCallout(PVOID Context)
@@ -982,12 +986,14 @@ static VOID NTAPI EpiGpuCxCallout(PVOID Context)
     const ULONG remaining=static_cast<ULONG>(IoGetRemainingStackSize());
     EpiSetDword(ctx->Diag,L"GpuStackAtCx",remaining);
     ctx->CxStatus=EpiGpuCxTest(ctx->Params,ctx->Diag,ctx->Flags,ctx->Flags2,ctx->Disp,
-                              ctx->Cc,ctx->Text,ctx->Fw,&ctx->FwStatus,&ctx->KeepCx);
+                              ctx->Cc,ctx->Text,ctx->Fw,&ctx->FwStatus,&ctx->KeepCx,
+                              ctx->VidMemPa,ctx->VidMemSize);
 }
 
 // KeepCx is sticky for this driver lifetime, just like g_KeptGmu.
 static volatile LONG g_GpuQuarantined=0;
-static VOID EpiGpuProbeRun(_In_ const EPI_HW_RESOURCES* pRes, _In_ PDEVICE_OBJECT Pdo,const ULONG* Display=NULL)
+static VOID EpiGpuProbeRun(_In_ const EPI_HW_RESOURCES* pRes, _In_ PDEVICE_OBJECT Pdo,const ULONG* Display=NULL,
+                           ULONGLONG VidMemPa=0,SIZE_T VidMemSize=0)
 {
     PAGED_CODE();
     HANDLE hParams = NULL;
@@ -1204,7 +1210,7 @@ static VOID EpiGpuProbeRun(_In_ const EPI_HW_RESOURCES* pRes, _In_ PDEVICE_OBJEC
         }
         if (flags & EPI_GPU_CX_FLAGS)
         {
-            EPI_GPU_CX_CALLOUT_CONTEXT ctx={hParams,hDiag,flags,flags2,disp,c,cxText,&fw,18,fwStatus,FALSE};
+            EPI_GPU_CX_CALLOUT_CONTEXT ctx={hParams,hDiag,flags,flags2,disp,c,cxText,&fw,18,fwStatus,FALSE,VidMemPa,VidMemSize};
             EpiGmuStackReset();
             EpiSetDword(hDiag,L"GpuStackAtCx",0xFFFFFFFF);
             const NTSTATUS expanded=KeExpandKernelStackAndCalloutEx(EpiGpuCxCallout,&ctx,MAXIMUM_EXPANSION_SIZE,TRUE,NULL);
@@ -1264,6 +1270,8 @@ struct EPI_GPU_SESSION {
     volatile LONGLONG StopTime,ReturnTime;
     ULONG Display[6];
     BOOLEAN FreshDisplay;
+    ULONGLONG VidMemPa;
+    SIZE_T VidMemSize;
     volatile LONG Ready;
 };
 static EPI_GPU_SESSION* volatile g_GpuSession=NULL;
@@ -1351,7 +1359,7 @@ _Function_class_(KSTART_ROUTINE)
 static VOID NTAPI EpiGpuSessionThread(PVOID Context)
 {
     EPI_GPU_SESSION* s=static_cast<EPI_GPU_SESSION*>(Context);
-    EpiGpuProbeRun(&s->Res,s->Pdo,s->FreshDisplay ? s->Display : NULL);
+    EpiGpuProbeRun(&s->Res,s->Pdo,s->FreshDisplay ? s->Display : NULL,s->VidMemPa,s->VidMemSize);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 // TRUE when there is no session any more (the thread has ended and the structure is freed).
@@ -1381,7 +1389,8 @@ VOID EpiGpuSessionStop(ULONG Cause)
     }
 }
 
-static NTSTATUS EpiGpuProbeStart(const EPI_HW_RESOURCES* pRes,PDEVICE_OBJECT Pdo,const ULONG* Display)
+static NTSTATUS EpiGpuProbeStart(const EPI_HW_RESOURCES* pRes,PDEVICE_OBJECT Pdo,const ULONG* Display,
+                                 ULONGLONG VidMemPa=0,SIZE_T VidMemSize=0)
 {
     PAGED_CODE();
     if (g_GpuSession!=NULL && !EpiGpuSessionReap(0)) { return STATUS_DEVICE_BUSY; }
@@ -1417,6 +1426,8 @@ static NTSTATUS EpiGpuProbeStart(const EPI_HW_RESOURCES* pRes,PDEVICE_OBJECT Pdo
     s->Pdo=Pdo; s->Res=*pRes;
     s->FreshDisplay=Display!=NULL;
     if (Display!=NULL) { RtlCopyMemory(s->Display,Display,sizeof(s->Display)); }
+    s->VidMemPa=VidMemPa;
+    s->VidMemSize=VidMemSize;
     KeInitializeEvent(&s->StopEvent,NotificationEvent,FALSE);
     KeInitializeEvent(&s->HandoverEvent,NotificationEvent,FALSE);
     if (InterlockedCompareExchange(&g_GpuOwnerWakeReady,-1,0)==0)
@@ -1450,7 +1461,8 @@ static NTSTATUS EpiGpuProbeStart(const EPI_HW_RESOURCES* pRes,PDEVICE_OBJECT Pdo
 VOID EpiGpuProbe(const EPI_HW_RESOURCES* Res,PDEVICE_OBJECT Pdo)
 { EpiGpuProbeStart(Res,Pdo,NULL); }
 
-NTSTATUS EpiGpuWddmProbe(const EPI_HW_RESOURCES* Res,PDEVICE_OBJECT Pdo,const ULONG* Display)
+NTSTATUS EpiGpuWddmProbe(const EPI_HW_RESOURCES* Res,PDEVICE_OBJECT Pdo,const ULONG* Display,
+                         ULONGLONG VidMemPa,SIZE_T VidMemSize)
 {
     HANDLE params=NULL,diag=NULL;
     NTSTATUS st=EpiOpenDiag(Pdo,&params,&diag); if (!NT_SUCCESS(st)) { return st; }
@@ -1459,9 +1471,10 @@ NTSTATUS EpiGpuWddmProbe(const EPI_HW_RESOURCES* Res,PDEVICE_OBJECT Pdo,const UL
     EpiSetDword(diag,L"GpuWddmRequested",requested ? 1UL : 0UL);
     EpiSetDword(diag,L"GpuWddmReady",0);
     if (!requested) { st=STATUS_NOT_FOUND; }
-    else if (Display==NULL || !EpiGmuWddmProbeValid(g_EpiWddmMode,g_EpiWddmProfile,probe,probe2))
+    else if (Display==NULL || !EpiGmuWddmProbeValid(g_EpiWddmMode,g_EpiWddmProfile,probe,probe2) ||
+             ((probe2&EPI_GMU_PROBE2_W4A)!=0 && (VidMemPa==0 || VidMemSize==0)))
     { st=NT_SUCCESS(EpiGpuClearProbes(params)) ? STATUS_INVALID_PARAMETER : STATUS_IO_DEVICE_ERROR; }
-    else { st=EpiGpuProbeStart(Res,Pdo,Display); }
+    else { st=EpiGpuProbeStart(Res,Pdo,Display,VidMemPa,VidMemSize); }
     if (requested && !NT_SUCCESS(st)) { EpiGpuClearProbes(params); }
     EpiSetDword(diag,L"GpuWddmStartStatus",static_cast<ULONG>(st));
     EpiSetDword(diag,L"GpuWddmReady",requested && NT_SUCCESS(st) ? 1UL : 0UL);

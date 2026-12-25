@@ -166,6 +166,7 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
                         {
                             EpiW3Open(); S->W3->State=1;
                             if (S->W3c.Ops) { EpiW3cOpen(S->W3c.Ops); GmuW3cDiag(S,Diag); }
+                            if (S->W4a.Enabled) { EpiW4aOpen(S->W4a.VidMemSize); S->W4a.Trace.State=1; GmuW4aDiag(S,Diag); }
                             S->W3->FencePaLow=static_cast<ULONG>(fence->Pa.QuadPart);
                             S->W3->FencePaHigh=static_cast<ULONG>(static_cast<ULONGLONG>(fence->Pa.QuadPart)>>32);
                             GmuW3Diag(Diag,S->W3,TRUE);
@@ -280,6 +281,15 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
                 // single failure Complete is deferred until SMMU detach.
                 if (!NT_SUCCESS(st)) { EpiGpuSessionSetCause(4); break; }
             }
+            if (!pipeBusy && S->W4a.Enabled && EpiW4aTake(&S->W4a.Job))
+            {
+                S->W4a.Pending=TRUE; S->W4a.Issued=FALSE;
+                st=GmuW4aRun(&px,&S->W4a.Job); S->W4a.Job.Status=st;
+                GmuW4aRecord(S,st); GmuW4aDiag(S,Diag);
+                if (NT_SUCCESS(st) || !S->W4a.Issued)
+                { EpiW4aComplete(&S->W4a.Job); S->W4a.Pending=FALSE; }
+                if (!NT_SUCCESS(st)) { EpiGpuSessionSetCause(4); break; }
+            }
             if (!pipeBusy && w2b && EpiW2bTake(&S->W2Job))
             {
                 S->W2Pending=TRUE;
@@ -332,13 +342,14 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
             {
                 lastDiag=KeQueryInterruptTime(); GmuP1Diag(Diag,G);
                 if (Q!=NULL) { GmuP2Refresh(Q); EpiSetValue(Diag,L"GpuPresent",REG_BINARY,Q,sizeof(*Q)); }
-                GmuW3Diag(Diag,S->W3); GmuW3bDiag(S,Diag); GmuW3cDiag(S,Diag);
+                GmuW3Diag(Diag,S->W3); GmuW3bDiag(S,Diag); GmuW3cDiag(S,Diag); GmuW4aDiag(S,Diag);
             }
         }
         // A worker released by Complete can immediately request the next
         // page-table operation. Stop admission before any teardown wakeup.
         if (w2b) { EpiW2bStopAccepting(); }
         if (S->W3c.Ops) { EpiW3cStopAccepting(); }
+        if (S->W4a.Enabled) { EpiW4aStopAccepting(); }
         if (S->W3b0)
         {
             const NTSTATUS disarm=EpiGpuIrqDisarm(&S->Irq);

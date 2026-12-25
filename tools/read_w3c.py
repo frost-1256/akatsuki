@@ -128,6 +128,33 @@ def decode_smmu_id(data):
     )
 
 
+def decode_scanout(data):
+    """v146 EpiDiag/GpuWddmScanout v1 (64 bytes, GMU_W4A_TRACE)."""
+    if len(data) != 64 or struct.unpack_from("<II", data) != (1, 64):
+        raise ValueError("expected a 64-byte GpuWddmScanout v1 record")
+    (state, iova, size, pa_lo, pa_hi, jobs, good, failed, blits,
+     max_us, sum_us, last_status, last_offset) = struct.unpack_from("<10IQII", data, 8)
+    return dict(
+        state={0: "off", 1: "open", 2: "closed"}.get(state, state),
+        vidmem_iova=hex(iova), vidmem_size=size,
+        vidmem_pa=hex((pa_hi << 32) | pa_lo),
+        jobs=jobs, good=good, failed=failed, blits=blits,
+        max_us=max_us, sum_us=sum_us,
+        last_status=f"0x{last_status:08X}", last_offset=hex(last_offset),
+    )
+
+
+def decode_scanout_worker(data):
+    """v146 EpiDiag/WddmScanoutGpu v1 (32 bytes, EPI_W4A_WORKER_TRACE)."""
+    if len(data) != 32 or struct.unpack_from("<II", data) != (1, 32):
+        raise ValueError("expected a 32-byte WddmScanoutGpu v1 record")
+    jobs, good, fallback, redo, verify_fail, disabled = struct.unpack_from("<6I", data, 8)
+    return dict(
+        jobs=jobs, good=good, cpu_fallback=fallback,
+        redo=redo, verify_fail=verify_fail, disabled=disabled,
+    )
+
+
 def decode_detail(data, timing):
     if len(data) != 40:
         raise ValueError("expected 40 bytes of v140 detail")
@@ -152,6 +179,8 @@ if __name__ == "__main__":
     group.add_argument("--history", action="store_true", help="read GpuWddmHistory")
     group.add_argument("--session", action="store_true", help="read GpuSession")
     group.add_argument("--smmu-id", action="store_true", help="read GpuSmmuIdSnapshot")
+    group.add_argument("--scanout", action="store_true", help="read GpuWddmScanout (W-4a owner)")
+    group.add_argument("--scanout-worker", action="store_true", help="read WddmScanoutGpu (W-4a worker)")
     args = parser.parse_args()
     try:
         reader = decode_fault if args.fault else decode_worker if args.worker else decode
@@ -163,6 +192,10 @@ if __name__ == "__main__":
             reader = decode_session
         if args.smmu_id:
             reader = decode_smmu_id
+        if args.scanout:
+            reader = decode_scanout
+        if args.scanout_worker:
+            reader = decode_scanout_worker
         data = args.record.read_bytes()
         result = decode_detail(data, args.timing) if args.timing or args.range else reader(data)
         print(json.dumps(result, indent=2))

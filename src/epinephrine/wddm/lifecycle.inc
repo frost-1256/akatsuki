@@ -3,7 +3,44 @@
 // Included by ../epi_wddm.cxx in declaration order.
 // ---- start / stop ----
 
-NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW)
+NTSTATUS EpiWddmAllocVidMem(_Outptr_ PUCHAR* ppVidMem, _Out_ PHYSICAL_ADDRESS* pPa, _Out_ SIZE_T* pSize)
+{
+    *ppVidMem = NULL;
+    pPa->QuadPart = 0;
+    *pSize = 0;
+    PHYSICAL_ADDRESS low, high, skip;
+    low.QuadPart = 0;
+    high.QuadPart = (1LL << 36) - 1;
+    skip.QuadPart = 0;
+    for (SIZE_T size = EPI_WDDM_VIDMEM_MAX; size >= EPI_WDDM_VIDMEM_MIN; size /= 2)
+    {
+        PUCHAR mem = static_cast<PUCHAR>(MmAllocateContiguousMemorySpecifyCache(size, low, high, skip, MmCached));
+        if (mem != NULL)
+        {
+            RtlZeroMemory(mem, size);
+            *ppVidMem = mem;
+            *pPa = MmGetPhysicalAddress(mem);
+            *pSize = size;
+            return STATUS_SUCCESS;
+        }
+    }
+    return STATUS_INSUFFICIENT_RESOURCES;
+}
+
+VOID EpiWddmFreeVidMem(_Inout_ PUCHAR* ppVidMem, _Inout_ SIZE_T* pSize)
+{
+    if (*ppVidMem == NULL) { return; }
+    // Never free VidMem while a GPU session may still reference its SMMU boot-root mapping (KeepCx quarantine).
+    if (EpiGpuSessionQuiesced())
+    {
+        MmFreeContiguousMemorySpecifyCache(*ppVidMem, *pSize, MmCached);
+    }
+    *ppVidMem = NULL;
+    *pSize = 0;
+}
+
+NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW,
+                      _In_opt_ PUCHAR PreVidMem, PHYSICAL_ADDRESS PreVidMemPa, SIZE_T PreVidMemSize)
 {
     *ppW = NULL;
     EPI_WDDM* W = static_cast<EPI_WDDM*>(ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(EPI_WDDM), EPI_WDDM_TAG));
@@ -13,6 +50,8 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW)
     W->Pdo = Bdd->EpiPdo();
     W->Vsync = Bdd->EpiVsyncMut();
     W->T.Version = 19;
+    W->W4a.Version = 1;
+    W->W4a.Bytes = sizeof(W->W4a);
     W->T.Mode = g_EpiWddmMode;
     W->Profile = g_EpiWddmProfile;
     W->WddmVersion = EpiWddmVersionFor(W->Profile);
@@ -46,24 +85,24 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW)
         }
     }
 
-    PHYSICAL_ADDRESS low, high, skip;
-    low.QuadPart = 0;
-    high.QuadPart = -1;
-    skip.QuadPart = 0;
-    for (SIZE_T size = EPI_WDDM_VIDMEM_MAX; size >= EPI_WDDM_VIDMEM_MIN; size /= 2)
+    BOOLEAN ownsVidMem = FALSE;
+    if (PreVidMem != NULL && PreVidMemSize != 0)
     {
-        W->VidMem = static_cast<PUCHAR>(MmAllocateContiguousMemorySpecifyCache(size, low, high, skip, MmCached));
-        if (W->VidMem != NULL) { W->VidMemSize = size; break; }
+        W->VidMem = PreVidMem;
+        W->VidMemPa = PreVidMemPa;
+        W->VidMemSize = PreVidMemSize;
     }
-    if (W->VidMem == NULL)
+    else
     {
-        for (ULONG i = 0; i < EPI_PT_LEVELS; ++i) { ExFreePoolWithTag(W->PtCache[i].Mdl, EPI_WDDM_TAG); }
-        for (ULONG i = 0; i < RTL_NUMBER_OF(W->MapMdl); ++i) { ExFreePoolWithTag(W->MapMdl[i], EPI_WDDM_TAG); }
-        ExFreePoolWithTag(W, EPI_WDDM_TAG);
-        return STATUS_INSUFFICIENT_RESOURCES;
+        if (!NT_SUCCESS(EpiWddmAllocVidMem(&W->VidMem, &W->VidMemPa, &W->VidMemSize)))
+        {
+            for (ULONG i = 0; i < EPI_PT_LEVELS; ++i) { ExFreePoolWithTag(W->PtCache[i].Mdl, EPI_WDDM_TAG); }
+            for (ULONG i = 0; i < RTL_NUMBER_OF(W->MapMdl); ++i) { ExFreePoolWithTag(W->MapMdl[i], EPI_WDDM_TAG); }
+            ExFreePoolWithTag(W, EPI_WDDM_TAG);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        ownsVidMem = TRUE;
     }
-    RtlZeroMemory(W->VidMem, W->VidMemSize);
-    W->VidMemPa = MmGetPhysicalAddress(W->VidMem);
     W->ZeroPagePa = (ULONGLONG)MmGetPhysicalAddress(W->ZeroPage).QuadPart;   // ExAllocatePool2 zeroed it
     EpiW2Cache(W->ZeroPage,PAGE_SIZE,FALSE);
     W->T.ZeroPagePaLow = (ULONG)W->ZeroPagePa;
@@ -119,7 +158,12 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW)
     }
     if (!NT_SUCCESS(st))
     {
-        MmFreeContiguousMemorySpecifyCache(W->VidMem, W->VidMemSize, MmCached);
+        if (ownsVidMem && W->VidMem != NULL)
+        {
+            MmFreeContiguousMemorySpecifyCache(W->VidMem, W->VidMemSize, MmCached);
+            W->VidMem = NULL;
+            W->VidMemSize = 0;
+        }
         for (ULONG i = 0; i < EPI_PT_LEVELS; ++i) { ExFreePoolWithTag(W->PtCache[i].Mdl, EPI_WDDM_TAG); }
         for (ULONG i = 0; i < RTL_NUMBER_OF(W->MapMdl); ++i) { ExFreePoolWithTag(W->MapMdl[i], EPI_WDDM_TAG); }
         ExFreePoolWithTag(W, EPI_WDDM_TAG);
@@ -151,7 +195,7 @@ VOID EpiWddmStop(_Inout_ EPI_WDDM** ppW)
     EpiPtCacheFlush(W);
     EpiWddmWriteTrace(W);
     *ppW = NULL;
-    MmFreeContiguousMemorySpecifyCache(W->VidMem, W->VidMemSize, MmCached);
+    EpiWddmFreeVidMem(&W->VidMem, &W->VidMemSize);
     for (ULONG i = 0; i < EPI_PT_LEVELS; ++i) { ExFreePoolWithTag(W->PtCache[i].Mdl, EPI_WDDM_TAG); }
     for (ULONG i = 0; i < RTL_NUMBER_OF(W->MapMdl); ++i) { ExFreePoolWithTag(W->MapMdl[i], EPI_WDDM_TAG); }
     ExFreePoolWithTag(W, EPI_WDDM_TAG);
