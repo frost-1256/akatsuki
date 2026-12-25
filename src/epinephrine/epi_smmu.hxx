@@ -63,6 +63,21 @@ NTSTATUS EpiSmmuDisable(EPI_SMMU* Context);
 // All outputs required. STATUS_NOT_FOUND if no mismatch; outputs unchanged on failure.
 NTSTATUS EpiSmmuQueryLastError(EPI_SMMU* Context, ULONG* Step, ULONG* Offset, ULONG* Value, ULONG* Readback);
 
+struct EPI_SMMU_ID_SNAPSHOT {
+    ULONG Version;      // 1
+    ULONG Bytes;        // 32
+    ULONG Idr0;         // 0x20, expected 0x4C017E06
+    ULONG Idr1;         // 0x24, expected 0x30000007
+    ULONG Idr2;         // 0x28, expected 0x5511
+    ULONG Idr7;         // 0x3C, expected 0x24
+    ULONG Scr0;         // 0x00, expected 0x002C0406
+    ULONG MismatchMask; // bit0=IDR0, bit1=IDR1, bit2=IDR2, bit3=IDR7, bit4=sCR0
+};
+static_assert(sizeof(EPI_SMMU_ID_SNAPSHOT)==32,"SMMU ID snapshot diagnostic ABI");
+// Software-only copy of the last Enable pre-check register reads (IDR0/1/2/7, sCR0).
+// Retained after failed Enable (including STATUS_NOT_SUPPORTED). STATUS_NOT_FOUND before Enable reads them.
+NTSTATUS EpiSmmuQueryIdSnapshot(EPI_SMMU* Context, EPI_SMMU_ID_SNAPSHOT* Snapshot);
+
 // Read CBAR0 only; requires the live register mapping and powered CX/branches. Does not write or clear state.
 NTSTATUS EpiSmmuQueryCbar(EPI_SMMU* Context, ULONG* Value);
 

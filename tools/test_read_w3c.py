@@ -1,7 +1,7 @@
 """Host regression tests for continuous W-3c telemetry."""
 import struct
 import unittest
-from read_w3c import decode_history, decode_session
+from read_w3c import decode_history, decode_session, decode_smmu_id
 
 
 class HistoryTest(unittest.TestCase):
@@ -22,6 +22,18 @@ class HistoryTest(unittest.TestCase):
                 decode_history(data)
         with self.assertRaises(ValueError):
             decode_session(bytes(371))
+
+    def test_smmu_id(self):
+        good = struct.pack("<8I", 1, 32, 0x4C017E06, 0x30000007, 0x5511, 0x24, 0x002C0406, 0)
+        res = decode_smmu_id(good)
+        self.assertEqual(res["mismatches"], [])
+        self.assertEqual(res["scr0"], "0x002C0406")
+        bad = struct.pack("<8I", 1, 32, 0x4C017E06, 0x30000007, 0x5511, 0x24, 0x002C0407, 0x10)
+        res_bad = decode_smmu_id(bad)
+        self.assertEqual(res_bad["mismatches"], ["sCR0"])
+        self.assertEqual(res_bad["mismatch_mask"], "0x10")
+        with self.assertRaises(ValueError):
+            decode_smmu_id(bytes(31))
 
 
 if __name__ == "__main__":

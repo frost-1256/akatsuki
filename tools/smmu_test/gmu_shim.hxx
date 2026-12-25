@@ -1276,9 +1276,16 @@ inline NTSTATUS GmuDword(HANDLE,const wchar_t* name,ULONG v) {
 }
 static std::vector<std::vector<UCHAR>> zapQuerySnapshots;
 static std::vector<std::vector<UCHAR>> w2FaultSnapshots;
+static std::vector<UCHAR> smmuIdSnapshotSaved;
 static ULONG failW2FaultSaveAt=0xFFFFFFFF;
 static ULONG failZapQuerySave=0xFFFFFFFF;
 inline NTSTATUS EpiSetValue(HANDLE,const wchar_t* name,ULONG,const void* value,ULONG size) {
+    if(std::wcscmp(name,L"GpuSmmuIdSnapshot")==0) {
+        smmuIdSnapshotSaved.clear();
+        if(value && size) {
+            const UCHAR* p=static_cast<const UCHAR*>(value); smmuIdSnapshotSaved.assign(p,p+size);
+        }
+    }
     if(std::wcscmp(name,L"GpuGmuA1Timing")==0 && value && size) {
         assert(size==sizeof(a1TimingSnapshot)); std::memcpy(a1TimingSnapshot,value,size);
     }

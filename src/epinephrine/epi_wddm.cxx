@@ -114,6 +114,20 @@ typedef struct _EPI_RESOURCE
     ULONG Magic;
 } EPI_RESOURCE;
 
+#define EPI_BATCH_PAGES 64UL
+
+struct EPI_BATCH_ITEM
+{
+    ULONGLONG Pa;       // VidMem offset when VidMem==TRUE; page-aligned PA otherwise
+    ULONG     InPage;
+    ULONG     Chunk;
+    ULONG     SysIdx;   // index into batch MDL when VidMem==FALSE
+    BOOLEAN   VidMem;
+    BOOLEAN   Valid;
+    BOOLEAN   First;
+    BOOLEAN   FinalWord;
+};
+
 struct _EPI_WDDM
 {
     BASIC_DISPLAY_DRIVER*    Bdd;
@@ -128,8 +142,16 @@ struct _EPI_WDDM
     PFN_NUMBER       Aperture[EPI_WDDM_APERTURE_PAGES];   // DMA buffers are used by CPU address; GpuMmu PTEs use it
     ULONG            Profile;                             // EPI_WDDM_PROFILE_*
     DXGK_WDDMVERSION WddmVersion;
-    // One-page MDLs to map system memory pages by PFN (worker only): 0 = destination, 1 = source, 2 = page table.
+    // MDLs to map system memory pages by PFN (worker only):
+    // 0 = destination (up to EPI_BATCH_PAGES), 1 = source (up to EPI_BATCH_PAGES), 2 = single page fallback.
     PMDL             MapMdl[3];
+    // Per-level page-table page cache (worker only, flushed at end of each paging submission).
+    struct { PMDL Mdl; ULONGLONG Pa; PUCHAR Va; } PtCache[EPI_PT_LEVELS];
+    struct {
+        PFN_NUMBER     Pfns[2][EPI_BATCH_PAGES];
+        EPI_BATCH_ITEM Dst[EPI_BATCH_PAGES];
+        EPI_BATCH_ITEM Src[EPI_BATCH_PAGES];
+    } Batch;
     EPI_PAGING_STORE PagingStore;
     ULONG PagingAmbiguous, PagingRejected;
     struct { PUCHAR At; EPI_PAGING_REC Header; ULONG Offset; } Built[128];

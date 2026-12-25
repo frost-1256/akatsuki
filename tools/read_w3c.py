@@ -114,6 +114,20 @@ def decode_session(data):
     return dict(zip(names.split(), struct.unpack_from("<22I", data, 140)))
 
 
+def decode_smmu_id(data):
+    """v144 EpiDiag/GpuSmmuIdSnapshot v1 (32 bytes)."""
+    if len(data) != 32 or struct.unpack_from("<II", data) != (1, 32):
+        raise ValueError("expected a 32-byte GpuSmmuIdSnapshot v1 record")
+    idr0, idr1, idr2, idr7, scr0, mask = struct.unpack_from("<6I", data, 8)
+    names = ("IDR0", "IDR1", "IDR2", "IDR7", "sCR0")
+    mismatches = [name for bit, name in enumerate(names) if mask & (1 << bit)]
+    return dict(
+        idr0=f"0x{idr0:08X}", idr1=f"0x{idr1:08X}", idr2=f"0x{idr2:08X}",
+        idr7=f"0x{idr7:08X}", scr0=f"0x{scr0:08X}",
+        mismatch_mask=f"0x{mask:02X}", mismatches=mismatches,
+    )
+
+
 def decode_detail(data, timing):
     if len(data) != 40:
         raise ValueError("expected 40 bytes of v140 detail")
@@ -137,6 +151,7 @@ if __name__ == "__main__":
     group.add_argument("--samples", action="store_true", help="read GpuWddmSamples")
     group.add_argument("--history", action="store_true", help="read GpuWddmHistory")
     group.add_argument("--session", action="store_true", help="read GpuSession")
+    group.add_argument("--smmu-id", action="store_true", help="read GpuSmmuIdSnapshot")
     args = parser.parse_args()
     try:
         reader = decode_fault if args.fault else decode_worker if args.worker else decode
@@ -146,6 +161,8 @@ if __name__ == "__main__":
             reader = decode_history
         if args.session:
             reader = decode_session
+        if args.smmu_id:
+            reader = decode_smmu_id
         data = args.record.read_bytes()
         result = decode_detail(data, args.timing) if args.timing or args.range else reader(data)
         print(json.dumps(result, indent=2))

@@ -43,6 +43,8 @@ struct EPI_SMMU {
     EPI_SMMU_GPU_STREAMS_TRACE Gpu;
     BOOLEAN Wddm;
     ULONG GmuOriginal[RTL_NUMBER_OF(GmuConfigOffsets)], GmuSctlr;
+    EPI_SMMU_ID_SNAPSHOT IdSnapshot;
+    BOOLEAN HasIdSnapshot;
 };
 static_assert(RTL_NUMBER_OF(ConfigOffsets)==EPI_SMMU_DISABLE_WRITE_MAX,"SMMU disable diagnostic capacity");
 static PVOID volatile Owner = NULL;
@@ -446,9 +448,28 @@ NTSTATUS EpiSmmuEnable(EPI_SMMU* C, volatile ULONG* Cc, volatile ULONG* GmuA)
     { C->Cc = NULL; C->Gmu = NULL; InterlockedExchangePointer(&Owner, NULL); return STATUS_INSUFFICIENT_RESOURCES; }
     volatile ULONG* s = C->Regs;
     // Only the observed stage-1-only layout, USFCFG fault policy, no bypass/EXID modes.
-    if (READ_REGISTER_ULONG(s+0x20/4) != 0x4C017E06 || READ_REGISTER_ULONG(s+0x24/4) != 0x30000007 ||
-        READ_REGISTER_ULONG(s+0x28/4) != 0x5511 || READ_REGISTER_ULONG(s+0x3C/4) != 0x24 ||
-        READ_REGISTER_ULONG(s) != 0x002C0406)
+    // Read all five registers before rejecting so diagnostics capture the exact mismatch.
+    const ULONG idr0 = READ_REGISTER_ULONG(s+0x20/4);
+    const ULONG idr1 = READ_REGISTER_ULONG(s+0x24/4);
+    const ULONG idr2 = READ_REGISTER_ULONG(s+0x28/4);
+    const ULONG idr7 = READ_REGISTER_ULONG(s+0x3C/4);
+    const ULONG scr0 = READ_REGISTER_ULONG(s);
+    ULONG mismatch = 0;
+    if (idr0 != 0x4C017E06UL) { mismatch |= 1UL << 0; }
+    if (idr1 != 0x30000007UL) { mismatch |= 1UL << 1; }
+    if (idr2 != 0x5511UL)     { mismatch |= 1UL << 2; }
+    if (idr7 != 0x24UL)       { mismatch |= 1UL << 3; }
+    if (scr0 != 0x002C0406UL) { mismatch |= 1UL << 4; }
+    C->IdSnapshot.Version = 1;
+    C->IdSnapshot.Bytes = sizeof(C->IdSnapshot);
+    C->IdSnapshot.Idr0 = idr0;
+    C->IdSnapshot.Idr1 = idr1;
+    C->IdSnapshot.Idr2 = idr2;
+    C->IdSnapshot.Idr7 = idr7;
+    C->IdSnapshot.Scr0 = scr0;
+    C->IdSnapshot.MismatchMask = mismatch;
+    C->HasIdSnapshot = TRUE;
+    if (mismatch != 0)
     { ReleaseHardware(C); return STATUS_NOT_SUPPORTED; }
     for (ULONG i = 0; i < 6; ++i)
     { if (READ_REGISTER_ULONG(s+(0x800+i*4)/4) & 0x80000000UL) { ReleaseHardware(C); return STATUS_DEVICE_BUSY; } }
@@ -513,6 +534,14 @@ NTSTATUS EpiSmmuEnable(EPI_SMMU* C, volatile ULONG* Cc, volatile ULONG* GmuA)
     if (NT_SUCCESS(st)) { C->Enabled = TRUE; return STATUS_SUCCESS; }
     const NTSTATUS cleanup = EpiSmmuDisable(C);
     return NT_SUCCESS(cleanup) ? st : cleanup;
+}
+NTSTATUS EpiSmmuQueryIdSnapshot(EPI_SMMU* C, EPI_SMMU_ID_SNAPSHOT* Snapshot)
+{
+    PAGED_CODE();
+    if (C == NULL || Snapshot == NULL) { return STATUS_INVALID_PARAMETER; }
+    if (!C->HasIdSnapshot) { return STATUS_NOT_FOUND; }
+    *Snapshot = C->IdSnapshot;
+    return STATUS_SUCCESS;
 }
 NTSTATUS EpiSmmuQueryGlobalFault(EPI_SMMU* C, ULONG* Values)
 {

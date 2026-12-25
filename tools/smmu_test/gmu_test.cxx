@@ -254,6 +254,13 @@ NTSTATUS EpiSmmuQueryGlobalFault(EPI_SMMU* c,ULONG* values) {
     return STATUS_SUCCESS;
 }
 NTSTATUS EpiSmmuQueryLastError(EPI_SMMU*,ULONG*,ULONG*,ULONG*,ULONG*) {return STATUS_NOT_FOUND;}
+static bool testHasSmmuIdSnapshot=false;
+static EPI_SMMU_ID_SNAPSHOT testSmmuIdSnapshot={};
+NTSTATUS EpiSmmuQueryIdSnapshot(EPI_SMMU* c,EPI_SMMU_ID_SNAPSHOT* snap) {
+    if(!c || !snap) return STATUS_INVALID_PARAMETER;
+    if(!testHasSmmuIdSnapshot) return STATUS_NOT_FOUND;
+    *snap=testSmmuIdSnapshot; return STATUS_SUCCESS;
+}
 NTSTATUS EpiSmmuQueryCbar(EPI_SMMU* c,ULONG* value) {
     if(!c || !value) return STATUS_INVALID_PARAMETER;
     if(!c->enabled) return STATUS_INVALID_DEVICE_STATE;
@@ -414,6 +421,7 @@ static void Reset() {
     std::memset(gPages,0,sizeof(gPages)); std::memset(cc,0,sizeof(cc));
     cc[0x106C/4]=0x80000000; cc[0x100C/4]=1; gPages[1][0]=1; gPages[1][0x340/4]=0xC0;
     bootCompletes=true; resetFails=false; smmuEnableFails=false; smmuDisableFails=false;
+    testHasSmmuIdSnapshot=false; testSmmuIdSnapshot={}; smmuIdSnapshotSaved.clear();
     failAfter=-1; diagnostics.clear(); gmuWrites=0; hfiMemory=nullptr; failGmuStep=0xFFFFFFFF;
     failCxHaltClear=false; failRbbmHaltClear=false; gxPageProtection=0;
     GmuSeedGxRegs();
@@ -3609,7 +3617,16 @@ int main(int argc,char** argv) {
         assert((st==EPI_GMU_E_NOMEM || st==EPI_GMU_E_SMMU_MAP) && !keep && allocations.empty());
     }
     Reset(); bootCompletes=false; assert(Run(f,&keep)==EPI_GMU_E_TIMEOUT && !keep && gPages[1][0]==1 && allocations.empty());
-    Reset(); smmuEnableFails=true; assert(Run(f,&keep)==EPI_GMU_E_SMMU_ENABLE && !keep && allocations.empty());
+    Reset(); smmuEnableFails=true;
+    testHasSmmuIdSnapshot=true;
+    testSmmuIdSnapshot={1,32,0x4C017E06,0x30000007,0x5511,0x24,0x002C0407,0x10};
+    assert(Run(f,&keep)==EPI_GMU_E_SMMU_ENABLE && !keep && allocations.empty());
+    assert(smmuIdSnapshotSaved.size()==sizeof(EPI_SMMU_ID_SNAPSHOT));
+    {
+        EPI_SMMU_ID_SNAPSHOT got={};
+        std::memcpy(&got,smmuIdSnapshotSaved.data(),sizeof(got));
+        assert(got.Version==1 && got.Bytes==32 && got.Scr0==0x002C0407 && got.MismatchMask==0x10);
+    }
     Reset(); smmuDisableFails=true; assert(Run(f,&keep)==EPI_GMU_E_TEARDOWN && keep && !allocations.empty());
     ClearQuarantine();
     Reset(); resetFails=true; assert(Run(f,&keep)==EPI_GMU_E_TEARDOWN && keep && g_KeptGmu); ClearQuarantine();

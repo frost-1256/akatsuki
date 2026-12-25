@@ -394,6 +394,7 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
     EpiSetDword(Diag,L"GpuGmuBadIndex",0xFFFFFFFFUL);
     EpiSetValue(Diag,L"GpuGmuSetup",REG_BINARY,NULL,0);
     EpiSetValue(Diag,L"GpuSmmuBadWrite",REG_BINARY,NULL,0);
+    EpiSetValue(Diag,L"GpuSmmuIdSnapshot",REG_BINARY,NULL,0);
     EpiSetValue(Diag,L"GpuSmmuDisableWrites",REG_BINARY,NULL,0);
     EpiSetValue(Diag,L"GpuSmmuCbar",REG_BINARY,NULL,0);
     EpiSetValue(Diag,L"GpuGmuRsccSetup",REG_BINARY,NULL,0);
@@ -610,6 +611,11 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
     }
     smmuAttempted=TRUE;
     st=EpiSmmuEnable(s->Smmu,Cc,static_cast<volatile ULONG*>(s->Maps[1]));
+    {
+        EPI_SMMU_ID_SNAPSHOT idSnap={};
+        if (NT_SUCCESS(EpiSmmuQueryIdSnapshot(s->Smmu,&idSnap)))
+        { EpiSetValue(Diag,L"GpuSmmuIdSnapshot",REG_BINARY,&idSnap,sizeof(idSnap)); }
+    }
     if (!NT_SUCCESS(st))
     {
         // GpuSmmuBadWrite: four little-endian ULONGs {Step, Offset (bytes), Value, Readback}.

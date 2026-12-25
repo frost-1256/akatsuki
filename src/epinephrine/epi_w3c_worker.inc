@@ -65,6 +65,7 @@ VOID EpiW3cClose()
 // Bytes from Va to the end of its page.
 static __forceinline ULONGLONG EpiW3cPageLeft(ULONGLONG Va) { return PAGE_SIZE-(Va&(PAGE_SIZE-1)); }
 
+#ifndef EPI_W3C_BATCH_HELPERS
 // Before the job: every destination page must be mapped writable and every source page mapped; all of them are
 // cleaned so the GPU reads memory that holds the CPU's data, and no dirty line is written back over the GPU's data.
 static BOOLEAN EpiW3cPrepare(EPI_WDDM* W,const EPI_DMA_SUB* S,ULONGLONG Va,ULONGLONG Size,BOOLEAN Dst)
@@ -130,6 +131,7 @@ static BOOLEAN EpiW3cFinish(EPI_WDDM* W,const EPI_DMA_SUB* S,const EPI_W3C_JOB* 
     }
     return ok;
 }
+#endif // !EPI_W3C_BATCH_HELPERS
 
 // Runs the op on the CP. FALSE: not handed to the CP (closed, disabled or not eligible); the caller runs it on the
 // CPU. TRUE: done, either by the CP (verified) or, after a failure or mismatch, redone here on the CPU.

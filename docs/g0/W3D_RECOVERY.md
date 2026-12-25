@@ -147,3 +147,28 @@ v34 一時起動、サインイン前。oem199.inf を退避し oem200.inf（20.
 - 初期負荷は FILL 14 件、COPY 4 件、計 91,152 KiB。全件でページ境界のサンプル検査とブート用ルート復元に成功。GPU 側の最長 17.421 ms、合計 191.235 ms。CPU 再実行 0 件。
 - 初期負荷後も生存確認が進み、約 340 秒時点で 54 件目のフェンス完了を観測。PtEntries は 69,171 から 71,703 に増加した。54 件とも GPU 割り込みで完了。追加の FILL/COPY はなく、19 件目以降の実機処理と継続的な高負荷は未検証。
 - 660.261 秒で上限停止（原因 3、Checks 0x3F）。生存確認 5,926/5,926、リング折り返し 30 回、フェンス逆行 0。表示専用への復帰時の CPU 通知 3 件を含め 57/57 件完了。PtEntries 71,706。ページングエラー、範囲照合失敗、OS リセットは全て 0。デバイス OK、WddmMode 0。
+
+## v144・v145 実機負荷試験（2026-12-25、サインイン後デスクトップ）
+
+サインイン後デスクトップ環境での 19 件目以降の追加 FILL/COPY 負荷試験と、v142 初回の SMMU 初期化失敗（`0xC00000BB`）の切り分けに向けて以下を実装した。
+
+- **SMMU 識別・設定レジスタ記録（v144）**：`EpiSmmuEnable` の書き込み前照合（IDR0 / IDR1 / IDR2 / IDR7 / sCR0）で 5 レジスタ全てを読み取って 32 バイトの `EPI_SMMU_ID_SNAPSHOT`（不一致ビットマスク付き）を保持し、`EpiDiag/GpuSmmuIdSnapshot` へ出力。解析は `python tools/read_w3c.py --smmu-id GpuSmmuIdSnapshot.bin`。
+- **ページング負荷ツール（`epiprobe --stress`）**：[epiprobe.cpp](../../tools/epiprobe/epiprobe.cpp) に `--stress [count] [kib] [rounds] [--nolock] [--delay <ms>]` を追加。VidMem 領域へ CPU 可視アロケーションを作成し、`MakeResident` / `Lock2` / ページ書込照合 / `Evict` で追加の `VIRTUAL_FILL` と `VIRTUAL_TRANSFER` を誘発する。
+- **ページテーブル walk キャッシュと SysMem バッチマップ（v145）**：[paging.inc](../../src/epinephrine/wddm/paging.inc) の 4 KB 単位の `MmMapLockedPagesSpecifyCache` / `MmUnmapLockedPages`（全コア TLB shootdown IPI）を削減するため、階層ごとのページテーブルキャッシュ `PtCache[3]`（`EpiWddmRunPaging` 終了時と停止時に必ず解放）と最大 64 ページ（256 KiB）一括マップを導入。ARM64 Release（`20.0.2.145`）はスタック検査 509 関数・最大 1,888 バイト、IRQ 配置検査、ホスト試験全 7 スイートおよび `test_read_w3c.py` に合格。
+
+### 実測結果（v144 → v145）
+
+v34 一時起動・サインイン済みデスクトップ（`Desktop=True`、`DwmPid` 無傷）、WDDM mode 2、profile 2、Probe 0xBFFFFE80、Probe2 0x7FFFF。生ログは `build/v144/worker` と `build/v145/{worker,stage_a,stage_b}`、直近 18 件の折り返し履歴は [v145-history.csv](v145-history.csv) に保存。
+
+| 段階 | 累計 GPU FILL/COPY | 処理量 KiB | Blit 数 | 割り込みフェンス | W-2b ルート切替 | リング折り返し | エラー / 再実行 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| v144 `worker`（初期） | 18/18（14 / 4） | 91,152 | 1,431 | 54/54 | 49/49 | 17 | 0 / 0 |
+| v145 `worker`（初期） | 18/18（14 / 4） | 91,152 | 1,431 | 55/55 | 49/49 | 17 | 0 / 0 |
+| v145 `stage_a`（`24×2MiB --nolock --delay 25`） | 66/66（38 / 28） | 189,456 | 2,967 | 110/110 | 169/169 | 38 | 0 / 0 |
+| v145 `stage_b`（`32×4MiB×2 --nolock --delay 20`） | **194/194（70 / 124）** | **713,744** | **11,159** | **295/295** | **521/521** | **148** | **0 / 0** |
+
+- **IPI 削減による高速化**：初期 18 件の CPU 側キャッシュ・検査時間 `W3cCacheUs` が v144 の **228,805 µs → v145 の 105,685 µs（54% 短縮）** に改善。CPU-WDDM モードの `40×4MiB` Round 1 も 1,062 ms → 719 ms（32% 短縮）。
+- **SMMU ID 実測**：v144・v145 とも `GpuSmmuIdSnapshot` で `IDR0=0x4C017E06`, `IDR1=0x30000007`, `IDR2=0x00005511`, `IDR7=0x00000024`, `sCR0=0x002C0406`, `mismatch_mask=0x00` を取得。
+- **19 件目以降の連続処理と履歴折り返し**：`stage_b` 時点で累計 **194/194 件（697 MiB）**、PTE 更新 **604,183 エントリ**、提出範囲照合 **295/295 件**、生存確認 **850/850 回**。18 枠リング履歴は 10 周以上折り返し（job #177〜#194、4 MiB COPY 約 8.8 ms、全件 `stage=3`）、ページ境界サンプル検査不一致・再実行・ページングエラー・OS リセットはいずれも 0 件。
+- **ユーザーモード往復データ検証と復帰**：続けて実行した Step C（`epiprobe --stress 8 1024 2 --delay 60`）で **4,096 ページの往復読み戻し一致（`errors=0`）** を確認し、`pnputil /restart-device` による表示専用モード復帰（`Device restarted successfully.`）まで完了。
+- **spacewar 持病の観測**：`D3DKMTLock2` / `Unlock2` を無間隔で連続実行した `40×4MiB×2`（GPU オフの CPU-WDDM モードでも同様に再現）や、表示専用復帰直後の待機中に、WoA 本線からの持病である `CLOCK_WATCHDOG_TIMEOUT`（0x101、プロセッサ間ランデブー凍結）を観測。GPU 側ハードウェア障害ではなく、次起動時はワンショット解除により自動で表示専用モード（`WddmMode=0`、デバイス OK）へ復帰した。

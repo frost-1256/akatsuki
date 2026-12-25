@@ -63,12 +63,27 @@ int main() {
         saved[i]=0x120+i; mmio[ConfigOffsets[i]/4]=saved[i];
     }
     ULONG fsr=0,syn=0; ULONGLONG far=0;
+    EPI_SMMU_ID_SNAPSHOT snap={};
+    assert(EpiSmmuQueryIdSnapshot(nullptr,&snap)==STATUS_INVALID_PARAMETER);
+    assert(EpiSmmuQueryIdSnapshot(c,nullptr)==STATUS_INVALID_PARAMETER);
+    assert(EpiSmmuQueryIdSnapshot(c,&snap)==STATUS_NOT_FOUND);
     // Occupied owner and unexpected global configuration refuse without MMIO writes.
     ULONG before=mmioWrites; mmio[0]|=1;
-    assert(EpiSmmuEnable(c,cc,gmu)==STATUS_NOT_SUPPORTED); assert(mmioWrites==before); mmio[0]&=~1UL;
+    assert(EpiSmmuEnable(c,cc,gmu)==STATUS_NOT_SUPPORTED); assert(mmioWrites==before);
+    assert(EpiSmmuQueryIdSnapshot(c,&snap)==0 && snap.Version==1 && snap.Bytes==32);
+    assert(snap.Idr0==0x4C017E06 && snap.Idr1==0x30000007 && snap.Idr2==0x5511 && snap.Idr7==0x24);
+    assert(snap.Scr0==0x002C0407 && snap.MismatchMask==(1UL<<4));
+    mmio[0]&=~1UL;
+    // Verify each ID register mismatch and multi-register capture without short-circuiting.
+    mmio[0x20/4]=0xDEAD0000; mmio[0x28/4]=0x5512;
+    assert(EpiSmmuEnable(c,cc,gmu)==STATUS_NOT_SUPPORTED); assert(mmioWrites==before);
+    assert(EpiSmmuQueryIdSnapshot(c,&snap)==0 && snap.Idr0==0xDEAD0000 && snap.Idr2==0x5512);
+    assert(snap.Scr0==0x002C0406 && snap.MismatchMask==((1UL<<0)|(1UL<<2)));
+    mmio[0x20/4]=0x4C017E06; mmio[0x28/4]=0x5511;
     mmio[0x804/4]=0x80000006;
     assert(EpiSmmuEnable(c,cc,gmu)==STATUS_DEVICE_BUSY); assert(mmioWrites==before); mmio[0x804/4]=0;
     assert(EpiSmmuEnable(c,cc,gmu)==0);
+    assert(EpiSmmuQueryIdSnapshot(c,&snap)==0 && snap.MismatchMask==0 && snap.Scr0==0x002C0406);
     assert(mmio[0]==0x002C0406 && mmio[0x800/4]==0x84000005);
     assert(mmio[0x10030/4]==0x802020 && mmio[0x10010/4]==0x38011);
     assert(mmio[Cb/4]==0x1127 && !(mmio[Cb/4]&0x40)); // reporting on, IRQ off

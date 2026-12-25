@@ -21,13 +21,26 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW)
     W->T.PreQaiMask = (ULONG)g_EpiPreQaiMask;
     W->T.PreQaiLast = (ULONG)g_EpiPreQaiLast;
     W->T.DdiVersion = EpiWddmDdiVersionFor(W->Profile);
-    const SIZE_T mdlBytes = sizeof(MDL) + sizeof(PFN_NUMBER);
+    const SIZE_T singleMdlBytes = sizeof(MDL) + sizeof(PFN_NUMBER);
+    const SIZE_T batchMdlBytes = sizeof(MDL) + EPI_BATCH_PAGES * sizeof(PFN_NUMBER);
     for (ULONG i = 0; i < RTL_NUMBER_OF(W->MapMdl); ++i)
     {
-        W->MapMdl[i] = static_cast<PMDL>(ExAllocatePool2(POOL_FLAG_NON_PAGED, mdlBytes, EPI_WDDM_TAG));
+        const SIZE_T bytes = (i < 2) ? batchMdlBytes : singleMdlBytes;
+        W->MapMdl[i] = static_cast<PMDL>(ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, EPI_WDDM_TAG));
         if (W->MapMdl[i] == NULL)
         {
             for (ULONG j = 0; j < i; ++j) { ExFreePoolWithTag(W->MapMdl[j], EPI_WDDM_TAG); }
+            ExFreePoolWithTag(W, EPI_WDDM_TAG);
+            return STATUS_NO_MEMORY;
+        }
+    }
+    for (ULONG i = 0; i < EPI_PT_LEVELS; ++i)
+    {
+        W->PtCache[i].Mdl = static_cast<PMDL>(ExAllocatePool2(POOL_FLAG_NON_PAGED, singleMdlBytes, EPI_WDDM_TAG));
+        if (W->PtCache[i].Mdl == NULL)
+        {
+            for (ULONG j = 0; j < i; ++j) { ExFreePoolWithTag(W->PtCache[j].Mdl, EPI_WDDM_TAG); }
+            for (ULONG j = 0; j < RTL_NUMBER_OF(W->MapMdl); ++j) { ExFreePoolWithTag(W->MapMdl[j], EPI_WDDM_TAG); }
             ExFreePoolWithTag(W, EPI_WDDM_TAG);
             return STATUS_NO_MEMORY;
         }
@@ -44,6 +57,7 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW)
     }
     if (W->VidMem == NULL)
     {
+        for (ULONG i = 0; i < EPI_PT_LEVELS; ++i) { ExFreePoolWithTag(W->PtCache[i].Mdl, EPI_WDDM_TAG); }
         for (ULONG i = 0; i < RTL_NUMBER_OF(W->MapMdl); ++i) { ExFreePoolWithTag(W->MapMdl[i], EPI_WDDM_TAG); }
         ExFreePoolWithTag(W, EPI_WDDM_TAG);
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -106,6 +120,7 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW)
     if (!NT_SUCCESS(st))
     {
         MmFreeContiguousMemorySpecifyCache(W->VidMem, W->VidMemSize, MmCached);
+        for (ULONG i = 0; i < EPI_PT_LEVELS; ++i) { ExFreePoolWithTag(W->PtCache[i].Mdl, EPI_WDDM_TAG); }
         for (ULONG i = 0; i < RTL_NUMBER_OF(W->MapMdl); ++i) { ExFreePoolWithTag(W->MapMdl[i], EPI_WDDM_TAG); }
         ExFreePoolWithTag(W, EPI_WDDM_TAG);
         return st;
@@ -133,9 +148,11 @@ VOID EpiWddmStop(_Inout_ EPI_WDDM** ppW)
     KeRemoveQueueDpc(&W->FlipDpc);
     KeFlushQueuedDpcs();
     EpiW3ForgetAfterStop();   // the worker is gone
+    EpiPtCacheFlush(W);
     EpiWddmWriteTrace(W);
     *ppW = NULL;
     MmFreeContiguousMemorySpecifyCache(W->VidMem, W->VidMemSize, MmCached);
+    for (ULONG i = 0; i < EPI_PT_LEVELS; ++i) { ExFreePoolWithTag(W->PtCache[i].Mdl, EPI_WDDM_TAG); }
     for (ULONG i = 0; i < RTL_NUMBER_OF(W->MapMdl); ++i) { ExFreePoolWithTag(W->MapMdl[i], EPI_WDDM_TAG); }
     ExFreePoolWithTag(W, EPI_WDDM_TAG);
 }
