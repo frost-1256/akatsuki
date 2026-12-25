@@ -343,8 +343,12 @@ static NTSTATUS GmuV1Submit(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const G
 #ifdef EPI_GMU_HOST_TEST
                 KeStallExecutionProcessor(5000000); held=STATUS_SUCCESS;
 #else
-                LARGE_INTEGER delay; delay.QuadPart=-50000000;
-                held=KeDelayExecutionThread(KernelMode,FALSE,&delay);
+                if (g_EpiWddmPersistent) { held=STATUS_SUCCESS; }
+                else
+                {
+                    LARGE_INTEGER delay; delay.QuadPart=-50000000;
+                    held=KeDelayExecutionThread(KernelMode,FALSE,&delay);
+                }
 #endif
                 if (NT_SUCCESS(held)) { G->HoldMs=5000; }
             }

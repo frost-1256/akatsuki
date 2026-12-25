@@ -78,6 +78,7 @@ extern BOOLEAN g_EpiSoftVsync;
 #define EPI_WDDM_BOOT_STRIKE_LIMIT 2UL
 extern ULONG g_EpiWddmMode;
 extern BOOLEAN g_EpiWddmPersistent;
+_IRQL_requires_(PASSIVE_LEVEL) VOID EpiFlushWddmBootStrikes(VOID);
 _IRQL_requires_(PASSIVE_LEVEL) VOID EpiClearWddmBootStrikes(VOID);
 // W-1b (section 9.21.74), same key, used only when g_EpiWddmMode != 0. EpiWddmProfile (DWORD, default 2):
 // 0 = WDDM 1.3 caps, 1 = WDDM 2.6 physical addressing, 2 = WDDM 2.6 with GpuMmu emulated on the CPU.

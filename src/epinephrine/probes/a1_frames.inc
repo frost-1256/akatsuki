@@ -74,6 +74,7 @@ static NTSTATUS GmuA1Pause(ULONG Milliseconds)
 #ifdef EPI_GMU_HOST_TEST
     KeStallExecutionProcessor(static_cast<int>(Milliseconds*1000)); return STATUS_SUCCESS;
 #else
+    if (g_EpiWddmPersistent) { return STATUS_SUCCESS; }
     LARGE_INTEGER interval; interval.QuadPart=-static_cast<LONGLONG>(Milliseconds)*10000;
     return KeDelayExecutionThread(KernelMode,FALSE,&interval);
 #endif

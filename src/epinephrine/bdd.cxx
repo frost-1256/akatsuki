@@ -138,6 +138,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
     BOOLEAN w4bFlip = FALSE;
     if (g_EpiWddmMode != 0)
     {
+        if (g_EpiWddmPersistent) { EpiFlushWddmBootStrikes(); }
         // W-4b: MDP VIG0 zero-copy flip. 1 = one-shot (cleared & flushed before hardware touch),
         // 2 = persistent across boots (used with EpiWddmMode=3).
         HANDLE hW4bParams = NULL, hW4bDiag = NULL;

@@ -70,9 +70,11 @@ VOID EpiReadDriverSwitches(_In_ PUNICODE_STRING RegistryPath)
                 }
                 g_EpiWddmMode = 0;
             }
-            else if (canWrite && NT_SUCCESS(EpiSetDword(hKey, L"EpiWddmBootStrikes", strikes + 1)) &&
-                     NT_SUCCESS(ZwFlushKey(hKey)))
+            else if (canWrite && NT_SUCCESS(EpiSetDword(hKey, L"EpiWddmBootStrikes", strikes + 1)))
             {
+                // At early boot ZwFlushKey can fail before the system volume is writable; flush best-effort here
+                // and flush again in StartDevice (EpiFlushWddmBootStrikes) before any GPU/WDDM hardware touch.
+                (void)ZwFlushKey(hKey);
                 g_EpiWddmMode = 2;
                 g_EpiWddmPersistent = TRUE;
             }
@@ -94,6 +96,20 @@ VOID EpiReadDriverSwitches(_In_ PUNICODE_STRING RegistryPath)
     if (g_EpiWddmMode != 0)
     {
         g_EpiSoftVsync = TRUE;   // a full driver must report VSync (and the modes then carry real frequencies)
+    }
+}
+
+VOID EpiFlushWddmBootStrikes(VOID)
+{
+    PAGED_CODE();
+    UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\Epinephrine");
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    HANDLE hKey = NULL;
+    if (NT_SUCCESS(ZwOpenKey(&hKey, KEY_SET_VALUE, &oa)))
+    {
+        (void)ZwFlushKey(hKey);
+        ZwClose(hKey);
     }
 }
 
