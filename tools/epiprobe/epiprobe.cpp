@@ -877,9 +877,162 @@ static void KmtList(void)
     }
 }
 
+static UINT EpiPackBgra(const FLOAT c[4])
+{
+    auto u8 = [](FLOAT f) -> UINT {
+        f = f < 0.f ? 0.f : (f > 1.f ? 1.f : f);
+        return static_cast<UINT>(f * 255.f + 0.5f);
+    };
+    return u8(c[2]) | (u8(c[1]) << 8) | (u8(c[0]) << 16) | (u8(c[3]) << 24);
+}
+
+// W-5b end-to-end Direct3D 11 GPU test: ClearRenderTargetView + CopySubresourceRegion + CopyResource + Map readback.
+static int EpiRunD3d11GpuTest(UINT RoundsArg)
+{
+    const UINT rounds = (RoundsArg && RoundsArg <= 64u) ? RoundsArg : 8u;
+    IDXGIFactory1* fac = NULL;
+    HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&fac));
+    if (FAILED(hr) || fac == NULL) { printf("d3d11-gpu FAIL CreateDXGIFactory1 0x%08lX\n", (unsigned long)hr); return 1; }
+
+    IDXGIAdapter1* target = NULL;
+    IDXGIAdapter1* ad = NULL;
+    for (UINT i = 0; fac->EnumAdapters1(i, &ad) != DXGI_ERROR_NOT_FOUND; ++i)
+    {
+        DXGI_ADAPTER_DESC1 d = {};
+        ad->GetDesc1(&d);
+        if (target == NULL && d.VendorId != 0x1414)
+        {
+            printf("d3d11-gpu adapter: %ls ven=%04X dev=%04X vid=%zu MiB\n", d.Description, d.VendorId, d.DeviceId,
+                   d.DedicatedVideoMemory / (1024u * 1024u));
+            target = ad;
+            target->AddRef();
+        }
+        ad->Release();
+    }
+    fac->Release();
+    if (target == NULL) { printf("d3d11-gpu FAIL Epinephrine DXGI adapter not found\n"); return 2; }
+
+    const D3D_FEATURE_LEVEL fl[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1,
+                                     D3D_FEATURE_LEVEL_10_0 };
+    ID3D11Device* dev = NULL;
+    ID3D11DeviceContext* ctx = NULL;
+    D3D_FEATURE_LEVEL got = (D3D_FEATURE_LEVEL)0;
+    hr = D3D11CreateDevice(target, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, fl, ARRAYSIZE(fl), D3D11_SDK_VERSION,
+                           &dev, &got, &ctx);
+    target->Release();
+    if (FAILED(hr) || dev == NULL || ctx == NULL)
+    {
+        printf("d3d11-gpu FAIL D3D11CreateDevice 0x%08lX\n", (unsigned long)hr);
+        return 3;
+    }
+    printf("d3d11-gpu device created: feature_level=0x%X rounds=%u\n", (unsigned)got, rounds);
+
+    const UINT W = 256u, H = 256u;
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = W;
+    td.Height = H;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    ID3D11Texture2D* rtA = NULL;
+    ID3D11Texture2D* rtB = NULL;
+    ID3D11Texture2D* stg = NULL;
+    ID3D11RenderTargetView* rtvA = NULL;
+    ID3D11RenderTargetView* rtvB = NULL;
+    int exitCode = 0;
+
+    if (FAILED(hr = dev->CreateTexture2D(&td, NULL, &rtA))) { printf("d3d11-gpu FAIL CreateTex rtA 0x%08lX\n", (unsigned long)hr); exitCode = 4; }
+    if (exitCode == 0 && FAILED(hr = dev->CreateTexture2D(&td, NULL, &rtB))) { printf("d3d11-gpu FAIL CreateTex rtB 0x%08lX\n", (unsigned long)hr); exitCode = 5; }
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (exitCode == 0 && FAILED(hr = dev->CreateTexture2D(&td, NULL, &stg))) { printf("d3d11-gpu FAIL CreateTex stg 0x%08lX\n", (unsigned long)hr); exitCode = 6; }
+    if (exitCode == 0 && FAILED(hr = dev->CreateRenderTargetView(rtA, NULL, &rtvA))) { printf("d3d11-gpu FAIL CreateRTV A 0x%08lX\n", (unsigned long)hr); exitCode = 7; }
+    if (exitCode == 0 && FAILED(hr = dev->CreateRenderTargetView(rtB, NULL, &rtvB))) { printf("d3d11-gpu FAIL CreateRTV B 0x%08lX\n", (unsigned long)hr); exitCode = 8; }
+
+    const ULONGLONG t0 = GetTickCount64();
+    UINT64 totalPixels = 0, errors = 0;
+    const UINT rx0 = 32u, ry0 = 48u, rw = 128u, rh = 96u;
+    const D3D11_BOX srcBox = { 16u, 24u, 0u, 16u + rw, 24u + rh, 1u };
+
+    for (UINT r = 0; exitCode == 0 && r < rounds; ++r)
+    {
+        const FLOAT colA[4] = { ((r * 37u + 40u) & 0xFFu) / 255.f, ((r * 73u + 90u) & 0xFFu) / 255.f,
+                                ((r * 113u + 150u) & 0xFFu) / 255.f, 1.0f };
+        const FLOAT colB[4] = { ((r * 29u + 180u) & 0xFFu) / 255.f, ((r * 53u + 20u) & 0xFFu) / 255.f,
+                                ((r * 89u + 60u) & 0xFFu) / 255.f, 1.0f };
+        const UINT wantA = EpiPackBgra(colA);
+        const UINT wantB = EpiPackBgra(colB);
+
+        ctx->ClearRenderTargetView(rtvA, colA);
+        ctx->ClearRenderTargetView(rtvB, colB);
+        ctx->CopySubresourceRegion(rtB, 0, rx0, ry0, 0, rtA, 0, &srcBox);
+        ctx->CopyResource(stg, rtB);
+        ctx->Flush();
+
+        D3D11_MAPPED_SUBRESOURCE m = {};
+        hr = ctx->Map(stg, 0, D3D11_MAP_READ, 0, &m);
+        if (FAILED(hr) || m.pData == NULL)
+        {
+            printf("d3d11-gpu FAIL Map r=%u 0x%08lX\n", r, (unsigned long)hr);
+            exitCode = 9;
+            break;
+        }
+        UINT roundErr = 0;
+        const BYTE* base = static_cast<const BYTE*>(m.pData);
+        for (UINT y = 0; y < H; ++y)
+        {
+            const UINT* row = reinterpret_cast<const UINT*>(base + (SIZE_T)y * m.RowPitch);
+            for (UINT x = 0; x < W; ++x)
+            {
+                const BOOL inside = (x >= rx0 && x < rx0 + rw && y >= ry0 && y < ry0 + rh) ? TRUE : FALSE;
+                const UINT want = inside ? wantA : wantB;
+                const UINT gotPx = row[x];
+                if (gotPx != want)
+                {
+                    if (roundErr < 4)
+                    {
+                        printf("d3d11-gpu MISMATCH r=%u (%u,%u) inside=%d got=0x%08X want=0x%08X\n",
+                               r, x, y, inside ? 1 : 0, gotPx, want);
+                    }
+                    ++roundErr;
+                    ++errors;
+                }
+                ++totalPixels;
+            }
+        }
+        ctx->Unmap(stg, 0);
+        printf("d3d11-gpu round %u/%u: wantA=0x%08X wantB=0x%08X err=%u elapsed=%llu ms\n",
+               r + 1u, rounds, wantA, wantB, roundErr, (unsigned long long)(GetTickCount64() - t0));
+    }
+
+    if (rtvB) { rtvB->Release(); }
+    if (rtvA) { rtvA->Release(); }
+    if (stg)  { stg->Release(); }
+    if (rtB)  { rtB->Release(); }
+    if (rtA)  { rtA->Release(); }
+    ctx->Release();
+    dev->Release();
+
+    if (exitCode == 0 && errors != 0) { exitCode = 20; }
+    printf("d3d11-gpu %s: rounds=%u pixels=%llu errors=%llu elapsed=%llu ms\n",
+           exitCode == 0 ? "PASS" : "FAIL", rounds, (unsigned long long)totalPixels,
+           (unsigned long long)errors, (unsigned long long)(GetTickCount64() - t0));
+    return exitCode;
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc >= 2 && wcscmp(argv[1], L"--d3d11-gpu") == 0)
+    {
+        const UINT r = (argc >= 3) ? (UINT)wcstoul(argv[2], NULL, 0) : 8u;
+        return EpiRunD3d11GpuTest(r);
+    }
     if (argc >= 2 && wcscmp(argv[1], L"--pm4") == 0)
     {
         const UINT r = (argc >= 3) ? (UINT)wcstoul(argv[2], NULL, 0) : 4u;

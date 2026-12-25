@@ -46,6 +46,10 @@ cl /nologo /EHsc /W4 /WX /std:c++17 /I"%~dp0." /Fo"%OUT%\\" /Fe"%OUT%\w5_test.ex
 if not "%errorlevel%"=="0" exit /b 1
 "%OUT%\w5_test.exe"
 if not "%errorlevel%"=="0" exit /b 1
+cl /nologo /EHsc /W4 /WX /std:c++17 /I"%~dp0." /Fo"%OUT%\\" /Fe"%OUT%\umd_pm4_test.exe" "%~dp0umd_pm4_test.cxx"
+if not "%errorlevel%"=="0" exit /b 1
+"%OUT%\umd_pm4_test.exe"
+if not "%errorlevel%"=="0" exit /b 1
 cl /nologo /EHsc /W4 /WX /std:c++17 /I"%~dp0." /Fo"%OUT%\\" /Fe"%OUT%\paging_test.exe" "%~dp0paging_test.cxx"
 if not "%errorlevel%"=="0" exit /b 1
 "%OUT%\paging_test.exe"

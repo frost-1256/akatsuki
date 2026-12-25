@@ -250,3 +250,25 @@ v34 一時起動・サインイン済みデスクトップ（`Desktop=True`、`D
 | ワーカー統計（`WddmRenderGpu`） | `jobs=16`, `good=16`, `failed=0`, `skipped=0`, `map_fail=0`, `disabled=0` |
 | GPU セッション終了（`GpuSession`） | `state=2`, `cause=1`, `reason=0`, `checks=0x3F`, `keep_cx=0`, `beats=115/115` |
 | 表示専用復帰（`w5a_stop`） | `WddmMode=0`, `GpuGmuStatus=0`, `GpuGmuNtStatus=0`, `POST_STOP_PNP=OK` |
+
+## v151（W-5b）実機試験（2026-12-25、Direct3D 11 UMD GPU 実行）
+
+### 実装概要
+
+- **UMD PM4 ビルダー**：[epi_umd_pm4.hxx](../../src/epinephrine/umd/epi_umd_pm4.hxx) を新設し、W-5a 実機確認済みの A6xx 2D-blit（R32_UINT 1D スキャンライン）PM4 パケット生成を独立ヘッダ化。[umd_pm4_test.cxx](../../tools/smmu_test/umd_pm4_test.cxx) を追加し、ホスト C++ テスト全 11 スイート・Python テスト 7 件すべて PASS。
+- **WDDM 2.0 UMD GPU 化**：[epiumd.cpp](../../src/epinephrine/umd/epiumd.cpp)・[epiumd_dev20.inc](../../src/epinephrine/umd/epiumd_dev20.inc) に `umd.cfg` の `GpuRender=1` オプトインを追加。`CreateDevice` 時に 64 KiB PM4 コマンドバッファ・モニタードフェンス・GPU VA マップを初期化し、RenderTarget / SRV / Staging リソースへ GPU VA を割り当てて、`ClearRenderTargetView` / `ResourceCopy` / `ResourceCopyRegion` をバッチ化した PM4 IB1 として `pfnSubmitCommandCb` で投入、`Map` / `Present` / `UpdateSubresourceUP` / `DestroyResource` 時にモニタードフェンスで同期する。
+- **Direct3D 11 実機検証コマンド（`epiprobe --d3d11-gpu`）**：[epiprobe.cpp](../../tools/epiprobe/epiprobe.cpp) に標準 `D3D11CreateDevice` 経由で `ClearRenderTargetView` ×2 ＋ `CopySubresourceRegion`（128×96 部分矩形）＋ `CopyResource` ＋ `Map` 読み戻しを全数照合するモードを追加。ARM64 Release（`20.0.2.151`）はスタック検査 540 関数・最大 1,920 バイト、IRQ 配置検査 PASS。
+
+### 実測結果（v151、8 コア全開・サインイン済みデスクトップ）
+
+条件：`test/v34b-akat-irm-fix` UEFI 一時起動、`LogicalProcessors=8`、WDDM mode 2、profile 2、Probe `0xBFFFFE80`、Probe2 `0x87FFFF`、`umd.cfg` `Versions=3`, `GpuRender=1`。ログは `build/v151/{w5b_live,w5b_stop}` に保存。
+
+| 項目 | 実測値 |
+|---|---:|
+| Direct3D 11 デバイス作成 | `Epinephrine Display (Akatsuki)`、`Feature Level 11_1 (0xB100)`、128 MiB |
+| 読み戻し検証（`epiprobe --d3d11-gpu 8`） | **524,288 / 524,288 ピクセル一致・エラー 0**（`D3D11_GPU_EXIT=0`） |
+| UMD 統計（`umd.log`） | `GpuRender READY (cmdVa=0x11000)` / **`submits=8, clears=16, copies=16`** |
+| KMD / Adreno 642L 実行（`GpuWddmRender`） | **8 / 8 IB1 成功**・計 **37,376 PM4 DWORD**（4,672 DW/フレーム） |
+| GPU 実行時間（1 D3D11 フレームあたり） | **平均 514 µs**（最大 **529 µs**、合計 4,115 µs） |
+| 保護違反 / CP HW フォールト / IB 残数 / PagingError | **`0x00000000` / `0x00000000` / `0` / 0 件** |
+| 表示専用復帰（`w5b_stop`） | `WddmMode=0`, `GpuSession state=2`, `checks=0x3F`, `beats=238/238`, `POST_STOP_PNP=OK` |
