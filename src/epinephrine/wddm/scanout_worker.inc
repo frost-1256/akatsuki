@@ -123,6 +123,8 @@ static VOID EpiWddmWriteTrace(_Inout_ EPI_WDDM* W)
     EpiSetValue(hDiag, L"WddmScanoutGpu", REG_BINARY, &w4aCopy, sizeof(w4aCopy));
     const EPI_W4B_TRACE w4bCopy = W->W4b.Trace;
     EpiSetValue(hDiag, L"WddmFlipMdp", REG_BINARY, &w4bCopy, sizeof(w4bCopy));
+    const EPI_W5_WORKER_TRACE w5Copy = W->W5;
+    EpiSetValue(hDiag, L"WddmRenderGpu", REG_BINARY, &w5Copy, sizeof(w5Copy));
     EpiSetValue(hDiag, L"WddmTrace", REG_BINARY, &copy, sizeof(copy));
     ZwFlushKey(hDiag);   // section 9.21.93: keep it across a forced reboot
     ZwClose(hDiag);

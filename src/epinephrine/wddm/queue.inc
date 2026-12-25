@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
 // Portions Copyright (c) Microsoft Corporation. See ../LICENSE-ROS-MIT.txt and ../epi_wddm.cxx.
 // Included by ../epi_wddm.cxx in declaration order.
+// W-5a: user-mode PM4 IB1 mailbox and worker dispatch.
+#include "../epi_w5_worker.inc"
+
 static VOID EpiWddmExecute(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
 {
     if (S->Paging) { EpiWddmRunPaging(W, S); return; }
-    // W-1a: no render commands exist yet (no UMD); render and present DMA buffers complete without work.
-    if (S->Kind == EPI_DMA_PRESENT) { EPI_COUNT(W, PresentDone); }
-    else { EPI_COUNT(W, RenderDone); }
+    if (S->Kind == EPI_DMA_PRESENT) { EPI_COUNT(W, PresentDone); return; }
+    if (S->DmaVa != 0 && S->End != 0) { (void)EpiW5Execute(W, S); }
+    EPI_COUNT(W, RenderDone);
 }
 
 // Section 9.21.97 W-3b-1: DMA_COMPLETED reported from the ISR (DIRQL; ISR calls are serialized, so one static

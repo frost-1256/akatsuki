@@ -208,6 +208,35 @@ def decode_apps_smmu(data):
     )
 
 
+def decode_render(data):
+    """v149 EpiDiag/GpuWddmRender (GMU_W5_TRACE v1, 96 bytes)."""
+    if len(data) != 96 or struct.unpack_from("<II", data) != (1, 96):
+        raise ValueError("expected a 96-byte GpuWddmRender v1 record")
+    (state, stage, jobs, good, failed, total_dw, max_us, _res0, sum_us,
+     last_status, last_fence, va_lo, va_hi, last_dw,
+     cp_prot, cp_hwf, cp_int, ib_rem, fsr, flt_lo, flt_hi) = struct.unpack_from("<8IQ12I", data, 8)
+    states = {0: "off", 1: "open", 2: "closed"}
+    return dict(
+        state=states.get(state, str(state)),
+        stage=stage, jobs=jobs, good=good, failed=failed,
+        total_dwords=total_dw, max_us=max_us, sum_us=sum_us,
+        avg_us=(sum_us // good) if good else 0,
+        last_status=f"0x{last_status:08X}", last_fence=last_fence,
+        last_ib_va=hex((va_hi << 32) | va_lo), last_ib_dwords=last_dw,
+        cp_protect=f"0x{cp_prot:08X}", cp_hw_fault=f"0x{cp_hwf:08X}",
+        cp_int=f"0x{cp_int:08X}", ib_rem=ib_rem,
+        fsr=f"0x{fsr:08X}", fault_addr=hex((flt_hi << 32) | flt_lo),
+    )
+
+
+def decode_render_worker(data):
+    """v149 EpiDiag/WddmRenderGpu (EPI_W5_WORKER_TRACE v1, 32 bytes)."""
+    if len(data) != 32 or struct.unpack_from("<II", data) != (1, 32):
+        raise ValueError("expected a 32-byte WddmRenderGpu v1 record")
+    jobs, good, failed, skipped, map_fail, disabled = struct.unpack_from("<6I", data, 8)
+    return dict(jobs=jobs, good=good, failed=failed, skipped=skipped, map_fail=map_fail, disabled=disabled)
+
+
 def decode_detail(data, timing):
     if len(data) != 40:
         raise ValueError("expected 40 bytes of v140 detail")
@@ -236,6 +265,8 @@ if __name__ == "__main__":
     group.add_argument("--scanout-worker", action="store_true", help="read WddmScanoutGpu (W-4a worker)")
     group.add_argument("--apps-smmu", action="store_true", help="read AppsSmmuGr0 (W-4b-0)")
     group.add_argument("--mdp-flip", action="store_true", help="read WddmFlipMdp (W-4b)")
+    group.add_argument("--render", action="store_true", help="read GpuWddmRender (W-5a owner)")
+    group.add_argument("--render-worker", action="store_true", help="read WddmRenderGpu (W-5a worker)")
     args = parser.parse_args()
     try:
         reader = decode_fault if args.fault else decode_worker if args.worker else decode
@@ -255,6 +286,10 @@ if __name__ == "__main__":
             reader = decode_apps_smmu
         if args.mdp_flip:
             reader = decode_mdp_flip
+        if args.render:
+            reader = decode_render
+        if args.render_worker:
+            reader = decode_render_worker
         data = args.record.read_bytes()
         result = decode_detail(data, args.timing) if args.timing or args.range else reader(data)
         print(json.dumps(result, indent=2))

@@ -65,6 +65,7 @@
 #include "epi_w3.hxx"
 #include "epi_w3c.hxx"
 #include "epi_w4a.hxx"
+#include "epi_w5.hxx"
 #include "epi_gpu_irq.hxx"
 
 #define EPI_GMU_GPU_BASE        0x03D00000ULL
@@ -205,6 +206,7 @@ struct GMU_TEST {
     GMU_A1_TIMING A1Timing;
     GMU_W3C_WORK W3c;
     GMU_W4A_WORK W4a;
+    GMU_W5_WORK W5;
     GMU_W3B1_TRACE W3Irq;
     EPI_W3_JOB W3Job; // owner copy: mailbox request may disappear in the DPC
     ULONGLONG W3Begin;
@@ -341,7 +343,7 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
                      BOOLEAN GxOn, BOOLEAN GxReg, BOOLEAN ClearHalt, BOOLEAN Secvid, BOOLEAN AddrMode, BOOLEAN Hwcg,
                      BOOLEAN GxCfg, BOOLEAN StageE, BOOLEAN StageF, BOOLEAN G1, const UCHAR* Sqe, ULONG SqeLen,
                      BOOLEAN G2, BOOLEAN G3, BOOLEAN G3b, BOOLEAN G3c, BOOLEAN G4, BOOLEAN G5, BOOLEAN G5b,
-                     BOOLEAN Z1,const UCHAR* Zap,ULONG ZapLen,BOOLEAN S1,BOOLEAN R1,BOOLEAN D1,const ULONG* Disp,BOOLEAN V1,BOOLEAN A1,BOOLEAN T1,BOOLEAN W1,BOOLEAN M1,BOOLEAN Q1,BOOLEAN H1,BOOLEAN B1,BOOLEAN P1,BOOLEAN P2,BOOLEAN W2b,BOOLEAN W3a,BOOLEAN W3b0,BOOLEAN W3b1,BOOLEAN W3b2,BOOLEAN W3cFill,BOOLEAN W3cCopy,BOOLEAN Endpoints,ULONG HandoffAfter,BOOLEAN W4a,ULONGLONG VidMemPa,SIZE_T VidMemSize)
+                     BOOLEAN Z1,const UCHAR* Zap,ULONG ZapLen,BOOLEAN S1,BOOLEAN R1,BOOLEAN D1,const ULONG* Disp,BOOLEAN V1,BOOLEAN A1,BOOLEAN T1,BOOLEAN W1,BOOLEAN M1,BOOLEAN Q1,BOOLEAN H1,BOOLEAN B1,BOOLEAN P1,BOOLEAN P2,BOOLEAN W2b,BOOLEAN W3a,BOOLEAN W3b0,BOOLEAN W3b1,BOOLEAN W3b2,BOOLEAN W3cFill,BOOLEAN W3cCopy,BOOLEAN Endpoints,ULONG HandoffAfter,BOOLEAN W4a,ULONGLONG VidMemPa,SIZE_T VidMemSize,BOOLEAN W5Ib)
 {
     PAGED_CODE();
     if (KeepCx == NULL) { return EPI_GMU_E_PRECOND; }
@@ -349,7 +351,7 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
     if (g_KeptGmu != NULL) { *KeepCx=TRUE; return EPI_GMU_E_TEARDOWN; }
     if (P2 && !P1) { return EPI_GMU_E_PRECOND; }
     if (W2b && !P2) { return EPI_GMU_E_PRECOND; }
-    if ((W3cFill && !W3b2) || (W3cCopy && !W3cFill) || (Endpoints && !W3cCopy) || (HandoffAfter && (!W3cCopy || Endpoints || (HandoffAfter!=8 && HandoffAfter!=18))) || (W4a && (!W3cCopy || HandoffAfter || VidMemPa==0 || VidMemSize==0))) { return EPI_GMU_E_PRECOND; }
+    if ((W3cFill && !W3b2) || (W3cCopy && !W3cFill) || (Endpoints && !W3cCopy) || (HandoffAfter && (!W3cCopy || Endpoints || (HandoffAfter!=8 && HandoffAfter!=18))) || (W4a && (!W3cCopy || HandoffAfter || VidMemPa==0 || VidMemSize==0)) || (W5Ib && (!W3cCopy || HandoffAfter))) { return EPI_GMU_E_PRECOND; }
     if (W3b2 && !W3b1) { return EPI_GMU_E_PRECOND; }
     if (W3b1 && !W3b0) { return EPI_GMU_E_PRECOND; }
     if (W3b0 && !W3a) { return EPI_GMU_E_PRECOND; }
@@ -458,6 +460,7 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
     EpiSetValue(Diag,L"GpuSession",REG_BINARY,NULL,0);
     EpiSetValue(Diag,L"GpuPresent",REG_BINARY,NULL,0);
     EpiSetValue(Diag,L"GpuWddmScanout",REG_BINARY,NULL,0);
+    EpiSetValue(Diag,L"GpuWddmRender",REG_BINARY,NULL,0);
     EpiSetValue(Diag,L"GpuSmmuGpuStreams",REG_BINARY,NULL,0);
     GMU_TEST* s=static_cast<GMU_TEST*>(ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(GMU_TEST),EPI_GMU_TAG));
     if (s==NULL) { ExFreePoolWithTag(p,EPI_GMU_TAG); return EPI_GMU_E_NOMEM; }
@@ -468,6 +471,9 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
     s->W4a.Enabled=W4a;
     s->W4a.Trace.Version=1; s->W4a.Trace.Bytes=sizeof(s->W4a.Trace);
     s->W4a.Trace.LastStatus=STATUS_NOT_FOUND;
+    s->W5.Enabled=W5Ib;
+    s->W5.Trace.Version=1; s->W5.Trace.Bytes=sizeof(s->W5.Trace);
+    s->W5.Trace.LastStatus=STATUS_NOT_FOUND;
     s->W3b2=W3b2; s->Pipe.T.Version=1; s->Pipe.T.Bytes=sizeof(s->Pipe.T);
     s->W3b1=W3b1; s->W3Irq.Version=1; s->W3Irq.Bytes=sizeof(s->W3Irq);
     s->W3b0=W3b0; s->Irq.Version=1; s->Irq.Bytes=sizeof(s->Irq);
@@ -843,6 +849,7 @@ cleanup:
         EpiW3Close();
         GmuW3cDetached(s,Diag);
         GmuW4aDetached(s,Diag);
+        GmuW5Detached(s,Diag);
         p->w3.State=3; GmuW3Diag(Diag,&p->w3,TRUE);
     }
     if (GxCfg && p->gxCfg.CxWritten!=0)

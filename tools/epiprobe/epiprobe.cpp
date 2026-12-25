@@ -67,6 +67,353 @@ static NTSTATUS EpiMakeResidentSync(D3DKMT_HANDLE hDevice, D3DKMT_HANDLE hPaging
     return st;
 }
 
+static NTSTATUS EpiMapGpuVaSync(D3DKMT_HANDLE hDevice, D3DKMT_HANDLE hPagingQueue, D3DKMT_HANDLE hFence,
+                                D3DKMT_HANDLE hAlloc, UINT SizeBytes, BOOL Writable, D3DGPU_VIRTUAL_ADDRESS* pVa)
+{
+    D3DDDI_MAPGPUVIRTUALADDRESS m = {};
+    m.hPagingQueue = hPagingQueue;
+    m.hAllocation = hAlloc;
+    m.SizeInPages = (SizeBytes + 4095u) / 4096u;
+    m.Protection.Write = Writable ? 1u : 0u;
+    NTSTATUS st = D3DKMTMapGpuVirtualAddress(&m);
+    if (st == (NTSTATUS)0x00000103L) // STATUS_PENDING
+    {
+        st = EpiWaitPagingFence(hDevice, hFence, m.PagingFenceValue);
+    }
+    if (st >= 0) { *pVa = m.VirtualAddress; }
+    return st;
+}
+
+static ULONG EpiPm4Odd(ULONG v)
+{
+    v ^= v >> 16; v ^= v >> 8; v ^= v >> 4; v ^= v >> 2; v ^= v >> 1;
+    return (~v) & 1u;
+}
+static void EpiPm4Put(volatile ULONG* buf, UINT* n, UINT cap, ULONG val)
+{
+    if (*n < cap) { buf[*n] = val; }
+    ++(*n);
+}
+static void EpiPm4Reg(volatile ULONG* buf, UINT* n, UINT cap, ULONG reg, ULONG val)
+{
+    EpiPm4Put(buf, n, cap, 0x40000001u | (reg << 8) | (EpiPm4Odd(reg) << 27));
+    EpiPm4Put(buf, n, cap, val);
+}
+static void EpiPm4Pkt7(volatile ULONG* buf, UINT* n, UINT cap, ULONG op, ULONG cnt)
+{
+    EpiPm4Put(buf, n, cap, 0x70000000u | (op << 16) | (EpiPm4Odd(op) << 23) | cnt | (EpiPm4Odd(cnt) << 15));
+}
+
+// Build A6xx 2D-blit linear R32_UINT FILL or COPY PM4 IB1 in user memory (for W-5a).
+static UINT EpiBuildPm4Blit2D(volatile ULONG* ib, UINT cap, BOOL copy, ULONGLONG dstVa, ULONGLONG srcVa,
+                              ULONG bytes, ULONG pattern)
+{
+    UINT n = 0;
+    ULONGLONG dst = dstVa, src = srcVa, left = bytes;
+    while (left != 0)
+    {
+        const ULONG dx = static_cast<ULONG>(dst & 63ULL) / 4u;
+        const ULONG sx = copy ? (static_cast<ULONG>(src & 63ULL) / 4u) : 0u;
+        ULONGLONG count = left / 4ULL;
+        if (count > 0x4000ULL - dx) { count = 0x4000ULL - dx; }
+        if (copy && count > 0x4000ULL - sx) { count = 0x4000ULL - sx; }
+        const ULONG width = static_cast<ULONG>(count);
+        EpiPm4Reg(ib, &n, cap, 0x8E07u, 0x10000000u); // RB_CCU_CNTL sysmem mode
+        EpiPm4Reg(ib, &n, cap, 0x8C01u, 0u);          // RB_2D_ROP_CNTL
+        const ULONG control = (7u << 24) | (15u << 20) | (0x4Bu << 8) | (copy ? 0u : 0x80u);
+        EpiPm4Reg(ib, &n, cap, 0x8C00u, control);     // RB_2D_BLIT_CNTL
+        EpiPm4Reg(ib, &n, cap, 0x8400u, control);     // GRAS_2D_BLIT_CNTL
+        EpiPm4Reg(ib, &n, cap, 0xACC0u, 0xF000u | (0x4Bu << 3) | (2u << 1)); // SP_2D_DST_FORMAT
+        if (copy)
+        {
+            EpiPm4Reg(ib, &n, cap, 0xB4C0u, 0x0050004Bu);
+            EpiPm4Reg(ib, &n, cap, 0xB4C1u, (sx + width) | (1u << 15));
+            EpiPm4Reg(ib, &n, cap, 0xB4C2u, static_cast<ULONG>(src & ~63ULL));
+            EpiPm4Reg(ib, &n, cap, 0xB4C3u, static_cast<ULONG>(src >> 32));
+            EpiPm4Reg(ib, &n, cap, 0xB4C4u, 0u);
+            EpiPm4Reg(ib, &n, cap, 0x8401u, sx << 8);
+            EpiPm4Reg(ib, &n, cap, 0x8402u, (sx + width - 1u) << 8);
+            EpiPm4Reg(ib, &n, cap, 0x8403u, 0u);
+            EpiPm4Reg(ib, &n, cap, 0x8404u, 0u);
+        }
+        else
+        {
+            EpiPm4Reg(ib, &n, cap, 0x8C2Cu, pattern);
+            EpiPm4Reg(ib, &n, cap, 0x8C2Du, 0u);
+            EpiPm4Reg(ib, &n, cap, 0x8C2Eu, 0u);
+            EpiPm4Reg(ib, &n, cap, 0x8C2Fu, 0u);
+        }
+        EpiPm4Reg(ib, &n, cap, 0x8C17u, 0x4Bu);
+        EpiPm4Reg(ib, &n, cap, 0x8C18u, static_cast<ULONG>(dst & ~63ULL));
+        EpiPm4Reg(ib, &n, cap, 0x8C19u, static_cast<ULONG>(dst >> 32));
+        EpiPm4Reg(ib, &n, cap, 0x8C1Au, 0u);
+        EpiPm4Reg(ib, &n, cap, 0x8405u, dx);
+        EpiPm4Reg(ib, &n, cap, 0x8406u, dx + width - 1u);
+        EpiPm4Pkt7(ib, &n, cap, 0x26u, 0u); // CP_WAIT_FOR_IDLE
+        EpiPm4Pkt7(ib, &n, cap, 0x2Cu, 1u); // CP_BLIT SCALE
+        EpiPm4Put(ib, &n, cap, 3u);
+        EpiPm4Pkt7(ib, &n, cap, 0x26u, 0u); // CP_WAIT_FOR_IDLE
+        const ULONG chunkBytes = width * 4u;
+        dst += chunkBytes;
+        if (copy) { src += chunkBytes; }
+        left -= chunkBytes;
+    }
+    return n;
+}
+
+// W-5a user-mode PM4 IB1 test: allocates cmdbuf + dst + src in process GPU VA space, emits A6xx 2D FILL
+// and COPY PM4 directly from user mode, submits via D3DKMTSubmitCommand, waits on monitored fence,
+// and verifies every DWORD written by Adreno 642L.
+static int EpiRunPm4Test(UINT RoundsArg, UINT KibArg)
+{
+    const UINT rounds = (RoundsArg && RoundsArg <= 64u) ? RoundsArg : 4u;
+    UINT kib = (KibArg && KibArg >= 4u && KibArg <= 4096u) ? KibArg : 256u;
+    const UINT bufBytes = (kib * 1024u + 4095u) & ~4095u;
+    const UINT cmdBytes = 65536u;
+
+    D3DKMT_ADAPTERINFO info[16] = {};
+    D3DKMT_ENUMADAPTERS2 e = {};
+    e.NumAdapters = 16;
+    e.pAdapters = info;
+    NTSTATUS st = D3DKMTEnumAdapters2(&e);
+    if (st < 0) { printf("pm4 FAIL EnumAdapters2 0x%08lX\n", (unsigned long)st); return 1; }
+
+    D3DKMT_HANDLE hAdapter = 0;
+    for (UINT i = 0; i < e.NumAdapters; ++i)
+    {
+        EPI_PROBE_ADAPTER_INFO tmp = {};
+        D3DKMT_QUERYADAPTERINFO q = {};
+        q.hAdapter = info[i].hAdapter;
+        q.Type = KMTQAITYPE_UMDRIVERPRIVATE;
+        q.pPrivateDriverData = &tmp;
+        q.PrivateDriverDataSize = sizeof(tmp);
+        if (D3DKMTQueryAdapterInfo(&q) >= 0 && tmp.Magic == c_EpiUmdMagic && hAdapter == 0)
+        {
+            hAdapter = info[i].hAdapter;
+        }
+        else
+        {
+            D3DKMT_CLOSEADAPTER c = { info[i].hAdapter };
+            D3DKMTCloseAdapter(&c);
+        }
+    }
+    if (hAdapter == 0) { printf("pm4 FAIL Epinephrine adapter not found\n"); return 2; }
+
+    D3DKMT_CREATEDEVICE cd = {};
+    cd.hAdapter = hAdapter;
+    st = D3DKMTCreateDevice(&cd);
+    if (st < 0) { printf("pm4 FAIL CreateDevice 0x%08lX\n", (unsigned long)st); return 3; }
+
+    D3DKMT_CREATEPAGINGQUEUE cpq = {};
+    cpq.hDevice = cd.hDevice;
+    cpq.Priority = D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL;
+    st = D3DKMTCreatePagingQueue(&cpq);
+    if (st < 0) { printf("pm4 FAIL CreatePagingQueue 0x%08lX\n", (unsigned long)st); return 4; }
+
+    D3DKMT_CREATECONTEXTVIRTUAL ccv = {};
+    ccv.hDevice = cd.hDevice;
+    ccv.NodeOrdinal = 0;
+    ccv.EngineAffinity = 1;
+    st = D3DKMTCreateContextVirtual(&ccv);
+    if (st < 0) { printf("pm4 FAIL CreateContextVirtual 0x%08lX\n", (unsigned long)st); return 5; }
+
+    D3DKMT_CREATESYNCHRONIZATIONOBJECT2 cso = {};
+    cso.hDevice = cd.hDevice;
+    cso.Info.Type = D3DDDI_MONITORED_FENCE;
+    cso.Info.MonitoredFence.InitialFenceValue = 0;
+    st = D3DKMTCreateSynchronizationObject2(&cso);
+    if (st < 0) { printf("pm4 FAIL CreateSyncObject2 0x%08lX\n", (unsigned long)st); return 6; }
+
+    struct Buf { D3DKMT_HANDLE hAlloc; D3DGPU_VIRTUAL_ADDRESS GpuVa; volatile ULONG* Cpu; UINT Bytes; };
+    Buf bufs[3] = { { 0, 0, NULL, cmdBytes }, { 0, 0, NULL, bufBytes }, { 0, 0, NULL, bufBytes } };
+    const BOOL writable[3] = { FALSE, TRUE, FALSE };
+    int exitCode = 0;
+
+    for (int i = 0; i < 3; ++i)
+    {
+        EPI_PROBE_ALLOC_DESC desc = {};
+        desc.Magic = c_EpiAllocMagic;
+        desc.Flags = c_EpiAllocCpuVis;
+        desc.Width = 1024u;
+        desc.Height = bufs[i].Bytes / 4096u;
+        desc.Pitch = 4096u;
+        desc.Format = D3DDDIFMT_A8R8G8B8;
+        desc.SizeBytes = bufs[i].Bytes;
+
+        D3DDDI_ALLOCATIONINFO2 ai = {};
+        ai.pPrivateDriverData = &desc;
+        ai.PrivateDriverDataSize = sizeof(desc);
+        D3DKMT_CREATEALLOCATION ca = {};
+        ca.hDevice = cd.hDevice;
+        ca.NumAllocations = 1;
+        ca.pAllocationInfo2 = &ai;
+        st = D3DKMTCreateAllocation2(&ca);
+        if (st < 0) { printf("pm4 FAIL CreateAlloc[%d] 0x%08lX\n", i, (unsigned long)st); exitCode = 7; break; }
+        bufs[i].hAlloc = ai.hAllocation;
+
+        st = EpiMakeResidentSync(cd.hDevice, cpq.hPagingQueue, cpq.hSyncObject, bufs[i].hAlloc);
+        if (st < 0) { printf("pm4 FAIL MakeResident[%d] 0x%08lX\n", i, (unsigned long)st); exitCode = 8; break; }
+
+        st = EpiMapGpuVaSync(cd.hDevice, cpq.hPagingQueue, cpq.hSyncObject, bufs[i].hAlloc,
+                             bufs[i].Bytes, writable[i], &bufs[i].GpuVa);
+        if (st < 0 || bufs[i].GpuVa == 0)
+        {
+            printf("pm4 FAIL MapGpuVa[%d] 0x%08lX va=0x%llX\n", i, (unsigned long)st,
+                   (unsigned long long)bufs[i].GpuVa);
+            exitCode = 9;
+            break;
+        }
+
+        D3DKMT_LOCK2 lk = {};
+        lk.hDevice = cd.hDevice;
+        lk.hAllocation = bufs[i].hAlloc;
+        st = D3DKMTLock2(&lk);
+        if (st < 0 || lk.pData == NULL) { printf("pm4 FAIL Lock2[%d] 0x%08lX\n", i, (unsigned long)st); exitCode = 10; break; }
+        bufs[i].Cpu = static_cast<volatile ULONG*>(lk.pData);
+    }
+
+    if (exitCode == 0)
+    {
+        printf("pm4 start: rounds=%u buf=%u KiB cmdVa=0x%llX dstVa=0x%llX srcVa=0x%llX\n",
+               rounds, bufBytes / 1024u, (unsigned long long)bufs[0].GpuVa,
+               (unsigned long long)bufs[1].GpuVa, (unsigned long long)bufs[2].GpuVa);
+    }
+
+    const ULONGLONG t0 = GetTickCount64();
+    UINT64 fenceVal = 0;
+    UINT64 fillDwords = 0, copyDwords = 0, errors = 0;
+    const UINT numDwords = bufBytes / 4u;
+
+    for (UINT r = 0; exitCode == 0 && r < rounds; ++r)
+    {
+        // A. User-mode PM4 2D-blit FILL
+        const ULONG fillPat = 0xCAFE005Au | ((r & 0xFFu) << 8);
+        for (UINT i = 0; i < numDwords; ++i) { bufs[1].Cpu[i] = 0x11111111u ^ r; }
+        const UINT fillIbDw = EpiBuildPm4Blit2D(bufs[0].Cpu, cmdBytes / 4u, FALSE, bufs[1].GpuVa, 0, bufBytes, fillPat);
+        MemoryBarrier();
+
+        D3DKMT_SUBMITCOMMAND sc = {};
+        sc.Commands = bufs[0].GpuVa;
+        sc.CommandLength = fillIbDw * 4u;
+        sc.BroadcastContextCount = 1;
+        sc.BroadcastContext[0] = ccv.hContext;
+        st = D3DKMTSubmitCommand(&sc);
+        if (st < 0) { printf("pm4 FAIL SubmitCommand(FILL) r=%u 0x%08lX\n", r, (unsigned long)st); exitCode = 11; break; }
+
+        ++fenceVal;
+        D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 sig = {};
+        sig.ObjectCount = 1;
+        sig.ObjectHandleArray = &cso.hSyncObject;
+        sig.BroadcastContextCount = 1;
+        sig.BroadcastContextArray = &ccv.hContext;
+        sig.MonitoredFenceValueArray = &fenceVal;
+        st = D3DKMTSignalSynchronizationObjectFromGpu2(&sig);
+        if (st < 0) { printf("pm4 FAIL SignalFromGpu2(FILL) r=%u 0x%08lX\n", r, (unsigned long)st); exitCode = 12; break; }
+
+        st = EpiWaitPagingFence(cd.hDevice, cso.hSyncObject, fenceVal);
+        if (st < 0) { printf("pm4 FAIL WaitFence(FILL) r=%u 0x%08lX\n", r, (unsigned long)st); exitCode = 13; break; }
+        MemoryBarrier();
+
+        UINT roundFillErr = 0;
+        for (UINT i = 0; i < numDwords; ++i)
+        {
+            const ULONG got = bufs[1].Cpu[i];
+            if (got != fillPat)
+            {
+                if (roundFillErr < 4)
+                {
+                    printf("pm4 FILL MISMATCH r=%u idx=%u got=0x%08lX want=0x%08lX\n", r, i, got, fillPat);
+                }
+                ++roundFillErr;
+                ++errors;
+            }
+        }
+        fillDwords += numDwords;
+
+        // B. User-mode PM4 2D-blit COPY
+        for (UINT i = 0; i < numDwords; ++i)
+        {
+            bufs[2].Cpu[i] = 0x5A000000u ^ ((r & 0xFFu) << 16) ^ i;
+            bufs[1].Cpu[i] = 0u;
+        }
+        const UINT copyIbDw = EpiBuildPm4Blit2D(bufs[0].Cpu, cmdBytes / 4u, TRUE, bufs[1].GpuVa, bufs[2].GpuVa, bufBytes, 0);
+        MemoryBarrier();
+
+        sc.CommandLength = copyIbDw * 4u;
+        st = D3DKMTSubmitCommand(&sc);
+        if (st < 0) { printf("pm4 FAIL SubmitCommand(COPY) r=%u 0x%08lX\n", r, (unsigned long)st); exitCode = 14; break; }
+
+        ++fenceVal;
+        st = D3DKMTSignalSynchronizationObjectFromGpu2(&sig);
+        if (st < 0) { printf("pm4 FAIL SignalFromGpu2(COPY) r=%u 0x%08lX\n", r, (unsigned long)st); exitCode = 15; break; }
+
+        st = EpiWaitPagingFence(cd.hDevice, cso.hSyncObject, fenceVal);
+        if (st < 0) { printf("pm4 FAIL WaitFence(COPY) r=%u 0x%08lX\n", r, (unsigned long)st); exitCode = 16; break; }
+        MemoryBarrier();
+
+        UINT roundCopyErr = 0;
+        for (UINT i = 0; i < numDwords; ++i)
+        {
+            const ULONG got = bufs[1].Cpu[i];
+            const ULONG want = 0x5A000000u ^ ((r & 0xFFu) << 16) ^ i;
+            if (got != want)
+            {
+                if (roundCopyErr < 4)
+                {
+                    printf("pm4 COPY MISMATCH r=%u idx=%u got=0x%08lX want=0x%08lX\n", r, i, got, want);
+                }
+                ++roundCopyErr;
+                ++errors;
+            }
+        }
+        copyDwords += numDwords;
+        printf("pm4 round %u/%u: fill_ib=%u dw (err=%u) copy_ib=%u dw (err=%u) elapsed=%llu ms\n",
+               r + 1u, rounds, fillIbDw, roundFillErr, copyIbDw, roundCopyErr,
+               (unsigned long long)(GetTickCount64() - t0));
+    }
+
+    for (int i = 0; i < 3; ++i)
+    {
+        if (bufs[i].Cpu != NULL)
+        {
+            D3DKMT_UNLOCK2 ul = {};
+            ul.hDevice = cd.hDevice;
+            ul.hAllocation = bufs[i].hAlloc;
+            D3DKMTUnlock2(&ul);
+        }
+        if (bufs[i].hAlloc != 0)
+        {
+            D3DKMT_EVICT ev = {};
+            ev.hDevice = cd.hDevice;
+            ev.NumAllocations = 1;
+            ev.AllocationList = &bufs[i].hAlloc;
+            D3DKMTEvict(&ev);
+            D3DKMT_DESTROYALLOCATION2 da = {};
+            da.hDevice = cd.hDevice;
+            da.AllocationCount = 1;
+            da.phAllocationList = &bufs[i].hAlloc;
+            D3DKMTDestroyAllocation2(&da);
+        }
+    }
+    D3DKMT_DESTROYSYNCHRONIZATIONOBJECT dso = { cso.hSyncObject };
+    D3DKMTDestroySynchronizationObject(&dso);
+    D3DKMT_DESTROYCONTEXT dc = { ccv.hContext };
+    D3DKMTDestroyContext(&dc);
+    D3DDDI_DESTROYPAGINGQUEUE dpq = { cpq.hPagingQueue };
+    D3DKMTDestroyPagingQueue(&dpq);
+    D3DKMT_DESTROYDEVICE dd = { cd.hDevice };
+    D3DKMTDestroyDevice(&dd);
+    D3DKMT_CLOSEADAPTER ca = { hAdapter };
+    D3DKMTCloseAdapter(&ca);
+
+    if (exitCode == 0 && errors != 0) { exitCode = 20; }
+    printf("pm4 %s: rounds=%u fill_dwords=%llu copy_dwords=%llu errors=%llu elapsed=%llu ms\n",
+           exitCode == 0 ? "PASS" : "FAIL", rounds, (unsigned long long)fillDwords,
+           (unsigned long long)copyDwords, (unsigned long long)errors,
+           (unsigned long long)(GetTickCount64() - t0));
+    return exitCode;
+}
+
 static UINT EpiPageWord(UINT AllocIndex, UINT PageIndex, UINT Round, UINT Pos)
 {
     UINT v = 0xA5000000u ^ ((AllocIndex & 0xFFu) << 16) ^ (PageIndex & 0xFFFFu) ^ (Pos * 0x10203041u);
@@ -533,6 +880,12 @@ static void KmtList(void)
 int wmain(int argc, wchar_t** argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc >= 2 && wcscmp(argv[1], L"--pm4") == 0)
+    {
+        const UINT r = (argc >= 3) ? (UINT)wcstoul(argv[2], NULL, 0) : 4u;
+        const UINT k = (argc >= 4) ? (UINT)wcstoul(argv[3], NULL, 0) : 256u;
+        return EpiRunPm4Test(r, k);
+    }
     if (argc >= 2 && wcscmp(argv[1], L"--stress") == 0)
     {
         UINT pos[3] = { 0u, 0u, 0u };

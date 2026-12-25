@@ -20,7 +20,7 @@ Akatsuki Ephinephrineって言います、Akatsukiは特に由来無くて、Eph
 
 くそったれ！
 
-## 開発状況（実機 v148）
+## 開発状況（実機 v150）
 
 Nothing Phone (1) の内蔵パネルに Windows の画面を表示し、Adreno でテクスチャ描画や GMEM を使った連続描画を実機検証した。一般の Direct3D アプリ向けの GPU アクセラレーションは開発中。
 
@@ -37,6 +37,7 @@ Nothing Phone (1) の内蔵パネルに Windows の画面を表示し、Adreno �
 - **v144〜v145** で SMMU 初期化前レジスタ診断（`GpuSmmuIdSnapshot`）、`epiprobe --stress`、ページテーブル walk キャッシュ＋64 ページバッチマップ（`W3cCacheUs` 54% 短縮）を追加。サインイン後デスクトップ実機で **FILL 70 件・COPY 124 件の計 194/194 件（713,744 KiB ≒ 697 MiB、11,159 blit、割り込みフェンス 295/295 件、リング折り返し 148 回）** をエラー 0 で連続処理し、ユーザーモード往復データ照合（4,096 ページ、エラー 0）と表示専用復帰まで完走した。[負荷試験の結果](docs/g0/W3D_RECOVERY.md#v144v145-実機負荷試験2026-12-25サインイン後デスクトップ)
 - **v146（W-4a）** で VidMem（`IOVA 0x80000000`, RO）から UEFI フレームバッファ（`0x72000000` / `PA 0xE1000000`）への **GPU 2D-blit 直接スキャンアウト**（`Probe2=0x47FFFF`）を実装。併せて WoA 持病の BugCheck 0x101 の根本原因（Mu-Silicium UEFI KEP IRM スタブの `x20/x21/x22` 破壊による `DAIF.I` リーク）を特定・修正（`test/v34b-akat-irm-fix` `200bed8`）したうえで、**8 コア全開・サインイン後デスクトップ実機**で **W-4a GPU スキャンアウト 38/38 フレーム（6,042 blit ≒ 394 MB、平均 9.43 ms/フレーム、照合不一致 0、CPU フォールバック 0）** と、同時稼働の **W-3c GPU Paging 594/594 件（2,450,448 KiB ≒ 2.34 GiB、38,295 blit、割り込みフェンス 1,109/1,109 件、2,250,778 PTE 更新、リング折り返し 600 回）＋ ユーザーモード `Lock2`（`delay=0`）204,800 ページ（800 MiB）往復照合** をエラー 0・0x101 0 回で完走し、表示専用モードへ正常復帰した。[W-4a 実機試験の結果](docs/g0/W3D_RECOVERY.md#v146-w-4a-実機試験2026-12-258-コア全開gpu-2d-blit-スキャンアウト)
 - **v147〜v148（W-4b）** で MDP `VIG0`（`0x0AE05000`）と Apps SMMU（`0x15000000`）を実機観測し、MDP SID（`0x0900/0x0902/0x0D00/0x0D02`）が `SMR[4]` 経由で **`CB4`（`SCTLR=0xE0`, `M=0` 物理バイパス）** へルーティングされていることを特定。128 MiB 連続 VidMem を 4 GiB 未満（`0xF6B80000`）に優先確保し、`VIG0_SSPP_SRC0_ADDR` + `CTL_0_FLUSH`（`BIT(16)`）で **CPU コピーも GPU blit も不要なハードウェアゼロコピー Flip**（`EpiW4bFlip=1`）を実装した。8 コア全開デスクトップ実機で **16/16 回のゼロコピー Flip（タイムアウト 0、平均 23.55 ms、並列 `Lock2` 32,768 ページ照合エラー 0、表示乱れなし）** と **`0xE1000000` への正常リストア（Apps SMMU `sGFSR=0x00000000`）** を確認した。[W-4b 実機試験の結果](docs/g0/W3D_RECOVERY.md#v147v148-w-4b-実機試験2026-12-25ハードウェア-mdp-vig0-ゼロコピー-flip)
+- **v149〜v150（W-5a）** で標準 WDDM 2.0 `D3DKMTSubmitCommand`（`SubmitCommandVirtual`, `!Paging`）からユーザーモードが構築した **Adreno A6xx PM4 IB1** を、プロセス専用 GpuMmu ページテーブル（`CP_SMMU_TABLE_UPDATE` / ASID2）＋ハードウェア保護モード（`CP_SET_PROTECTED_MODE(1)` → `CP_INDIRECT_BUFFER` → `CP_SET_PROTECTED_MODE(0)`）で実行する KMD レンダーエンジン（`EpiGpuProbe2=0x87FFFF`）を実装。併せて VidMem を `MmWriteCombined`（Segment 2 `CacheCoherent=FALSE`）化して ARM64 CPU と Adreno SMMU 間のキャッシュ不整合を解消した。8 コア全開デスクトップ実機で `epiprobe --pm4 8 256`（ユーザーモード PM4 2D-blit FILL 8 本＋COPY 8 本の計 **16/16 IB1・2,496 PM4 DWORD**）を実行し、**平均 203 µs/IB1（最大 577 µs）・1,048,576 DWORD（4 MiB）全件読み戻し一致（エラー 0）・保護違反 0・フォールト 0** で完走、表示専用モードへ正常復帰した。[W-5a 実機試験の結果](docs/g0/W3D_RECOVERY.md#v149v150-w-5a-実機試験2026-12-25ユーザーモード-pm4-ib1-実行)
 
 ## 開発を再開するには
 

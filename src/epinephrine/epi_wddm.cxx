@@ -45,6 +45,7 @@ typedef struct _EPI_DMA_SUB
     PUCHAR     Buffer;
     ULONG      Size;
     ULONG      Start, End;
+    ULONGLONG  DmaVa;            // W-5a: virtual command buffer GPU VA (SubmitCommandVirtual, !Paging)
     UINT       Fence;
     ULONG      Kind;
     BOOLEAN    Paging;
@@ -192,6 +193,7 @@ struct _EPI_WDDM
     LONG   ScanDoneSeq;
     EPI_W4A_WORKER_TRACE W4a;
     EPI_W4B_STATE W4b;
+    EPI_W5_WORKER_TRACE W5;
     KEVENT ScanLock;             // synchronization event used as a PASSIVE_LEVEL mutex: scanout vs CommitVidPn
     // Diagnostics
     EPI_WDDM_TRACE T;

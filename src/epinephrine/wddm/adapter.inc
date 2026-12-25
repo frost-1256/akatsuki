@@ -10,7 +10,7 @@ static VOID EpiSegmentVidMem4(_In_ const EPI_WDDM* W, _Out_ DXGK_SEGMENTDESCRIPT
     RtlZeroMemory(d, sizeof(*d));
     d->BaseAddress.QuadPart = 0;
     d->Flags.CpuVisible = TRUE;
-    d->Flags.CacheCoherent = TRUE;
+    d->Flags.CacheCoherent = FALSE;
     d->Flags.DirectFlip = TRUE;
     d->CpuTranslatedAddress = W->VidMemPa;
     d->Size = W->VidMemSize;
@@ -129,7 +129,7 @@ NTSTATUS APIENTRY EpiWddmQueryAdapterInfo(IN_CONST_HANDLE hAdapter, IN_CONST_PDX
         RtlZeroMemory(&d[1], sizeof(d[1]));
         d[1].BaseAddress.QuadPart = 0;
         d[1].Flags.CpuVisible = TRUE;
-        d[1].Flags.CacheCoherent = TRUE;
+        d[1].Flags.CacheCoherent = FALSE;
         d[1].Flags.DirectFlip = TRUE;
         d[1].CpuTranslatedAddress = W->VidMemPa;
         d[1].Size = W->VidMemSize;

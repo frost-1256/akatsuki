@@ -42,6 +42,10 @@ cl /nologo /EHsc /W4 /WX /std:c++17 /I"%~dp0." /Fo"%OUT%\\" /Fe"%OUT%\w4b_test.e
 if not "%errorlevel%"=="0" exit /b 1
 "%OUT%\w4b_test.exe"
 if not "%errorlevel%"=="0" exit /b 1
+cl /nologo /EHsc /W4 /WX /std:c++17 /I"%~dp0." /Fo"%OUT%\\" /Fe"%OUT%\w5_test.exe" "%~dp0w5_test.cxx"
+if not "%errorlevel%"=="0" exit /b 1
+"%OUT%\w5_test.exe"
+if not "%errorlevel%"=="0" exit /b 1
 cl /nologo /EHsc /W4 /WX /std:c++17 /I"%~dp0." /Fo"%OUT%\\" /Fe"%OUT%\paging_test.exe" "%~dp0paging_test.cxx"
 if not "%errorlevel%"=="0" exit /b 1
 "%OUT%\paging_test.exe"

@@ -15,6 +15,7 @@
 #include "epi_w3c.hxx"
 #include "epi_w4a.hxx"
 #include "epi_w4b.hxx"
+#include "epi_w5.hxx"
 // Include after BDD.hxx.
 
 // Segments (same layout as ROS): 1 = aperture (DMA and paging buffers), 2 = video memory (physically contiguous

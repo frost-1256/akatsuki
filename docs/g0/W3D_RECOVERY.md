@@ -225,3 +225,28 @@ v34 一時起動・サインイン済みデスクトップ（`Desktop=True`、`D
 | 目視表示確認 | チラつき・表示崩れなし（正常表示） |
 | 終了時リストア（`w4b_stop`） | `state=closed`, **`restores=1 / restore_ok=1`**, `VIG0+0x14=0xE1000000` |
 | Apps SMMU フォールト（`sGFSR`） | **`0x00000000`**（0 件） |
+
+## v149・v150（W-5a）実機試験（2026-12-25、ユーザーモード PM4 IB1 実行）
+
+### 実装と ARM64 キャッシュ整合化
+
+- **KMD ユーザーモード PM4 IB1 実行エンジン（v149）**：[epi_w5.hxx](../../src/epinephrine/epi_w5.hxx)・[epi_w5_worker.inc](../../src/epinephrine/epi_w5_worker.inc)・[epi_w5_owner.inc](../../src/epinephrine/epi_w5_owner.inc) を追加し、`EpiGpuProbe2=0x87FFFF`（`EPI_GMU_PROBE2_W5_IB`）指定時に非ページング `SubmitCommandVirtual` の `DmaBufferVirtualAddress`（最大 64 KiB）を Adreno 642L 上で実行する経路を実装した。
+  - WDDM ワーカー側で IB1 全ページの GpuMmu マップ存在確認と CPU キャッシュクリーンを行ったうえで GPU 所有スレッドへ委譲し、所有スレッドは `CP_SMMU_TABLE_UPDATE`（プロセス L1 ルート / ASID2）→ **`CP_SET_PROTECTED_MODE(1)` → `CP_INDIRECT_BUFFER(IbVa, IbDwords)` → `CP_SET_PROTECTED_MODE(0)`** → `PC_CCU_FLUSH_COLOR_TS` + `CACHE_FLUSH_TS` → ブートルート復帰・照合（`stage=3`）の順に実行する。
+  - `CP_PROTECT_STATUS`（`cp+0x24`）非ゼロ時は即 `STATUS_ACCESS_VIOLATION` で停止し、ワーカー側はフェイルクローズ（`Disabled=1`）となる。診断レコードは `EpiDiag/GpuWddmRender`（96 B）と `WddmRenderGpu`（32 B）、解析は `python tools/read_w3c.py --render` / `--render-worker`。
+- **ユーザーモード検証ツール（`epiprobe --pm4`）**：[epiprobe.cpp](../../tools/epiprobe/epiprobe.cpp) に `--pm4 [rounds] [kib]` を追加。仮想 3D コンテキスト・モニタードフェンスを作成し、`cmdbuf`/`dst`/`src` を `D3DKMTMapGpuVirtualAddress` でプロセス GPU VA へマップしたうえで、ユーザー空間から A6xx 2D-blit `FILL` / `COPY` の PM4 を組んで `D3DKMTSubmitCommand` で投入し、全 DWORD を読み戻し照合する。
+- **VidMem `MmWriteCombined` 化（v150 / `20.0.2.150`）**：v149 初回試験では 16 本すべてがハードウェア保護違反なく完走した（Round 1/2 FILL と Round 7 COPY はエラー 0）一方、`MmCached` VidMem 上の `Lock2` マップと Non-Cacheable な Adreno SMMU 間で 64 B キャッシュライン単位の遅延書き戻しを観測。v150 で [lifecycle.inc](../../src/epinephrine/wddm/lifecycle.inc) の VidMem 確保を `MmWriteCombined`、[adapter.inc](../../src/epinephrine/wddm/adapter.inc) の Segment 2 を `CacheCoherent=FALSE` に統一して解消した。
+- ホスト試験：[w5_test.cxx](../../tools/smmu_test/w5_test.cxx) を含む C++ 全 10 スイートおよび `python tools/test_read_w3c.py` 7 件すべて PASS。ARM64 Release（`20.0.2.150`）はスタック検査 540 関数・最大 1,920 バイト、IRQ 配置検査 PASS。
+
+### 実測結果（v150、8 コア全開・サインイン済みデスクトップ）
+
+条件：`test/v34b-akat-irm-fix` UEFI 一時起動、`LogicalProcessors=8`、WDDM mode 2、profile 2、Probe `0xBFFFFE80`、Probe2 `0x87FFFF`、`EpiW4bFlip=0`。ログは `build/v150/{w5a_live,w5a_stop}` に保存。
+
+| 項目 | 実測値 |
+|---|---:|
+| ユーザーモード PM4 IB1 実行（`epiprobe --pm4 8 256`） | **16 / 16 件成功**（FILL 8 本・COPY 8 本、計 **2,496 PM4 DWORD**） |
+| 読み戻し検証（256 KiB × 8 ラウンド × FILL/COPY） | **FILL 524,288 DW ＋ COPY 524,288 DW ＝ エラー 0**（`PM4_EXIT=0`） |
+| GPU 実行時間（TTBR0 切替・フラッシュ・復帰込み） | **平均 203 µs**（最大 **577 µs**、合計 3,248 µs） |
+| 保護違反 / CP HW フォールト / IB 残数 / SMMU フォールト | **`0x00000000` / `0x00000000` / `0` / 0 件** |
+| ワーカー統計（`WddmRenderGpu`） | `jobs=16`, `good=16`, `failed=0`, `skipped=0`, `map_fail=0`, `disabled=0` |
+| GPU セッション終了（`GpuSession`） | `state=2`, `cause=1`, `reason=0`, `checks=0x3F`, `keep_cx=0`, `beats=115/115` |
+| 表示専用復帰（`w5a_stop`） | `WddmMode=0`, `GpuGmuStatus=0`, `GpuGmuNtStatus=0`, `POST_STOP_PNP=OK` |

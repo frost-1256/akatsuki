@@ -75,7 +75,7 @@ static NTSTATUS EpiWddmQueue(_Inout_ EPI_WDDM* W, _In_opt_ HANDLE hContext, _In_
     const BOOLEAN infoOk = (info != NULL && PrivSize >= sizeof(*info) && info->Magic == EPI_DMABUF_MAGIC) ? TRUE : FALSE;
     const EPI_WDDM_CONTEXT* c = EpiCtx(hContext);
     InterlockedExchange(&EPI_T(W, SubmitPrivSize), (LONG)PrivSize);
-    if (!infoOk && !(Paging && Ddi==EpiDdiSubmitCommandVirtual)) { EPI_COUNT(W, SubmitPrivBad); }
+    if (!infoOk && !(Ddi==EpiDdiSubmitCommandVirtual && (Paging || PrivSize==0))) { EPI_COUNT(W, SubmitPrivBad); }
 
     KIRQL irql;
     KeAcquireSpinLock(&W->QueueLock, &irql);
@@ -111,8 +111,9 @@ static NTSTATUS EpiWddmQueue(_Inout_ EPI_WDDM* W, _In_opt_ HANDLE hContext, _In_
     EPI_DMA_SUB* s = CONTAINING_RECORD(RemoveHeadList(&W->Free), EPI_DMA_SUB, Entry);
     s->Buffer = infoOk ? info->Buffer : NULL;
     s->Size = infoOk ? info->Size : 0;
-    s->Kind = infoOk ? info->Kind : 0;
+    s->Kind = infoOk ? info->Kind : ((!Paging && Ddi == EpiDdiSubmitCommandVirtual) ? EPI_DMA_RENDER : 0);
     s->Paging = Paging;
+    s->DmaVa = (!Paging && Ddi == EpiDdiSubmitCommandVirtual) ? Va : 0;
     s->Slot=slot;
     if (slot)
     {

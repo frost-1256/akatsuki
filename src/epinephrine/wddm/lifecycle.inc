@@ -20,7 +20,9 @@ NTSTATUS EpiWddmAllocVidMem(_Outptr_ PUCHAR* ppVidMem, _Out_ PHYSICAL_ADDRESS* p
         high.QuadPart = limits[pass];
         for (SIZE_T size = EPI_WDDM_VIDMEM_MAX; size >= EPI_WDDM_VIDMEM_MIN; size /= 2)
         {
-            PUCHAR mem = static_cast<PUCHAR>(MmAllocateContiguousMemorySpecifyCache(size, low, high, skip, MmCached));
+            // W-5a: Normal Non-Cacheable (Write-Combined) VidMem matches user-mode Lock2 WC mappings
+            // and Adreno SMMU non-coherent accesses with zero CPU D-cache aliasing.
+            PUCHAR mem = static_cast<PUCHAR>(MmAllocateContiguousMemorySpecifyCache(size, low, high, skip, MmWriteCombined));
             if (mem != NULL)
             {
                 RtlZeroMemory(mem, size);
@@ -40,7 +42,7 @@ VOID EpiWddmFreeVidMem(_Inout_ PUCHAR* ppVidMem, _Inout_ SIZE_T* pSize)
     // Never free VidMem while a GPU session may still reference its SMMU boot-root mapping (KeepCx quarantine).
     if (EpiGpuSessionQuiesced())
     {
-        MmFreeContiguousMemorySpecifyCache(*ppVidMem, *pSize, MmCached);
+        MmFreeContiguousMemorySpecifyCache(*ppVidMem, *pSize, MmWriteCombined);
     }
     *ppVidMem = NULL;
     *pSize = 0;
@@ -60,6 +62,8 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW,
     W->T.Version = 19;
     W->W4a.Version = 1;
     W->W4a.Bytes = sizeof(W->W4a);
+    W->W5.Version = 1;
+    W->W5.Bytes = sizeof(W->W5);
     W->T.Mode = g_EpiWddmMode;
     W->Profile = g_EpiWddmProfile;
     W->WddmVersion = EpiWddmVersionFor(W->Profile);
@@ -170,7 +174,7 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW,
         EpiW4bClose(W);
         if (ownsVidMem && W->VidMem != NULL && W->W4b.SafeToFreeVidMem)
         {
-            MmFreeContiguousMemorySpecifyCache(W->VidMem, W->VidMemSize, MmCached);
+            MmFreeContiguousMemorySpecifyCache(W->VidMem, W->VidMemSize, MmWriteCombined);
             W->VidMem = NULL;
             W->VidMemSize = 0;
         }

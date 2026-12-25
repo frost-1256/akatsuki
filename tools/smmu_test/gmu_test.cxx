@@ -73,6 +73,20 @@ VOID EpiW4aComplete(const EPI_W4A_JOB* j) {
 VOID EpiW4aStopAccepting() { w4aStopped=true; }
 VOID EpiW4aClose() { ++w4aCloses; w4aOpenSize=0; w4aTaken=w4aQueued=false; }
 
+static bool w5Open=false,w5Stopped=false,w5Queued=false,w5Taken=false;
+static ULONG w5Opens=0,w5Completes=0,w5Closes=0;
+static EPI_W5_JOB w5Request={};
+VOID EpiW5Open() { w5Stopped=false; assert(w3Open); w5Open=true; ++w5Opens; }
+BOOLEAN EpiW5Take(EPI_W5_JOB* j) {
+    if (!w5Open || !w5Queued || w5Taken) return false;
+    *j=w5Request; w5Taken=true; return true;
+}
+VOID EpiW5Complete(const EPI_W5_JOB* j) {
+    assert(w5Taken); w5Request=*j; ++w5Completes; w5Taken=w5Queued=false;
+}
+VOID EpiW5StopAccepting() { w5Stopped=true; }
+VOID EpiW5Close() { ++w5Closes; w5Open=false; w5Taken=w5Queued=false; }
+
 static ULONG w3IrqCompleted=0;
 static bool w3DropIrq=false;
 static void ModelW3IrqDpc(ULONG seq) {

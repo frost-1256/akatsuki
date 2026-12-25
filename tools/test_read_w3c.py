@@ -1,7 +1,9 @@
 """Host regression tests for continuous W-3c telemetry."""
 import struct
 import unittest
-from read_w3c import decode_apps_smmu, decode_history, decode_mdp_flip, decode_session, decode_smmu_id, decode_scanout, decode_scanout_worker
+from read_w3c import (decode_apps_smmu, decode_history, decode_mdp_flip, decode_render,
+                      decode_render_worker, decode_session, decode_smmu_id, decode_scanout,
+                      decode_scanout_worker)
 
 
 class HistoryTest(unittest.TestCase):
@@ -76,6 +78,25 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual(res["avg_us"], 10000)
         with self.assertRaises(ValueError):
             decode_mdp_flip(bytes(63))
+
+    def test_render(self):
+        rec = struct.pack("<10IQ12I", 1, 96, 2, 3, 8, 8, 0, 1024, 950, 0, 4000,
+                          0, 77, 0x10000000, 0x00000001, 128, 0, 0, 0, 0, 0, 0, 0)
+        res = decode_render(rec)
+        self.assertEqual(res["state"], "closed")
+        self.assertEqual(res["stage"], 3)
+        self.assertEqual(res["good"], 8)
+        self.assertEqual(res["total_dwords"], 1024)
+        self.assertEqual(res["last_ib_va"], "0x110000000")
+        self.assertEqual(res["avg_us"], 500)
+        wrec = struct.pack("<8I", 1, 32, 8, 8, 0, 1, 0, 0)
+        wres = decode_render_worker(wrec)
+        self.assertEqual(wres["good"], 8)
+        self.assertEqual(wres["skipped"], 1)
+        with self.assertRaises(ValueError):
+            decode_render(bytes(95))
+        with self.assertRaises(ValueError):
+            decode_render_worker(bytes(31))
 
 
 if __name__ == "__main__":
