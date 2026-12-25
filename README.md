@@ -39,11 +39,12 @@ Nothing Phone (1) の内蔵パネルに Windows の画面を表示し、Adreno �
 - **v147〜v148（W-4b）** で MDP `VIG0`（`0x0AE05000`）と Apps SMMU（`0x15000000`）を実機観測し、MDP SID（`0x0900/0x0902/0x0D00/0x0D02`）が `SMR[4]` 経由で **`CB4`（`SCTLR=0xE0`, `M=0` 物理バイパス）** へルーティングされていることを特定。128 MiB 連続 VidMem を 4 GiB 未満（`0xF6B80000`）に優先確保し、`VIG0_SSPP_SRC0_ADDR` + `CTL_0_FLUSH`（`BIT(16)`）で **CPU コピーも GPU blit も不要なハードウェアゼロコピー Flip**（`EpiW4bFlip=1`）を実装した。8 コア全開デスクトップ実機で **16/16 回のゼロコピー Flip（タイムアウト 0、平均 23.55 ms、並列 `Lock2` 32,768 ページ照合エラー 0、表示乱れなし）** と **`0xE1000000` への正常リストア（Apps SMMU `sGFSR=0x00000000`）** を確認した。[W-4b 実機試験の結果](docs/g0/W3D_RECOVERY.md#v147v148-w-4b-実機試験2026-12-25ハードウェア-mdp-vig0-ゼロコピー-flip)
 - **v149〜v150（W-5a）** で標準 WDDM 2.0 `D3DKMTSubmitCommand`（`SubmitCommandVirtual`, `!Paging`）からユーザーモードが構築した **Adreno A6xx PM4 IB1** を、プロセス専用 GpuMmu ページテーブル（`CP_SMMU_TABLE_UPDATE` / ASID2）＋ハードウェア保護モード（`CP_SET_PROTECTED_MODE(1)` → `CP_INDIRECT_BUFFER` → `CP_SET_PROTECTED_MODE(0)`）で実行する KMD レンダーエンジン（`EpiGpuProbe2=0x87FFFF`）を実装。併せて VidMem を `MmWriteCombined`（Segment 2 `CacheCoherent=FALSE`）化して ARM64 CPU と Adreno SMMU 間のキャッシュ不整合を解消した。8 コア全開デスクトップ実機で `epiprobe --pm4 8 256`（ユーザーモード PM4 2D-blit FILL 8 本＋COPY 8 本の計 **16/16 IB1・2,496 PM4 DWORD**）を実行し、**平均 203 µs/IB1（最大 577 µs）・1,048,576 DWORD（4 MiB）全件読み戻し一致（エラー 0）・保護違反 0・フォールト 0** で完走、表示専用モードへ正常復帰した。[W-5a 実機試験の結果](docs/g0/W3D_RECOVERY.md#v149v150-w-5a-実機試験2026-12-25ユーザーモード-pm4-ib1-実行)
 
-## 開発を再開するには
+## 導入・再インストール・開発を再開するには
 
-1. [ソースの構成と処理の流れ](src/README.md) で変更箇所を確認する。
-2. Visual Studio の x64 開発者コマンドプロンプトで、リポジトリ直下から `tools\smmu_test\build.cmd vs` を実行する。端末を接続せずに SMMU、GMU、W-3、W-3c、割り込みをテストできる。
-3. ARM64 ドライバのビルドには EWDK を使う。ホストテストだけではドライバ全体のコンパイルや実機での動作は検証できない。
+1. **実機の導入・再インストール（WoA ＋ Wi-Fi ＋ Akatsuki 一気通貫）**：[導入・再インストール完全ガイド](docs/INSTALL_GUIDE.md) と [プラットフォーム設定マニフェスト](platform/MANIFEST.md) を参照。再インストール時のバックアップ・適用・事前診断（22 項目）は [spacewar-woa `tools/spacewar-kit/`](https://github.com/frost-1256/spacewar-woa/tree/main/tools/spacewar-kit) を使う。
+2. [ソースの構成と処理の流れ](src/README.md) で変更箇所を確認する。
+3. Visual Studio の x64 開発者コマンドプロンプト（またはマウント済み EWDK）から `tools\smmu_test\build.cmd H`（または `vs`）を実行する。端末を接続せずに SMMU、GMU、W-3、W-3c、W-4a、W-4b、W-5a、割り込みの全 10 スイートをテストできる。
+4. ARM64 ドライバのビルドには EWDK を使う（`tools\build_epinephrine.ps1`）。ホストテストだけではドライバ全体のコンパイルや実機での動作は検証できない。
 
 調査記録は [GPU の実験履歴](docs/g0/G0_GPU_SURVEY.md)、[SMMU と GMU の API](docs/g0/G1C_SMMU_GMU_API.md)、[表示専用ドライバの設計](docs/m1/)、[プロジェクトの構想](docs/CONCEPT.md) を参照。
 
