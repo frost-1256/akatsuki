@@ -44,14 +44,19 @@
 #define EPI_GMU_PROBE2_W3B0    0x4000UL // requires W3a; Probe2=0x7FFF, one IRQ delivery probe
 #define EPI_GMU_PROBE2_W3B1    0x8000UL // requires W3b0; Probe2=0xFFFF, IRQ completion with owner watchdog
 #define EPI_GMU_PROBE2_W3B2    0x10000UL // requires W3b1; Probe2=0x1FFFF, up to eight IRQ fences
+#define EPI_GMU_PROBE2_W3C_FILL 0x20000UL // requires W3b2; full flags 0x3FFFF
+#define EPI_GMU_PROBE2_W3C_COPY 0x40000UL // requires FILL; full flags 0x7FFFF
+#define EPI_GMU_PROBE2_ENDPOINTS 0x80000UL // W-3c-2; full flags 0xFFFFF
+#define EPI_GMU_PROBE2_EXTENDED 0x200000UL // 18 jobs, only with controlled handoff
+#define EPI_GMU_PROBE2_HANDOFF 0x100000UL // W-3d controlled handoff, full verification
 inline BOOLEAN EpiGmuProbe2Valid(ULONG Probe,ULONG Probe2)
 {
-    return Probe2==0 || ((Probe2==1 || Probe2==3 || Probe2==7 || Probe2==15 || Probe2==31 || Probe2==63 || Probe2==127 || Probe2==255 || Probe2==511 || Probe2==1023 || Probe2==2047 || Probe2==4095 || Probe2==8191 || Probe2==0x3FFF || Probe2==0x7FFF || Probe2==0xFFFF || Probe2==0x1FFFF) && Probe==0xBFFFFE80UL);
+    return Probe2==0 || ((Probe2==1 || Probe2==3 || Probe2==7 || Probe2==15 || Probe2==31 || Probe2==63 || Probe2==127 || Probe2==255 || Probe2==511 || Probe2==1023 || Probe2==2047 || Probe2==4095 || Probe2==8191 || Probe2==0x3FFF || Probe2==0x7FFF || Probe2==0xFFFF || Probe2==0x1FFFF || Probe2==0x3FFFF || Probe2==0x7FFFF || Probe2==0xFFFFF || Probe2==0x17FFFF || Probe2==0x37FFFF) && Probe==0xBFFFFE80UL);
 }
 // Full WDDM modes 1/2, GpuMmu profile 2, exact W-2b or W-3a prerequisite sets.
 inline BOOLEAN EpiGmuWddmProbeValid(ULONG Mode,ULONG Profile,ULONG Probe,ULONG Probe2)
 {
-    return (Mode==1 || Mode==2) && Profile==2 && Probe==0xBFFFFE80UL && (Probe2==0x1FFF || Probe2==0x3FFF || Probe2==0x7FFF || Probe2==0xFFFF || Probe2==0x1FFFF);
+    return (Mode==1 || Mode==2) && Profile==2 && Probe==0xBFFFFE80UL && (Probe2==0x1FFF || Probe2==0x3FFF || Probe2==0x7FFF || Probe2==0xFFFF || Probe2==0x1FFFF || Probe2==0x3FFFF || Probe2==0x7FFFF || Probe2==0xFFFFF || Probe2==0x17FFFF || Probe2==0x37FFFF);
 }
 // P-1 session hooks. Implemented in epi_gpu.cxx (the worker thread owns the whole probe once P-1 is requested).
 // All are PASSIVE_LEVEL. EpiGpuSessionWait returns TRUE when a stop was requested within Milliseconds.
@@ -610,4 +615,4 @@ ULONG EpiGmuBootTest(HANDLE hParams, HANDLE hDiag, volatile ULONG* Cc, const UCH
                      BOOLEAN G1 = FALSE, const UCHAR* Sqe = NULL, ULONG SqeLen = 0, BOOLEAN G2 = FALSE, BOOLEAN G3 = FALSE,
                      BOOLEAN G3b = FALSE, BOOLEAN G3c = FALSE, BOOLEAN G4 = FALSE, BOOLEAN G5 = FALSE, BOOLEAN G5b = FALSE,
                      BOOLEAN Z1 = FALSE, const UCHAR* Zap = NULL, ULONG ZapLen = 0, BOOLEAN S1 = FALSE, BOOLEAN R1 = FALSE,
-                     BOOLEAN D1 = FALSE,const ULONG* Disp = NULL,BOOLEAN V1 = FALSE,BOOLEAN A1 = FALSE,BOOLEAN T1 = FALSE,BOOLEAN W1 = FALSE,BOOLEAN M1 = FALSE,BOOLEAN Q1 = FALSE,BOOLEAN H1 = FALSE,BOOLEAN B1 = FALSE,BOOLEAN P1 = FALSE,BOOLEAN P2 = FALSE,BOOLEAN W2b = FALSE,BOOLEAN W3a = FALSE,BOOLEAN W3b0 = FALSE,BOOLEAN W3b1 = FALSE,BOOLEAN W3b2 = FALSE);
+                     BOOLEAN D1 = FALSE,const ULONG* Disp = NULL,BOOLEAN V1 = FALSE,BOOLEAN A1 = FALSE,BOOLEAN T1 = FALSE,BOOLEAN W1 = FALSE,BOOLEAN M1 = FALSE,BOOLEAN Q1 = FALSE,BOOLEAN H1 = FALSE,BOOLEAN B1 = FALSE,BOOLEAN P1 = FALSE,BOOLEAN P2 = FALSE,BOOLEAN W2b = FALSE,BOOLEAN W3a = FALSE,BOOLEAN W3b0 = FALSE,BOOLEAN W3b1 = FALSE,BOOLEAN W3b2 = FALSE,BOOLEAN W3cFill = FALSE,BOOLEAN W3cCopy = FALSE,BOOLEAN Endpoints = FALSE,ULONG HandoffAfter = 0);

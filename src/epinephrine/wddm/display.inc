@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: MIT
+// Portions Copyright (c) Microsoft Corporation. See ../LICENSE-ROS-MIT.txt and ../epi_wddm.cxx.
+// Included by ../epi_wddm.cxx in declaration order.
+// ---- display DDIs that are new in full mode ----
+
+// Up to DIRQL: only interlocked writes and KeInsertQueueDpc.
+static VOID EpiWddmFlipTo(EPI_WDDM* W, UINT Source, UINT Segment, PHYSICAL_ADDRESS Address, HANDLE hAllocation)
+{
+    const EPI_ALLOCATION* a = EpiAlloc(hAllocation);
+    if (a == NULL) { EPI_COUNT(W, FlipNoAlloc); }
+    InterlockedIncrement(&W->FlipSeq);   // odd: writing
+    W->Flip.Source = Source;
+    W->Flip.Segment = Segment;
+    W->Flip.Address = Address.QuadPart;
+    W->Flip.Width = a ? a->Desc.Width : 0;
+    W->Flip.Height = a ? a->Desc.Height : 0;
+    W->Flip.Pitch = a ? a->Desc.Pitch : 0;
+    InterlockedIncrement(&W->FlipSeq);   // even: done
+    InterlockedExchange(&EPI_T(W, LastFlipSeg), (LONG)Segment);
+    InterlockedExchange(&EPI_T(W, LastFlipAddr), (LONG)Address.LowPart);
+    EPI_COUNT(W, Flips);
+    KeInsertQueueDpc(&W->FlipDpc, NULL, NULL);
+}
+
+NTSTATUS APIENTRY EpiWddmSetVidPnSourceAddress(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_SETVIDPNSOURCEADDRESS p)
+{
+    EPI_WDDM* W = EpiW(hAdapter);
+    if (W == NULL) { return STATUS_DEVICE_NOT_READY; }
+    EpiDdi(W, EpiDdiSetVidPnSourceAddress);
+    if (p->VidPnSourceId >= MAX_VIEWS) { return STATUS_INVALID_PARAMETER; }
+    EpiWddmFlipTo(W, p->VidPnSourceId, p->PrimarySegment, p->PrimaryAddress, p->hAllocation);
+    return STATUS_SUCCESS;
+}
+
+// Section 9.21.94: dxgkrnl calls these at DIRQL for flips even though no overlay planes are reported. There is one
+// plane (the primary): show the lowest enabled layer the same way as SetVidPnSourceAddress.
+template <typename PLANE>
+static NTSTATUS EpiWddmFlipPlanes(EPI_WDDM* W, UINT Source, UINT Count, const PLANE* Planes)
+{
+    InterlockedExchange(&EPI_T(W, FlipMpoLastPlanes), (LONG)Count);
+    if (Source >= MAX_VIEWS) { return STATUS_INVALID_PARAMETER; }
+    const PLANE* pick = NULL;
+    for (UINT i = 0; Planes != NULL && i < Count; ++i)
+    {
+        if (Planes[i].Enabled && (pick == NULL || Planes[i].LayerIndex < pick->LayerIndex)) { pick = &Planes[i]; }
+    }
+    if (pick == NULL) { EPI_COUNT(W, FlipMpoNoPlane); return STATUS_SUCCESS; }
+    EpiWddmFlipTo(W, Source, pick->AllocationSegment, pick->AllocationAddress, pick->hAllocation);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY EpiWddmSetVidPnSourceAddressMpo(IN_CONST_HANDLE hAdapter,
+                                                  IN_CONST_PDXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY p)
+{
+    EPI_WDDM* W = EpiW(hAdapter);
+    if (W == NULL) { return STATUS_DEVICE_NOT_READY; }
+    EpiDdi(W, EpiDdiSetVidPnSourceAddress);
+    EPI_COUNT(W, FlipMpo);
+    return EpiWddmFlipPlanes(W, p->VidPnSourceId, p->PlaneCount, p->pPlanes);
+}
+
+NTSTATUS APIENTRY EpiWddmSetVidPnSourceAddressMpo2(IN_CONST_HANDLE hAdapter,
+                                                   IN_CONST_PDXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY2 p)
+{
+    EPI_WDDM* W = EpiW(hAdapter);
+    if (W == NULL) { return STATUS_DEVICE_NOT_READY; }
+    EpiDdi(W, EpiDdiSetVidPnSourceAddress);
+    EPI_COUNT(W, FlipMpo2);
+    return EpiWddmFlipPlanes(W, p->VidPnSourceId, p->PlaneCount, p->pPlanes);
+}
+
+NTSTATUS APIENTRY EpiWddmSetPalette(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_SETPALETTE p)
+{
+    UNREFERENCED_PARAMETER(p);
+    EPI_WDDM* W = EpiW(hAdapter);
+    if (W != NULL) { EpiDdi(W, EpiDdiSetPalette); }
+    return STATUS_SUCCESS;   // 32 bpp only
+}
+
+NTSTATUS APIENTRY EpiWddmCommitVidPn(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_COMMITVIDPN_CONST p)
+{
+    EPI_WDDM* W = EpiW(hAdapter);
+    if (W == NULL) { return BddDdiCommitVidPn(hAdapter, p); }
+    EpiDdi(W, EpiDdiCommitVidPn);
+    // The commit maps and unmaps the framebuffer: keep the CPU scanout out while it runs.
+    KeWaitForSingleObject(&W->ScanLock, Executive, KernelMode, FALSE, NULL);
+    const NTSTATUS st = BddDdiCommitVidPn(hAdapter, p);
+    KeSetEvent(&W->ScanLock, 0, FALSE);
+    if (!NT_SUCCESS(st)) { EpiFail(W, EpiDdiCommitVidPn, st); }
+    return st;
+}
+
+
+// ---- display DDIs counted, then handled by the display-only code (section 9.21.78) ----
+
+static NTSTATUS APIENTRY EpiWddmQueryChildRelations(
+    VOID* pDeviceContext,
+    DXGK_CHILD_DESCRIPTOR* pChildRelations,
+    ULONG ChildRelationsSize)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(pDeviceContext));
+    if (W != NULL) { EpiDdi(W, EpiDdiQueryChildRelations); }
+    const NTSTATUS st = BddDdiQueryChildRelations(pDeviceContext, pChildRelations, ChildRelationsSize);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiQueryChildRelations, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmQueryChildStatus(
+    VOID* pDeviceContext,
+    DXGK_CHILD_STATUS* pChildStatus,
+    BOOLEAN NonDestructiveOnly)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(pDeviceContext));
+    if (W != NULL) { EpiDdi(W, EpiDdiQueryChildStatus); }
+    const NTSTATUS st = BddDdiQueryChildStatus(pDeviceContext, pChildStatus, NonDestructiveOnly);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiQueryChildStatus, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmQueryDeviceDescriptor(
+    VOID* pDeviceContext,
+    ULONG ChildUid,
+    DXGK_DEVICE_DESCRIPTOR* pDeviceDescriptor)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(pDeviceContext));
+    if (W != NULL) { EpiDdi(W, EpiDdiQueryDeviceDescriptor); }
+    const NTSTATUS st = BddDdiQueryDeviceDescriptor(pDeviceContext, ChildUid, pDeviceDescriptor);
+    if (W != NULL && !NT_SUCCESS(st) && st != STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA) { EpiFail(W, EpiDdiQueryDeviceDescriptor, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmSetPowerState(
+    VOID* pDeviceContext,
+    ULONG HardwareUid,
+    DEVICE_POWER_STATE DevicePowerState,
+    POWER_ACTION ActionType)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(pDeviceContext));
+    if (W != NULL) { EpiDdi(W, EpiDdiSetPowerState); }
+    const NTSTATUS st = BddDdiSetPowerState(pDeviceContext, HardwareUid, DevicePowerState, ActionType);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiSetPowerState, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmControlInterrupt(
+    CONST HANDLE hAdapter,
+    CONST DXGK_INTERRUPT_TYPE InterruptType,
+    BOOLEAN EnableInterrupt)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiControlInterrupt); }
+    const NTSTATUS st = BddDdiControlInterrupt(hAdapter, InterruptType, EnableInterrupt);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiControlInterrupt, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmSetPointerPosition(
+    CONST HANDLE hAdapter,
+    CONST DXGKARG_SETPOINTERPOSITION* p)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiSetPointerPosition); }
+    const NTSTATUS st = BddDdiSetPointerPosition(hAdapter, p);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiSetPointerPosition, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmSetPointerShape(
+    CONST HANDLE hAdapter,
+    CONST DXGKARG_SETPOINTERSHAPE* p)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiSetPointerShape); }
+    const NTSTATUS st = BddDdiSetPointerShape(hAdapter, p);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiSetPointerShape, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmIsSupportedVidPn(
+    CONST HANDLE hAdapter,
+    DXGKARG_ISSUPPORTEDVIDPN* p)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiIsSupportedVidPn); }
+    const NTSTATUS st = BddDdiIsSupportedVidPn(hAdapter, p);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiIsSupportedVidPn, st); }
+    if (W != NULL && NT_SUCCESS(st) && !p->IsVidPnSupported) { EPI_COUNT(W, VidPnUnsupported); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmRecommendFunctionalVidPn(
+    CONST HANDLE hAdapter,
+    CONST DXGKARG_RECOMMENDFUNCTIONALVIDPN* CONST p)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiRecommendFunctionalVidPn); }
+    const NTSTATUS st = BddDdiRecommendFunctionalVidPn(hAdapter, p);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiRecommendFunctionalVidPn, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmEnumVidPnCofuncModality(
+    CONST HANDLE hAdapter,
+    CONST DXGKARG_ENUMVIDPNCOFUNCMODALITY* CONST p)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiEnumVidPnCofuncModality); }
+    const NTSTATUS st = BddDdiEnumVidPnCofuncModality(hAdapter, p);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiEnumVidPnCofuncModality, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmSetVidPnSourceVisibility(
+    CONST HANDLE hAdapter,
+    CONST DXGKARG_SETVIDPNSOURCEVISIBILITY* p)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiSetVidPnSourceVisibility); }
+    const NTSTATUS st = BddDdiSetVidPnSourceVisibility(hAdapter, p);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiSetVidPnSourceVisibility, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmUpdateActiveVidPnPresentPath(
+    CONST HANDLE hAdapter,
+    CONST DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH* CONST p)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiUpdateActiveVidPnPresentPath); }
+    const NTSTATUS st = BddDdiUpdateActiveVidPnPresentPath(hAdapter, p);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiUpdateActiveVidPnPresentPath, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmRecommendMonitorModes(
+    CONST HANDLE hAdapter,
+    CONST DXGKARG_RECOMMENDMONITORMODES* CONST p)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiRecommendMonitorModes); }
+    const NTSTATUS st = BddDdiRecommendMonitorModes(hAdapter, p);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiRecommendMonitorModes, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmGetScanLine(
+    CONST HANDLE hAdapter,
+    DXGKARG_GETSCANLINE* p)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiGetScanLine); }
+    const NTSTATUS st = BddDdiGetScanLine(hAdapter, p);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiGetScanLine, st); }
+    return st;
+}
+
+static NTSTATUS APIENTRY EpiWddmQueryVidPnHWCapability(
+    CONST HANDLE hAdapter,
+    DXGKARG_QUERYVIDPNHWCAPABILITY* p)
+{
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiQueryVidPnHWCapability); }
+    const NTSTATUS st = BddDdiQueryVidPnHWCapability(hAdapter, p);
+    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiQueryVidPnHWCapability, st); }
+    return st;
+}

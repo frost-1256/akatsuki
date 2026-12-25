@@ -26,3 +26,7 @@ build/
 
 # generated docs
 SourceMap.md
+
+# python cache
+__pycache__/
+*.pyc

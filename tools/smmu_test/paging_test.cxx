@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: MIT
+#include <cassert>
+#include <cstdio>
+using ULONG = unsigned long;
+using ULONGLONG = unsigned long long;
+using SIZE_T = size_t;
+using ULONG_PTR = size_t;
+using DXGK_PTE = ULONGLONG;
+#define EPI_PT_LEVELS 3
+#define EPI_PT_ENTRIES_AT(l) ((l)==2 ? 64u : 512u)
+#define EPI_WDDM_PAGING_BUFFER_SIZE 65536u
+#include "../../src/epinephrine/wddm/paging_layout.inc"
+#include "../../src/epinephrine/wddm/paging_records.inc"
+
+#include <cstring>
+#define RtlCopyMemory(d,s,n) std::memcpy(d,s,n)
+#define RtlZeroMemory(d,n) std::memset(d,0,n)
+#include "../../src/epinephrine/wddm/paging_store.inc"
+
+static void testStore()
+{
+    static EPI_PAGING_STORE store{};
+    unsigned char bytes[944]{};
+    const EPI_PAGING_REC first{2,48};
+    std::memcpy(bytes,&first,sizeof(first));
+    ULONG start=0, matches=0;
+    auto put=[&](ULONG_PTR id, ULONG off, ULONG len, ULONGLONG va=0) {
+        return EpiStageRecord(&store,va,id,off,bytes,len);
+    };
+    auto claim=[&](ULONGLONG pos,ULONG len,ULONG_PTR id=0) {
+        return EpiClaimRange(&store,pos,len,id,&start,&matches);
+    };
+    // v140 fence 20. Model the observed 48-byte first record and total
+    // length; the remaining record boundaries are synthetic.
+    assert(put(1,62960,48) && put(1,63008,896));
+    assert(put(2,0,48));
+    std::memset(bytes,0,sizeof(bytes));
+    assert(!claim(62960,40) && !claim(62968,936) && !claim(62960,952));
+    auto* a=claim(62960,944);
+    assert(a && a->Source==1 && start==62960 && matches==1);
+    assert(!std::memcmp(a->Data+start,&first,sizeof(first)));
+    assert(!claim(62960,944) && !put(1,62960,48));
+    EpiFinishRange(a,62960,63904,true);
+    assert(claim(62960,944)==a);
+    EpiFinishRange(a,62960,63904,false);
+    assert(!claim(62960,944));
+    assert(put(1,0,48));
+    assert(!claim(0,48) && matches==2);
+    auto* b=claim(0,48,2);
+    assert(b && b->Source==2);
+    EpiFinishRange(b,0,48,false);
+    a=claim(0,48); assert(a && a->Source==1);
+    EpiFinishRange(a,0,48,false);
+    assert(put(3,0,48,0x100000000ULL) && put(3,96,48,0x100000000ULL));
+    assert(!claim(0x100000000ULL,144));
+    assert(!claim(0xffffffffULL,48));
+    auto* c=claim(0x100000060ULL,48);
+    assert(c && start==96);
+    EpiFinishRange(c,96,144,false);
+    assert(claim(0x100000000ULL,48)==c);
+    EpiFinishRange(c,0,48,false);
+    assert(!put(1,65528,48) && !put(1,1,48) && !put(1,0,0));
+    for (ULONG i=1;i<=8;++i) { assert(put(i,i*48,48)); }
+    assert(!put(9,0,48));
+    for (ULONG i=1;i<=8;++i) {
+        auto* slot=claim(i*48,48);
+        assert(slot && slot->Source==i);
+        EpiFinishRange(slot,i*48,i*48+48,false);
+    }
+    assert(put(9,65488,48) && claim(65488,48));
+    puts("v141: fence 20, snapshot, retry, retirement, ambiguity, gaps, nonzero VA and saturation passed");
+}
+
+int main()
+{
+    testStore();
+    assert(EpiPublishPagingRange(true, 8, 65528));
+    assert(!EpiPublishPagingRange(false, 0, 65536));
+    assert(!EpiPublishPagingRange(true, 8, 65529));
+    assert(!EpiPublishPagingRange(true, ~0u, 10));
+    EPI_PAGING_REC shortHeader{2,8};
+    assert(!EpiValidPteRecord(&shortHeader));
+    ULONGLONG table[512]{};
+    EPI_PTE_REC r{{2,40},table,0,512,1,0};
+    auto valid = [&]() { return EpiValidPteRecord(&r.H); };
+    assert(valid());
+    r.Repeat=2; assert(!valid());
+    r.Repeat=0; assert(!valid());
+    r.H.Bytes=4128; assert(valid());
+    r.Start=1; assert(!valid());
+    r.Start=~0u; assert(!valid());
+    r.Start=63; r.Count=1; r.H.Bytes=40; r.Level=2; assert(valid());
+    r.Start=64; assert(!valid());
+    r.Start=0; r.Level=3; assert(!valid());
+    r.Level=0; r.Table=nullptr; assert(!valid());
+    unsigned char a[64]{}, b[64]{};
+    struct Record { unsigned char* At; EPI_PAGING_REC Header; ULONG Offset; };
+    Record history[4]={{a+24,{2,16},24},{b+8,{1,32},8},{},{a+8,{2,16},8}};
+    ULONG info[6]{};
+    EpiRangeHistory(history,4,6,b,8,40,info);
+    assert(info[1]==1 && info[2]==1 && info[3]==4 && info[4]==2 && info[5]==16);
+    history[0].At=b+24;
+    ULONG split[6]{};
+    EpiRangeHistory(history,4,6,b,8,40,split);
+    assert(split[1]==1 && !split[2]);
+    puts("Paging: publish bounds, empty builds, truncated PTE, repeat, payload and table limits passed");
+}

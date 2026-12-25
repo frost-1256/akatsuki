@@ -1,12 +1,22 @@
 @echo off
 rem Host-only tests; never access device hardware. Usage: build.cmd H
+rem Or run build.cmd vs from an x64 Visual Studio developer prompt.
 setlocal
+if /i "%~1"=="vs" goto visualstudio
 call %1:\BuildEnv\SetupBuildEnv.cmd amd64 >nul 2>&1
 @echo off
 set "K=%1:\Program Files\Windows Kits\10"
 set "INCLUDE=%INCLUDE%;%K%\Include\10.0.28000.0\ucrt;%K%\Include\10.0.28000.0\um;%K%\Include\10.0.28000.0\shared"
 set "LIB=%LIB%;%K%\Lib\10.0.28000.0\ucrt\x64;%K%\Lib\10.0.28000.0\um\x64"
 set "OUT=%~dp0..\..\build\smmu_test"
+goto buildtests
+:visualstudio
+if /i not "%VSCMD_ARG_TGT_ARCH%"=="x64" (
+  echo Run from an x64 Visual Studio developer prompt.
+  exit /b 1
+)
+set "OUT=%~dp0..\..\build\smmu_test_vs"
+:buildtests
 if not exist "%OUT%" mkdir "%OUT%"
 cl /nologo /EHsc /W4 /WX /std:c++17 /I"%~dp0." /Fo"%OUT%\\" /Fe"%OUT%\smmu_test.exe" "%~dp0smmu_test.cxx"
 if not "%errorlevel%"=="0" exit /b 1
@@ -19,6 +29,18 @@ if not "%errorlevel%"=="0" exit /b 1
 cl /nologo /EHsc /W4 /WX /std:c++17 /I"%~dp0." /Fo"%OUT%\\" /Fe"%OUT%\w3_test.exe" "%~dp0w3_test.cxx"
 if not "%errorlevel%"=="0" exit /b 1
 "%OUT%\w3_test.exe"
+if not "%errorlevel%"=="0" exit /b 1
+cl /nologo /EHsc /W4 /WX /std:c++17 /I"%~dp0." /Fo"%OUT%\\" /Fe"%OUT%\w3c_test.exe" "%~dp0w3c_test.cxx"
+if not "%errorlevel%"=="0" exit /b 1
+"%OUT%\w3c_test.exe"
+if not "%errorlevel%"=="0" exit /b 1
+cl /nologo /EHsc /W4 /WX /std:c++17 /I"%~dp0." /Fo"%OUT%\\" /Fe"%OUT%\paging_test.exe" "%~dp0paging_test.cxx"
+if not "%errorlevel%"=="0" exit /b 1
+"%OUT%\paging_test.exe"
+if not "%errorlevel%"=="0" exit /b 1
+cl /nologo /EHsc /W4 /WX /std:c++17 /I"%~dp0." /Fo"%OUT%\\" /Fe"%OUT%\reset_test.exe" "%~dp0reset_test.cxx"
+if not "%errorlevel%"=="0" exit /b 1
+"%OUT%\reset_test.exe"
 if not "%errorlevel%"=="0" exit /b 1
 cl /nologo /EHsc /W4 /WX /std:c++17 /I"%~dp0." /Fo"%OUT%\\" /Fe"%OUT%\irq_test.exe" "%~dp0irq_test.cxx"
 if not "%errorlevel%"=="0" exit /b 1

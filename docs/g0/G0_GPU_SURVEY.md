@@ -7973,6 +7973,92 @@ v133 の実機結果（2026-11-15、再起動後 1 回、v133a）：**合格。*
 - 記録：scratchpad の `q_v133a.bin`、`a1t_v133a.bin`、`irq_v133a.bin`、`irqf_v133a.bin`、`trace_v133a.bin`、`trace_v133a_stop.bin`、`GpuGmuA1_v132a.bin`。
 - W-3b（§9.21.97）はこれで完了。次は W-3c（paging の中身を CP で実行する）。
 
+#### 9.21.98 W-3c の仕様：paging buffer の VIRTUAL_FILL / VIRTUAL_TRANSFER を CP の 2D blit で実行する（DXGK 側は実装済み、owner 側は未実装）
+
+**目的：** いまは paging buffer の中身をすべて worker が CPU で実行している（`EpiWddmRunPaging`）。v133a の 1 回の起動では、VIRTUAL_FILL が 12 件で合計 54 MB、VIRTUAL_TRANSFER が 2 件で 3.8 MB。W-3c では、この 2 種類を CP の 2D blit で実行し、CPU では実行しないようにする。PTE の更新（UPDATE_PAGE_TABLE、CPU_VIRTUAL）、FLUSH_TLB、segment の物理アドレスで指す FILL / TRANSFER、aperture の map / unmap は、今までどおり CPU で行う。
+
+**前提：** v133 の W-3b-2（`EpiGpuProbe2=0x1FFFF`）と、W-2b の root の切り替え（`CP_SMMU_TABLE_UPDATE`。v128 で 45/45、1 回の書き込みも確認）。W-3c の opt-in は別の bit にする（案：bit17 = 0x20000 で FILL、bit18 = 0x40000 で TRANSFER も。名前と値はユーザーが決める）。
+
+**順序：** paging buffer の中の記録は順番に意味がある。たとえば追い出しでは、VA の中身を移した後に、その PTE を書き換える。そこで W-3c では、worker が今までどおり記録を順に処理し、CP に任せる操作に来たら、**その操作が GPU で終わるまで待ってから**次の記録に進む（W-2b と同じ同期の形）。paging buffer の fence（W-3 の job）は、今までどおり buffer の最後の後に出す。W-3c の job を同時に複数置くことは W-3c ではしない。
+
+**段階：**
+
+| 段 | 内容 | 合格の目安 |
+|---|---|---|
+| W-3c-0 | VIRTUAL_FILL を CP で実行する。完了の後に CPU が各 page の先頭と範囲の最後の DWORD を読み、pattern と一致するか確かめる（確認つき） | すべての fill が CP で行われ、確認の不一致が 0。DWM の表示が今までと同じ |
+| W-3c-1 | VIRTUAL_TRANSFER も CP で実行する。確認は、転送元と転送先の page ごとの先頭と最後の DWORD を比べる | すべての transfer が CP で行われ、不一致が 0 |
+| W-3c-2 | 確認を減らす（最初と最後の DWORD だけ）。時間を測る | CPU の時間が減り、TDR なし |
+
+**受け渡し（mailbox、W-2b と同じ形）：** `epi_w3c.hxx`（新規、私）。
+
+- `EPI_W3C_JOB`（64 byte）：`ULONG Op`（1 = FILL、2 = COPY）、`ULONG Flags`（0）、`ULONGLONG RootPa`、`ULONGLONG Generation`、`ULONGLONG DstVa`、`ULONGLONG SrcVa`（FILL では 0）、`ULONGLONG Size`（byte）、`ULONG Pattern`（FILL のみ）、`NTSTATUS Status`、`ULONG GpuUs`、`ULONG Reserved`。
+- `VOID EpiW3cOpen(ULONG Ops)`（owner が受け付ける Op の bit：1 = FILL、2 = COPY）、`BOOLEAN EpiW3cTake(EPI_W3C_JOB*)`、`VOID EpiW3cComplete(const EPI_W3C_JOB*)`、`VOID EpiW3cClose()`。job を公開した後、worker は `EpiGpuSessionWake()` を呼ぶ。
+- worker は完了を**時間の制限なしに**待つ。GPU がまだ root を参照しているかもしれないうちに、worker が root を手放してはいけないから（W-2b と同じ規則）。実行時間の上限（100 ms）は owner が持つ。Close は SMMU の detach の後に呼び、待っている job を STATUS_CANCELLED で返す。
+
+**DXGK 側（私）：**
+
+- CP に任せる条件：opt-in があり、W-3c が無効になっていないこと。そのうえで次をすべて満たす操作だけを CP に任せる。
+  - paging の root が segment 0 で、512 byte 境界、36 bit 未満（W-2b と同じ条件）
+  - VA が 4 byte 境界で、size が 4 byte の倍数で 4 KB 以上
+  - 範囲のすべての page を `EpiVaMap` で引ける
+  - TRANSFER では、転送元と転送先の範囲が重ならない
+  - 条件に合わないものは、今までどおり CPU で実行する（`W3cCpu` に数える）。
+- キャッシュの手入れ（W-2b の `EpiW2Cache` と同じやり方）。VidMem はシステムのページも含めて CPU からは cached で、GPU は一貫性を自動では保てない。
+  - job の前：転送元と転送先のすべての page を clean する。
+  - 完了の後：転送先のすべての page を invalidate する。
+  - 待っている間、worker はその範囲に触らない。
+- 確認（W-3c-0 / -1）：invalidate の後に、上の表の DWORD を CPU で読む。
+- 失敗のときの扱い：job の Status が失敗、または確認が合わないときは、その操作を CPU で実行し直す。fill も、重ならない copy も、やり直してよい。そのうえで W-3c を無効にして、`W3cLastBad` に記録する。
+- trace：`WddmTrace` version 19。v18 の後に次を足す。
+  - `W3cJobs`、`W3cGood`、`W3cCpu`、`W3cRedo`、`W3cDisabled`、`W3cVerifyFail`、`W3cKb`
+  - `W3cSumUs`、`W3cMaxUs`（公開から完了まで。キャッシュの手入れの時間は `W3cCacheUs`）
+  - `W3cLast`、`W3cLastBad`（`EPI_W3C_JOB`）
+- ホスト試験：`tools/smmu_test/w3c_test.cxx`。条件の判定、順序、失敗と確認の不一致のときのやり直し、Close、無効化を確かめる。
+
+**owner 側（ユーザー）：**
+
+- job ごとに、`CP_SMMU_TABLE_UPDATE` で `RootPa`（paging の root）に切り替える（W-2b と同じ）。終わったら boot root に戻す。切り替えで、その context の TLB の古い内容が消えるかどうかは Linux の `a6xx_set_pagetable` で確かめる [U]。CPU が直前に PTE を書いているので、消えないと困る。
+- 2D blit（§9.21.17 の G-5 と同じ `r2d_*` の系統。Turnip の `copy_buffer` / `tu_CmdFillBuffer` と同じ形）：
+  - FILL：R32_UINT。`RB_2D_SRC_SOLID_C0` = Pattern。
+  - COPY：block の大きさは 4 byte（VA と size が 4 の倍数のとき）。
+  - 1 回の blit は 1 行で、幅は最大 0x4000 block。
+  - 先頭の VA は 64 byte に切り下げ、ずれた分は x の座標にする。0x4000 から x を引いた幅ごとに繰り返す。
+  - 複数の行を使った速い形にするかどうかはユーザーが決める [U]。
+- キャッシュ：blit の前後の CCU / UCHE の扱いは、Turnip の `handle_buffer_unaligned_store`、`tu_flush_for_access`、`tu_emit_cache_flush` で確かめる。
+  - 転送先が 64 byte 境界でないか、size が 64 の倍数でないときは、前に CCU を flush して idle を待つ。
+  - 完了の前に、CCU の color を flush（PC_CCU_FLUSH_COLOR_TS）してメモリに書き出し、idle を待つ。
+  - そのうえで、W-3 と同じ fence page の書き込みで完了を知る（IRQ ビットは任意）。
+- 失敗：100 ms 以内に終わらない、SMMU の fault、CP のエラーのときは、Status を失敗にして `EpiW3cComplete` を呼ぶ。GPU が止まっていれば、今までどおり session を止める。
+- ring：W-3 の job（W-3b-2 の pipeline）と同じ ring に、直列に置く。W-3c の job の packet が ring に入る前の W-3 の packet は、先に置いてよい。
+- 診断：job の数、blit の回数、最大の時間、fault の snapshot。
+
+**範囲外：** render の IB（W-5）、W-3c の job を待たずに複数置くこと、PTE の更新を CP で行うこと（いまは CPU_VIRTUAL）、物理アドレスの FILL / TRANSFER、TDR（W-3d）。
+
+**DXGK 側の実装（2026-11-15、実機試験はまだ）：**
+
+- `src/epinephrine/epi_w3c.hxx`：`EPI_W3C_JOB`（64 byte、上の並び）、`EPI_W3C_OP_FILL`（1）、`EPI_W3C_OP_COPY`（2）。`EpiW3cOpen(Ops)` の `Ops` は、この 2 つの値の OR。
+- `src/epinephrine/epi_w3c_worker.inc`（`epi_wddm.cxx` が `EpiRunPteUpdate` の前に include する）：
+  - mailbox は W-2b と同じ形（spin lock、worker のスタック上の request と KEVENT）。`EpiW3cComplete` は、Take された job があるときだけ受け付け、owner からは `Status` と `GpuUs` だけを写す。転送先や大きさは worker が自分の写しで確かめる。`Status` が `STATUS_PENDING` のままなら `STATUS_UNSUCCESSFUL` にする。`EpiW3cClose` は、Take されていてもいなくても、待っている job を `STATUS_CANCELLED` で返す。Close の後の Complete は無視する。
+  - 判定（`EpiW3cRun`）：Op が Open されていて、W-3c が無効でないこと。そのうえで root が segment 0、0 でない、512 byte 境界、2^36 未満。VA が 0 でなく 4 byte 境界で、範囲の終わりが 2^36 以下。size が 4 の倍数で 4 KB 以上。COPY では転送元も同じ条件で、範囲が重ならない（隣り合うのはよい）。
+  - 前処理：転送先のすべての page を `EpiVaMap` で引き、leaf が読み出し専用なら CPU で行う。転送元の page も引く。範囲の中の部分を `EpiW2Cache(..., FALSE)` で clean する。引けない page があれば CPU で行う。clean の途中で止めても害はない。
+  - 公開して `EpiGpuSessionWake`、そして時間の制限なしに待つ。
+  - 後処理：転送先の、範囲の中の部分を page ごとに invalidate する。失敗のときも、CPU でやり直す前に invalidate する。そのあと、転送先と転送元の page の境目で区切った断片ごとに、先頭と最後の DWORD を pattern または転送元と比べる。W-3c-0 と W-3c-1 の確認を兼ねる。
+  - 成功：`W3cGood` と `W3cKb` を数える。`VaFills` / `VaFillKb`（または `VaXfers` / `VaXferKb`）も数え、CPU で行ったときと同じ合計にする。
+  - 失敗（Status が失敗、または確認が合わない）：`W3cRedo` を数え、`W3cDisabled=1` にし、最初の 1 件を `W3cLastBad` に残す。そのうえで `EpiRunFillVirtual` / `EpiRunTransferVirtual` でやり直す。確認が合わないときは、`W3cVerifyFail` を数え、Status を `STATUS_DATA_ERROR` にする。
+  - `W3cCpu` は、mailbox が一度でも Open された後に、CPU で行った操作の数。Open される前の起動では 0 のまま。
+- `EpiWddmRunPaging`：VIRTUAL_FILL と VIRTUAL_TRANSFER は、まず `EpiW3cFill` / `EpiW3cTransfer` を試し、FALSE なら今までどおり CPU で行う。fill の後の `EpiW2Transaction` は変えていない。
+- `WddmTrace` v19（1456 byte）：v18 の後に 10 個の ULONG（`W3cJobs`、`W3cGood`、`W3cCpu`、`W3cRedo`、`W3cDisabled`、`W3cVerifyFail`、`W3cKb`、`W3cSumUs`、`W3cMaxUs`、`W3cCacheUs`）と、`W3cLast` / `W3cLastBad`。`decw1.py` は v19 を読める。
+- ホスト試験 `tools/smmu_test/w3c_test.cxx`（`build.cmd` に追加、10 件）：
+  - Open される前は何も数えない。
+  - FILL と COPY の成功。page の途中から始まる範囲で、clean と invalidate がちょうど範囲を覆うこと、job の中身を確かめる。
+  - Op が Open されていないとき。
+  - 判定に合わない 16 の場合（重なり、穴、読み出し専用、root と VA の条件など）。
+  - owner の失敗、確認の不一致（PENDING のまま返したときを含む）、owner が job の中身を書き換えたときの無視。
+  - Take の前の Close と後の Close、Take のない Complete。
+  - 待っている間に worker が範囲に触らないこと、map と unmap の数が合うことを assert で見る。
+  - 検査をわざと壊すと失敗することを確かめた（最後の DWORD、重なり、invalidate）。
+- ARM64 Release：警告なし。stack check は 489 個の関数で PASS（最大 1904 byte、`EpiGpuProbeRun`）。IRQ の配置の確認も PASS。owner が `EpiW3cOpen` を呼ぶまでは、今までと同じ動作になる。
+
 ## 参照
 
 - 本家 Linux（master）：`drivers/gpu/drm/msm/adreno/{a6xx_gmu.c, a6xx_gmu.xml, a6xx_gpu.c, a6xx_hfi.c, a6xx_hfi.h, a6xx_catalog.c, adreno_gpu.c}`、`drivers/iommu/arm/arm-smmu/{arm-smmu.h, arm-smmu.c}`、`drivers/iommu/io-pgtable-arm.c`、`drivers/clk/qcom/{gpucc-sc7280.c, gcc-sc7280.c}`、`arch/arm64/boot/dts/qcom/{kodiak.dtsi, sm7325-nothing-spacewar.dts}`

@@ -20,31 +20,28 @@ Akatsuki Ephinephrineって言います、Akatsukiは特に由来無くて、Eph
 
 くそったれ！
 
-## 現在の状態（2026-11-08）
+## 開発状況（実機 v143）
 
-- **M1 = 表示専用ドライバ**：Epinephrine が `ACPI\AKAT0001` に入り、内蔵パネル（1080×2400）に Windows の画面を出している。これまでにできたこと：
-  - PCFG から EDID を作る
-  - 実際のリフレッシュレートを使う
-  - VSync（ソフトウェア／INTF1 の割り込み）
-  - 速い CPU 転送
-  - DSI でパネルの明るさを変える
-- **G0/G1 = GPU コアの立ち上げ**（試験用の `EpiGpuProbe` で 1 段ずつ確かめている）：
-  - GPU_CC を読む
-  - CX の電源を入れる
-  - adreno SMMU を設定する
-  - GMU のファームウェアを起動する（FW_INIT_RESULT=0x100）
-  - HFI でメッセージを送り、6 通すべてに ACK が返る
-  - GMU のクロックを 200 MHz にする
-  - **GX の電源を入れて、slumber で切り、後片付けまで通す**（v47、2026-11-08）
-- 次は、GX が ON の間に GPU 本体のレジスタ（chip id など）を読むこと。まだ描画はできない
-- 記録：
-  - 調査と実機の結果：[docs/g0/G0_GPU_SURVEY.md](docs/g0/G0_GPU_SURVEY.md)
-  - SMMU／GMU の API：[docs/g0/G1C_SMMU_GMU_API.md](docs/g0/G1C_SMMU_GMU_API.md)
-- M1 の範囲・決定・計画は [docs/m1/](docs/m1/) にある
-  - [AKATSUKI_M1_SCOPE.md](docs/m1/AKATSUKI_M1_SCOPE.md) — 範囲と設計規則
-  - [AKATSUKI_M1_DECISIONS.md](docs/m1/AKATSUKI_M1_DECISIONS.md) — 未決 5 点の決定
-  - [AKATSUKI_M1_PLAN.md](docs/m1/AKATSUKI_M1_PLAN.md) — 作業パッケージへの分解
-- 構想全体は [docs/CONCEPT.md](docs/CONCEPT.md)
+Nothing Phone (1) の内蔵パネルに Windows の画面を表示し、Adreno でテクスチャ描画や GMEM を使った連続描画を実機検証した。一般の Direct3D アプリ向けの GPU アクセラレーションは開発中。
+
+- **実機確認済みの v133a** では、WDDM のフェンス 57 件すべてを GPU 割り込みで完了した。同時処理は最大 4 件で、CPU へのフォールバックは 0 件。[W-3b-2 の仕様](docs/g0/W3B2_OWNER.md)
+- **v134** では、ページング時のメモリ初期化（FILL）とコピー（COPY）を GPU に渡す機能を追加した。実機の併用試験で FILL 14 件と COPY 4 件がすべてサンプル検査に合格し、同時処理中のフェンスは最大 8 件に達した。[実機試験の結果](docs/g0/W3C_DEVICE.md)と[W-3c の仕様と診断](docs/g0/W3C_OWNER.md)を参照。
+
+- **v135** で転送範囲の両端だけを検査する試験モードを追加。実機で 18 件を処理したが、PagingError 1 件は未解明。従来の検査も選択できる。
+- **v136** でタイムアウト時に GPU の停止を確認して CPU 処理へ戻す経路を追加。実機では通常の CPU 経路を確認した。実際の TDR と GPU の再起動は未検証。[実測値と復旧設計](docs/g0/W3D_RECOVERY.md)
+- **v137〜v139** で計画停止と GPU タイムアウト後の CPU 引き継ぎを実機確認。v139 ではフェンス 20 のページングレコード長が 0 になり、8 MiB の FILL も期限超過した。W-3c の安定化と W-3d の復旧試験を継続中。
+- **v140** でフェンス 20 の提出範囲に一致する構築履歴を別のバッファで確認。GPU は 8 件成功後に CPU へ引き継ぎ、タイムアウトは再現しなかった。当時はページングエラーが残っていた。[再現条件とログの読み方](docs/g0/W3D_RECOVERY.md#v140)
+- **v141** でページングバッファの取り違えを修正。実機で 57 件すべての提出範囲が一致し、PagingError は 0 件。欠けていた 2,532 エントリの更新が戻った。[実装と検証結果](docs/g0/W3D_RECOVERY.md#v141)
+- **v142** の再試験で GPU が FILL 14 件と COPY 4 件を全件処理し、ページングエラーは 0 件。初回の SMMU 初期化失敗は未解明。[試験条件と結果](docs/g0/W3D_RECOVERY.md#v142)
+- **v143** はサインイン前の実機で GPU 処理 18 件の後も稼働し、11 分の上限で正常停止。生存確認 5,926/5,926 回。追加の FILL/COPY は発生しなかった。[継続試験の結果](docs/g0/W3D_RECOVERY.md#v143)
+
+## 開発を再開するには
+
+1. [ソースの構成と処理の流れ](src/README.md) で変更箇所を確認する。
+2. Visual Studio の x64 開発者コマンドプロンプトで、リポジトリ直下から `tools\smmu_test\build.cmd vs` を実行する。端末を接続せずに SMMU、GMU、W-3、W-3c、割り込みをテストできる。
+3. ARM64 ドライバのビルドには EWDK を使う。ホストテストだけではドライバ全体のコンパイルや実機での動作は検証できない。
+
+調査記録は [GPU の実験履歴](docs/g0/G0_GPU_SURVEY.md)、[SMMU と GMU の API](docs/g0/G1C_SMMU_GMU_API.md)、[表示専用ドライバの設計](docs/m1/)、[プロジェクトの構想](docs/CONCEPT.md) を参照。
 
 ## 設計の要点（M1）
 

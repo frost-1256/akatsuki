@@ -417,6 +417,17 @@ static void (*w3IrqNotify)(ULONG)=nullptr;
 static bool w3Active=false,w3Hang=false,w3WrongFence=false;
 static volatile ULONG* w3Fence=nullptr;
 static ULONG w3Pubs=0;
+static bool w3cPeer=false,w3cDetached=false,w3cDirty=false,w3cIdle=true;
+static ULONGLONG w3cRoot=0x1000080000000ULL,w3cUserRoot=0x180000200ULL;
+static const ULONGLONG w3cMemoryBase=0xF00000000ULL;
+static std::vector<ULONG> w3cMemory(0x80000/4,0);
+static ULONG w3cRegs[0xB500]={};
+static ULONG w3cSubmits=0,w3cSwitches=0,w3cBlits=0,w3cFlushes=0,w3cPacketUs=20,w3cHangSubmit=0;
+static ULONG w3cLastStamp=0;
+static ULONG* w3cInjectFsr=nullptr;
+static bool w3cCpError=false;
+static void W3cExecute(ULONG,ULONG);
+
 // W-2b transport peer: decode the actual ring and IB, checking parity, roots,
 // address-space selection, switch-back order and high aliases independently.
 static bool w2Active=false,w2Hang=false;
@@ -573,6 +584,76 @@ static void W3PipeComplete(ULONG through) {
     }
     if(seen && w3IrqNotify) w3IrqNotify(seen);
 }
+static ULONG& W3cMemory(ULONGLONG va) {
+    assert(!(va&3) && va>=w3cMemoryBase && va-w3cMemoryBase<w3cMemory.size()*4);
+    return w3cMemory[static_cast<size_t>((va-w3cMemoryBase)/4)];
+}
+static unsigned W3cBits(ULONG v) {unsigned n=0;while(v){n+=v&1;v>>=1;}return n;}
+static void W3cExecute(ULONG pos,ULONG target) {
+    ++w3cSubmits; testInterruptTime+=static_cast<ULONGLONG>(w3cPacketUs)*10;
+    if(w3cSubmits==w3cHangSubmit) return;
+    const ULONG n=(target+4096-pos)%4096;
+    const auto word=[&](ULONG i) {assert(i<n); return g2Ring[(pos+i)%4096];};
+    for(ULONG i=0;i<n;) {
+        const ULONG h=word(i++);
+        if((h>>28)==4) {
+            const ULONG reg=(h>>8)&0x3FFFF,count=h&0x7F;
+            assert(((W3cBits(reg)+(h>>27&1))&1)==1 && ((W3cBits(count)+(h>>7&1))&1)==1);
+            assert(count==1 && reg<RTL_NUMBER_OF(w3cRegs) && reg!=0xE19 && reg!=0xF400);
+            if(reg==0x8E07) assert(w3cIdle);
+            w3cRegs[reg]=word(i++); continue;
+        }
+        assert((h>>28)==7);
+        const ULONG op=(h>>16)&0x7F,count=h&0x3FFF;
+        assert(((W3cBits(op)+(h>>23&1))&1)==1 && ((W3cBits(count)+(h>>15&1))&1)==1);
+        if(op==0x26) {assert(count==0); w3cIdle=true;}
+        else if(op==0x53) {
+            assert(count==4 && !w3cDirty && w3cIdle);
+            w3cRoot=word(i)|(static_cast<ULONGLONG>(word(i+1))<<32);
+            assert(word(i+2)==0 && word(i+3)==0);
+            assert(w3cRoot==(w3cSwitches%2==0 ? w3cUserRoot|(2ULL<<48) : 0x1000080000000ULL));
+            if(w3cSwitches%2) assert(w3cLastStamp==1);
+            ++w3cSwitches; // table-update TLB invalidate is required on EACH entry, even same RootPa
+        } else if(op==0x46) {
+            const ULONG event=word(i); assert(!(event&0x80000000)); // W-3c never alters W-3 Seq IRQs
+            if(event==0x19) assert(!w3cDirty && w3cIdle);
+            if(event==0x1D) {assert(count==4); w3cDirty=false; w3cIdle=false; ++w3cFlushes;}
+            if(count==4) {
+                const ULONGLONG va=word(i+1)|(static_cast<ULONGLONG>(word(i+2))<<32);
+                assert(va==0xFFFFFFFF70300008ULL || va==0xFFFFFFFF7030000CULL);
+                if(event==4) assert(!w3cDirty && w3cIdle);
+                w3Fence[(va&0xFFF)/4]=word(i+3);
+                if((va&0xFFF)==8) {w3cLastStamp=word(i+3); if(w3cLastStamp==2) assert(w3cRoot==0x1000080000000ULL);}
+            } else assert(count==1 && (event==0x19 || event==0x31));
+        } else if(op==0x2C) {
+            assert(count==1 && word(i)==3 && w3cIdle);
+            assert(w3cRoot==(w3cUserRoot|(2ULL<<48)));
+            const bool fill=(w3cRegs[0x8C00]&0x80)!=0;
+            assert(w3cRegs[0x8C00]==(fill ? 0x07F04B80UL : 0x07F04B00UL));
+            assert(w3cRegs[0x8400]==w3cRegs[0x8C00] && w3cRegs[0xACC0]==0xF25C);
+            assert(w3cRegs[0x8C17]==0x4B && w3cRegs[0x8C1A]==0 && w3cRegs[0x8C01]==0);
+            const ULONG dx=w3cRegs[0x8405],end=w3cRegs[0x8406],width=end-dx+1,sx=w3cRegs[0x8401]>>8;
+            assert(dx<16 && width && dx+width<=0x4000 && (end>>16)==0);
+            ULONGLONG dst=w3cRegs[0x8C18]|(static_cast<ULONGLONG>(w3cRegs[0x8C19])<<32);
+            assert(!(dst&63)); dst+=dx*4;
+            ULONGLONG src=0;
+            if(!fill) {
+                assert(w3cRegs[0xB4C0]==0x50004B && w3cRegs[0xB4C1]==((sx+width)|0x8000) && w3cRegs[0xB4C4]==0);
+                assert(sx<16 && sx+width<=0x4000 && w3cRegs[0x8402]==((sx+width-1)<<8));
+                assert(!w3cRegs[0x8403] && !w3cRegs[0x8404]);
+                src=w3cRegs[0xB4C2]|(static_cast<ULONGLONG>(w3cRegs[0xB4C3])<<32);
+                assert(!(src&63)); src+=sx*4;
+            }
+            for(ULONG x=0;x<width;++x) W3cMemory(dst+4*x)=fill ? w3cRegs[0x8C2C] : W3cMemory(src+4*x);
+            ++w3cBlits; w3cDirty=true; w3cIdle=false;
+            if(w3cInjectFsr) *w3cInjectFsr|=2;
+            if(w3cCpError) *GmuCfgReg(0x201)|=1UL<<9;
+        } else assert(false);
+        i+=count;
+    }
+    assert(w3cIdle && !w3cDirty);
+    *GmuCfgReg(0x806)=target; *g2Shadow=target; *GmuCfgReg(0x92A)=0; *GmuCfgReg(0x210)=1;
+}
 inline ULONG GmuMmioRead(volatile ULONG* p) {
     if(D1BandPointer(p)) return *p;
     if(a1Pending!=0xFFFFFFFF && a1Pending==a1ResumeFrame && !a1ResumeUsed) {
@@ -601,6 +682,10 @@ inline void GmuMmioWrite(volatile ULONG* p,ULONG v) {
     }
     ++gmuWrites;
     assert(p!=GmuCfgReg(0x38)); // MASK is never written, including in G-3c
+    if(w3cPeer && p==GmuCfgReg(0x807)) {
+        const ULONG pos=*p; *p=v; gPages[2][0x313]=0;
+        p1ExtraWords+=(v+4096-pos)%4096; W3cExecute(pos,v); return;
+    }
     if(w3PipePeer && p==GmuCfgReg(0x807) && g2Ring[*p]==0x70460004) {
         const ULONG pos=*p,count=(v+4096-pos)%4096;
         const bool trial=g2Ring[(pos+2)%4096]==0x70300004;

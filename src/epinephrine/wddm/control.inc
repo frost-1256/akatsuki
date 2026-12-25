@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: MIT
+// Portions Copyright (c) Microsoft Corporation. See ../LICENSE-ROS-MIT.txt and ../epi_wddm.cxx.
+// Included by ../epi_wddm.cxx in declaration order.
+NTSTATUS APIENTRY EpiWddmPreemptCommand(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_PREEMPTCOMMAND p)
+{
+    EPI_WDDM* W = EpiW(hAdapter);
+    if (W == NULL) { return STATUS_DEVICE_NOT_READY; }
+    EpiDdi(W, EpiDdiPreemptCommand);
+    // DMA buffer boundary: drop what has not started; the worker reports DMA_PREEMPTED after the running buffer.
+    KIRQL irql;
+    KeAcquireSpinLock(&W->QueueLock, &irql);
+    if (W->ResetState) { KeReleaseSpinLock(&W->QueueLock, irql); return STATUS_DEVICE_NOT_READY; }
+    while (!IsListEmpty(&W->Queue))
+    {
+        auto* s=CONTAINING_RECORD(RemoveHeadList(&W->Queue),EPI_DMA_SUB,Entry);
+        EpiFinishRange(s->Slot,s->Start,s->End,true);
+        InsertTailList(&W->Free,&s->Entry);
+    }
+    W->PreemptPending = TRUE;
+    W->PreemptFence = p->PreemptionFenceId;
+    KeReleaseSpinLock(&W->QueueLock, irql);
+    KeSetEvent(&W->WorkEvent, 0, FALSE);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY EpiWddmQueryCurrentFence(IN_CONST_HANDLE hAdapter, INOUT_PDXGKARG_QUERYCURRENTFENCE p)
+{
+    EPI_WDDM* W = EpiW(hAdapter);
+    if (W == NULL) { return STATUS_DEVICE_NOT_READY; }
+    EpiDdi(W, EpiDdiQueryCurrentFence);
+    p->CurrentFence = (UINT)W->LastDoneFence;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY EpiWddmResetFromTimeout(IN_CONST_HANDLE hAdapter)
+{
+    EPI_WDDM* W = EpiW(hAdapter);
+    if (W == NULL) { return STATUS_DEVICE_NOT_READY; }
+    EpiDdi(W, EpiDdiResetFromTimeout);
+    EPI_COUNT(W, Resets);
+    return EpiResetAdapter(W,NULL);
+}
+
+NTSTATUS APIENTRY EpiWddmRestartFromTimeout(IN_CONST_HANDLE hAdapter)
+{
+    EPI_WDDM* W = EpiW(hAdapter);
+    if (W == NULL) { return STATUS_DEVICE_NOT_READY; }
+    EpiDdi(W, EpiDdiRestartFromTimeout);
+    return EpiResumeCpu(W);
+}
+
+NTSTATUS APIENTRY EpiWddmEscape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_ESCAPE p)
+{
+    UNREFERENCED_PARAMETER(p);
+    EPI_WDDM* W = EpiW(hAdapter);
+    if (W != NULL) { EpiDdi(W, EpiDdiEscape); }
+    return STATUS_NOT_SUPPORTED;
+}
+
+NTSTATUS APIENTRY EpiWddmCollectDbgInfo(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_COLLECTDBGINFO p)
+{
+    UNREFERENCED_PARAMETER(p);
+    EPI_WDDM* W = EpiW(hAdapter);
+    if (W != NULL) { EpiDdi(W, EpiDdiCollectDbgInfo); }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY EpiWddmGetNodeMetadata(IN_CONST_HANDLE hAdapter, UINT NodeOrdinal, OUT_PDXGKARG_GETNODEMETADATA p)
+{
+    EPI_WDDM* W = EpiW(hAdapter);
+    if (W != NULL) { EpiDdi(W, EpiDdiGetNodeMetadata); }
+    RtlZeroMemory(p, sizeof(*p));
+    p->EngineType = DXGK_ENGINE_TYPE_3D;
+    RtlStringCbPrintfW(p->FriendlyName, sizeof(p->FriendlyName), L"3DNode%02X", NodeOrdinal);
+    p->GpuMmuSupported = (W != NULL && W->Profile == EPI_WDDM_PROFILE_GPUMMU) ? TRUE : FALSE;
+    return STATUS_SUCCESS;
+}
+
+// ---- W-1b: engine reset, power, clock, process and GpuMmu DDIs (ROS / COS DDI table) ----
+
+NTSTATUS APIENTRY EpiWddmQueryDependentEngineGroup(IN_CONST_HANDLE hAdapter, INOUT_DXGKARG_QUERYDEPENDENTENGINEGROUP p)
+{
+    EPI_WDDM* W = EpiW(hAdapter);
+    if (W == NULL) { return STATUS_DEVICE_NOT_READY; }
+    EpiDdi(W, EpiDdiQueryDependentEngineGroup);
+    p->DependentNodeOrdinalMask = 0;   // ROS
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY EpiWddmQueryEngineStatus(IN_CONST_HANDLE hAdapter, INOUT_PDXGKARG_QUERYENGINESTATUS p)
+{
+    EPI_WDDM* W = EpiW(hAdapter);
+    if (W == NULL) { return STATUS_DEVICE_NOT_READY; }
+    EpiDdi(W, EpiDdiQueryEngineStatus);
+    p->EngineStatus.Responsive = 1;    // the CPU engine always runs (ROS, COS)
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY EpiWddmResetEngine(IN_CONST_HANDLE hAdapter, INOUT_PDXGKARG_RESETENGINE p)
+{
+    EPI_WDDM* W = EpiW(hAdapter);
+    if (W == NULL) { return STATUS_DEVICE_NOT_READY; }
+    EpiDdi(W, EpiDdiResetEngine);
+    EPI_COUNT(W, EngineResets);
+    return EpiResetAdapter(W,&p->LastAbortedFenceId);
+}
+
+NTSTATUS APIENTRY EpiWddmCancelCommand(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_CANCELCOMMAND p)
+{
+    UNREFERENCED_PARAMETER(p);
+    EPI_WDDM* W = EpiW(hAdapter);
+    if (W != NULL) { EpiDdi(W, EpiDdiCancelCommand); }
+    return STATUS_NOT_IMPLEMENTED;     // CancelCommandAware is not set (ROS)
+}
+
+NTSTATUS APIENTRY EpiWddmSetPowerComponentFState(IN_CONST_HANDLE DriverContext, UINT ComponentIndex, UINT FState)
+{
+    UNREFERENCED_PARAMETER(ComponentIndex);
+    UNREFERENCED_PARAMETER(FState);
+    EPI_WDDM* W = EpiW(DriverContext);
+    if (W != NULL) { EpiDdi(W, EpiDdiSetPowerComponentFState); }
+    return STATUS_SUCCESS;             // no power components (NUMPOWERCOMPONENTS = 0)
+}
+
+NTSTATUS APIENTRY EpiWddmPowerRuntimeControlRequest(IN_CONST_HANDLE DriverContext, IN LPCGUID PowerControlCode,
+                                                    IN OPTIONAL PVOID InBuffer, IN SIZE_T InBufferSize,
+                                                    OUT OPTIONAL PVOID OutBuffer, IN SIZE_T OutBufferSize,
+                                                    OUT OPTIONAL PSIZE_T BytesReturned)
+{
+    UNREFERENCED_PARAMETER(PowerControlCode);
+    UNREFERENCED_PARAMETER(InBuffer);
+    UNREFERENCED_PARAMETER(InBufferSize);
+    UNREFERENCED_PARAMETER(OutBuffer);
+    UNREFERENCED_PARAMETER(OutBufferSize);
+    if (BytesReturned != NULL) { *BytesReturned = 0; }
+    EPI_WDDM* W = EpiW(DriverContext);
+    if (W != NULL) { EpiDdi(W, EpiDdiPowerRuntimeControlRequest); }
+    return STATUS_NOT_SUPPORTED;
+}
+
+NTSTATUS APIENTRY EpiWddmCalibrateGpuClock(IN_CONST_HANDLE hAdapter, IN UINT32 NodeOrdinal, IN UINT32 EngineOrdinal,
+                                           OUT_PDXGKARG_CALIBRATEGPUCLOCK p)
+{
+    UNREFERENCED_PARAMETER(NodeOrdinal);
+    UNREFERENCED_PARAMETER(EngineOrdinal);
+    EPI_WDDM* W = EpiW(hAdapter);
+    if (W != NULL) { EpiDdi(W, EpiDdiCalibrateGpuClock); }
+    // The CPU engine's clock is the CPU performance counter.
+    LARGE_INTEGER f;
+    const LARGE_INTEGER t = KeQueryPerformanceCounter(&f);
+    RtlZeroMemory(p, sizeof(*p));
+    p->GpuFrequency = (ULONGLONG)f.QuadPart;
+    p->GpuClockCounter = (ULONGLONG)t.QuadPart;
+    p->CpuClockCounter = (ULONGLONG)t.QuadPart;
+    return STATUS_SUCCESS;
+}
+
+VOID APIENTRY EpiWddmSetStablePowerState(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_SETSTABLEPOWERSTATE p)
+{
+    UNREFERENCED_PARAMETER(p);
+    EPI_WDDM* W = EpiW(hAdapter);
+    if (W != NULL) { EpiDdi(W, EpiDdiSetStablePowerState); }
+}
+
+NTSTATUS EpiWddmNotifyAcpiEvent(IN_CONST_PVOID MiniportDeviceContext, IN_DXGK_EVENT_TYPE EventType, IN_ULONG Event,
+                                IN_PVOID Argument, OUT_PULONG AcpiFlags)
+{
+    UNREFERENCED_PARAMETER(EventType);
+    UNREFERENCED_PARAMETER(Event);
+    UNREFERENCED_PARAMETER(Argument);
+    *AcpiFlags = 0;
+    EPI_WDDM* W = EpiW(const_cast<PVOID>(MiniportDeviceContext));
+    if (W != NULL) { EpiDdi(W, EpiDdiNotifyAcpiEvent); }
+    return STATUS_SUCCESS;
+}
+
+// WDDM 2.4 display diagnostics (section 9.21.81). Registered in v97 on the guess that they caused the WDDM 2.4
+// StartDevice failure; they are never called (v97 and v98 still fail). No diagnostic types are offered and every
+// reporting request is accepted as a no-op.
+NTSTATUS APIENTRY EpiWddmQueryDiagnosticTypesSupport(IN_CONST_PVOID MiniportDeviceContext,
+                                                     INOUT_PDXGKARG_QUERYDIAGNOSTICTYPESSUPPORT p)
+{
+    RtlZeroMemory(&p->NoninvasiveTypes, sizeof(p->NoninvasiveTypes));
+    RtlZeroMemory(&p->InvasiveTypes, sizeof(p->InvasiveTypes));
+    EPI_WDDM* W = EpiW(const_cast<PVOID>(MiniportDeviceContext));
+    if (W != NULL) { EpiDdi(W, EpiDdiQueryDiagnosticTypesSupport); }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY EpiWddmControlDiagnosticReporting(IN_CONST_PVOID MiniportDeviceContext,
+                                                    IN_PDXGKARG_CONTROLDIAGNOSTICREPORTING p)
+{
+    UNREFERENCED_PARAMETER(p);
+    EPI_WDDM* W = EpiW(const_cast<PVOID>(MiniportDeviceContext));
+    if (W != NULL) { EpiDdi(W, EpiDdiControlDiagnosticReporting); }
+    return STATUS_SUCCESS;
+}
+
+// WDDM 2.4 exclusive access (section 9.21.83). Microsoft's IOMMU-based GPU isolation page says a WDDM 2.4 KMD must
+// implement this pair; dxgkrnl calls it around an IOMMU domain switch, with the scheduler suspended, and the GPU must
+// not touch system memory in between. The v98 split test showed that DRIVERCAPS.WDDMVersion >= 2.4 (not the DDI
+// version) makes StartDevice fail with no DDI called, and these two were still NULL.
+// W-1 submits nothing to the GPU (the CP is not started), so there is nothing to quiesce and both are no-ops. Once GPU
+// work runs, Begin must wait for the GPU to be idle and stop its DMA; that part belongs to the GPU code, not here.
+NTSTATUS APIENTRY EpiWddmBeginExclusiveAccess(IN_CONST_HANDLE hAdapter, IN_PDXGKARG_BEGINEXCLUSIVEACCESS p)
+{
+    UNREFERENCED_PARAMETER(p);
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiBeginExclusiveAccess); }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY EpiWddmEndExclusiveAccess(IN_CONST_HANDLE hAdapter, IN_PDXGKARG_ENDEXCLUSIVEACCESS p)
+{
+    UNREFERENCED_PARAMETER(p);
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiEndExclusiveAccess); }
+    return STATUS_SUCCESS;
+}
+
+// WDDM 2.4 virtual machine data (section 9.21.84). v99 still failed with ExclusiveAccess registered (never called).
+// The compute-only sample (COS, WDDM 2.6) registers exactly one WDDM 2.4 DDI, this one, and fails it; the WDDM 2.4
+// StartDevice failure comes right before "GPU virtualization initialization". Epinephrine has no GPU
+// paravirtualization, so a call is recorded and refused.
+NTSTATUS APIENTRY EpiWddmSetVirtualMachineData(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_SETVIRTUALMACHINEDATA p)
+{
+    UNREFERENCED_PARAMETER(p);
+    EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
+    if (W != NULL) { EpiDdi(W, EpiDdiSetVirtualMachineData); }
+    return STATUS_NOT_SUPPORTED;
+}
+
+VOID EpiWddmControlEtwLogging(IN_BOOLEAN Enable, IN_ULONG Flags, IN_UCHAR Level)
+{
+    UNREFERENCED_PARAMETER(Enable);
+    UNREFERENCED_PARAMETER(Flags);
+    UNREFERENCED_PARAMETER(Level);
+}
+
+NTSTATUS APIENTRY EpiWddmFormatHistoryBuffer(IN_CONST_HANDLE hContext, IN DXGKARG_FORMATHISTORYBUFFER* p)
+{
+    UNREFERENCED_PARAMETER(p);
+    EPI_WDDM_CONTEXT* c = EpiCtx(hContext);
+    if (c != NULL) { EpiDdi(c->Dev->W, EpiDdiFormatHistoryBuffer); }
+    return STATUS_NOT_SUPPORTED;       // no history buffers are written
+}

@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: MIT
+"""Decode a raw EpiDiag/GpuWddmBlit REG_BINARY export (W-3c v1)."""
+import argparse
+import json
+from pathlib import Path
+import struct
+
+
+def decode(data):
+    if len(data) != 400 or struct.unpack_from("<II", data) != (1, 400):
+        raise ValueError("expected a 400-byte GpuWddmBlit v1 record")
+    jobs, good, failed, blits, flushes, peak, total = struct.unpack_from("<6IQ", data, 8)
+    stage, fence, pos, target = struct.unpack_from("<4I", data, 384)
+
+    def job(offset):
+        op, flags, root, gen, dst, src, size, pattern, status, us, _ = struct.unpack_from(
+            "<2I5Q4I", data, offset)
+        if not op:
+            return None
+        return dict(op={1: "FILL", 2: "COPY"}.get(op, op), flags=flags,
+                    root=hex(root), generation=gen, dst=hex(dst), src=hex(src),
+                    size=size, pattern=hex(pattern), status=f"0x{status:08X}", gpu_us=us)
+
+    rptr, wptr, shadow, remaining, _, done = struct.unpack_from("<6I", data, 224)
+    return dict(after=dict(rptr=rptr, wptr=wptr, shadow=shadow, remaining=remaining, done=done),
+                jobs=jobs, good=good, failed=failed, blits=blits, pre_flushes=flushes,
+                max_us=peak, sum_us=total, last=job(40), first_bad=job(104),
+                stage={0: "preflight", 1: "data", 2: "restoring", 3: "boot verified"}.get(stage, stage),
+                fence_seen=fence, ring_pos=pos, ring_target=target)
+
+
+def decode_worker(data):
+    """WddmTrace v19 (epi_wddm.hxx), in DWORD units. Counts are cumulative."""
+    if len(data) != 1456 or struct.unpack_from("<I", data)[0] != 19:
+        raise ValueError("expected a 1456-byte WddmTrace v19 record")
+    words = struct.unpack("<364I", data)
+    result = {}
+    for start, names in (
+        (1, "mode start_status"),
+        (83, "paging_buffers physical_fills physical_transfers offset_transfers discards maps unmaps other paging_errors"),
+        (153, "pte_updates pte_entries pte_bad tlb_flushes"),
+        (176, "run_fail_reason run_fail_kind run_fail_size run_fail_start run_fail_end"),
+        (99, "submitted_fence done_fence"),
+        (106, "resets"),
+        (166, "engine_resets"),
+        (157, "fills fill_kib transfers transfer_kib walk_fail map_fail"),
+        (221, "w2_attempts w2_good w2_cache_cleans"),
+        (258, "w2_disabled"),
+        (181, "paging_va_records paging_va_hits paging_va_miss"),
+        (259, "fence_jobs fence_good fence_fallback fence_disabled"),
+        (314, "irq_fences duplicates unknown last_irq max_inflight drained"),
+        (322, "jobs verified cpu redo disabled verify_fail verified_kib sum_us max_us cache_us"),
+    ):
+        for index, name in enumerate(names.split(), start):
+            result[name] = words[index]
+    return result
+
+
+def decode_fault(data):
+    """First failing paging record. Header fields are absent when the cursor is outside the range."""
+    if len(data) != 48 or struct.unpack_from("<I", data)[0] != 1:
+        raise ValueError("expected a 48-byte WddmFirstFault v1 record")
+    sites = ("fill_alignment fill_va transfer_va buffer_bounds record_bounds pte_size "
+             "op_size aperture_fill vidmem_fill physical_transfer unknown_op map_bounds "
+             "unmap_bounds changed_header").split()
+    fields = ("version site fence start end cursor built_kind built_bytes "
+              "seen_kind seen_bytes pte_updates pte_entries").split()
+    rec = dict(zip(fields, struct.unpack("<12I", data)))
+    if rec["site"] < len(sites):
+        rec["reason"] = sites[rec["site"]]
+    return rec
+
+
+def decode_samples(data):
+    """v142 controlled 18-job handoff. Unissued slots are zero."""
+    if len(data) != 18 * 32:
+        raise ValueError("expected 18 GpuWddmSamples records")
+    rows = []
+    for index, row in enumerate(struct.iter_unpack("<8I", data), 1):
+        op, size, status, us, packets, peak, gap, stage = row
+        if not op:
+            continue
+        rows.append(dict(job=index, op={1: "FILL", 2: "COPY"}.get(op, op),
+                         size=size, status=f"0x{status:08X}", gpu_us=us,
+                         packets=packets, peak_us=peak, max_gap_us=gap, stage=stage))
+    return rows
+
+
+def decode_history(data):
+    """Continuous owner trace. Counts include failed submissions."""
+    if len(data) != 592:
+        raise ValueError("expected 592 bytes of GpuWddmHistory")
+    version, total, fills, copies = struct.unpack_from("<4I", data)
+    if version != 1 or fills + copies != total:
+        raise ValueError("unexpected GpuWddmHistory version or totals")
+    slots = {row["job"]: row for row in decode_samples(data[16:])}
+    recent = []
+    for seq in range(max(1, total - 17), total + 1):
+        slot = 1 + (seq - 1) % 18
+        if slot not in slots:
+            raise ValueError("missing history slot")
+        recent.append(dict(slots[slot], job=seq))
+    return dict(total=total, fills=fills, copies=copies, recent=recent)
+
+
+def decode_session(data):
+    """GMU_P1_TRACE counters, excluding CP and register snapshots."""
+    if len(data) != 372:
+        raise ValueError("expected 372 bytes of GpuSession")
+    names = ("state cause reason checks stop_ms stop_timeout teardown keep_cx "
+             "return_ms uptime_ms beat_max_us beat_total_us beats_submitted beats_done "
+             "beats_after_return fail_beat fail_fence slot_bad slot_first_beat "
+             "fence_backwards wraps last_fence")
+    return dict(zip(names.split(), struct.unpack_from("<22I", data, 140)))
+
+
+def decode_detail(data, timing):
+    if len(data) != 40:
+        raise ValueError("expected 40 bytes of v140 detail")
+    values = struct.unpack("<10I", data)
+    if timing and values[0] != 1:
+        raise ValueError("expected GpuWddmTiming v1")
+    names = ("version job packets start_us last_us peak_us peak_packet polls pointers_and_fence_ready max_gap_us"
+             if timing else
+             "build_seq selected_runs other_runs newest_other_seq other_kind other_bytes jobs good redo cpu")
+    return dict(zip(names.split(), values))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("record", type=Path)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--fault", action="store_true", help="read WddmFirstFault v1")
+    group.add_argument("--worker", action="store_true", help="read WddmTrace v19 instead")
+    group.add_argument("--timing", action="store_true", help="read GpuWddmTiming")
+    group.add_argument("--range", action="store_true", help="read WddmFirstRange")
+    group.add_argument("--samples", action="store_true", help="read GpuWddmSamples")
+    group.add_argument("--history", action="store_true", help="read GpuWddmHistory")
+    group.add_argument("--session", action="store_true", help="read GpuSession")
+    args = parser.parse_args()
+    try:
+        reader = decode_fault if args.fault else decode_worker if args.worker else decode
+        if args.samples:
+            reader = decode_samples
+        if args.history:
+            reader = decode_history
+        if args.session:
+            reader = decode_session
+        data = args.record.read_bytes()
+        result = decode_detail(data, args.timing) if args.timing or args.range else reader(data)
+        print(json.dumps(result, indent=2))
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))

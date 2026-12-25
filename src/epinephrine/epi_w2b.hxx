@@ -15,6 +15,7 @@ static_assert(sizeof(EPI_W2B_JOB)==64,"W-2b job/trace ABI");
 VOID EpiW2bOpen();
 BOOLEAN EpiW2bTake(EPI_W2B_JOB* Job);
 VOID EpiW2bComplete(const EPI_W2B_JOB* Job);
+VOID EpiW2bStopAccepting(); // never wakes or releases a borrowed root
 VOID EpiW2bClose(); // only after no GPU reference to a borrowed root can remain
 
 // Separate versioned diagnostic: keep the 64-byte job/WddmTrace ABI unchanged.

@@ -20,6 +20,24 @@ NTSTATUS EpiGpuIrqWaitDelivery(EPI_GPU_IRQ_TRACE* t,ULONG) {
     ++irqWaits; if (!w3b1Events) return STATUS_IO_TIMEOUT;
     t->TrialDone=1; return STATUS_SUCCESS;
 }
+static ULONG w3cOpenOps=0,w3cOpens=0,w3cCompletes=0,w3cCloses=0;
+static ULONG w3cRepeatUntil=0;
+static bool w3cQueued=false,w3cTaken=false;
+static EPI_W3C_JOB w3cRequest={};
+VOID EpiW3cOpen(ULONG ops); // defined after W-3 mailbox state below
+BOOLEAN EpiW3cTake(EPI_W3C_JOB* j) {
+    if(!w3cOpenOps || !w3cQueued || w3cTaken) return false;
+    *j=w3cRequest; w3cTaken=true; w3cPeer=true; return true;
+}
+VOID EpiW3cComplete(const EPI_W3C_JOB* j) {
+    assert(w3cTaken && (w3cDetached || w3cRoot==0x1000080000000ULL));
+    w3cRequest=*j; ++w3cCompletes; w3cTaken=w3cQueued=w3cPeer=false;
+    if (w3cCompletes<w3cRepeatUntil && !w3cDetached && NT_SUCCESS(j->Status)) { w3cQueued=true; }
+}
+VOID EpiW3cClose() {
+    assert(w3cDetached); ++w3cCloses; w3cOpenOps=0;
+    w3cTaken=w3cQueued=w3cPeer=false;
+}
 // P-2 present-side stubs (the real ones are in epi_gpu.cxx / epi_present.cxx): a scripted mailbox. Every request taken must be
 // completed exactly once, and SourceReleased must come before a successful completion.
 struct P2ReqRec { ULONG AtWait; std::vector<EPI_P2_RECT> Rects; const UCHAR* Src; LONG Pitch; bool Taken=false,Released=false,Done=false; NTSTATUS Status=1; ULONG Chunks=0,MaxInFlight=0,FailReason=0; };
@@ -38,6 +56,10 @@ static void ModelW3PipeIrq(ULONG seq) {
 }
 static bool w3Open=false,w3WakePending=false;
 static ULONG w3Opens=0,w3Closes=0,w3Wakes=0,w3Completed=0;
+static bool w3cStopped=false;
+VOID EpiW3cStopAccepting() { w3cStopped=true; }
+VOID EpiW3cOpen(ULONG ops) {w3cStopped=false; assert(w3Open); w3cOpenOps=ops; ++w3cOpens;}
+
 static ULONG w3IrqCompleted=0;
 static bool w3DropIrq=false;
 static void ModelW3IrqDpc(ULONG seq) {
@@ -155,12 +177,13 @@ NTSTATUS EpiSmmuQueryWddm(EPI_SMMU* c,ULONGLONG* root) {
     *root=0x1000080000000ULL; return 0;
 }
 static bool w2VerifyFail=false;
-NTSTATUS EpiSmmuVerifyWddmBoot(EPI_SMMU*) { return w2VerifyFail ? STATUS_IO_DEVICE_ERROR : 0; }
+NTSTATUS EpiSmmuVerifyWddmBoot(EPI_SMMU*) { return (w2VerifyFail || (w3cPeer && w3cRoot!=0x1000080000000ULL)) ? STATUS_IO_DEVICE_ERROR : 0; }
 static bool w2MailboxOpen=false;
 static ULONG w2MailboxOpens=0;
 VOID EpiW2bOpen() { assert(p2IsOpen); w2MailboxOpen=true; ++w2MailboxOpens; }
 BOOLEAN EpiW2bTake(EPI_W2B_JOB*) { return FALSE; }
 VOID EpiW2bComplete(const EPI_W2B_JOB*) {}
+VOID EpiW2bStopAccepting() { w2MailboxOpen=false; }
 VOID EpiW2bClose() { w2MailboxOpen=false; }
 struct TEST_MAP { ULONGLONG Iova; SIZE_T Size; ULONG Flags; ULONGLONG Pa; };
 static std::vector<TEST_MAP> testMaps;
@@ -481,6 +504,15 @@ static void GpuHeapUnitCases() {
 }
 int main(int argc,char** argv) {
     GpuHeapUnitCases();
+    assert(EpiGmuWddmProbeValid(2,2,0xBFFFFE80,0x17FFFF));
+    assert(EpiGmuProbe2Valid(0xBFFFFE80,0x37FFFF) && EpiGmuWddmProbeValid(2,2,0xBFFFFE80,0x37FFFF));
+    assert(!EpiGmuProbe2Valid(0xBFFFFE80,0x27FFFF) && !EpiGmuWddmProbeValid(2,2,0xBFFFFE80,0x3FFFFF));
+    assert(!EpiGmuWddmProbeValid(2,2,0xBFFFFE80,0x1FFFFF));
+    assert(EpiGmuProbe2Valid(0xBFFFFE80,0xFFFFF) && EpiGmuWddmProbeValid(2,2,0xBFFFFE80,0xFFFFF));
+    assert(!EpiGmuProbe2Valid(0xBFFFFE80,0xBFFFF) && !EpiGmuWddmProbeValid(2,2,0xBFFFFE80,0xBFFFF));
+    assert(EpiGmuProbe2Valid(0xBFFFFE80,0x3FFFF) && EpiGmuProbe2Valid(0xBFFFFE80,0x7FFFF));
+    assert(EpiGmuWddmProbeValid(2,2,0xBFFFFE80,0x7FFFF));
+    assert(!EpiGmuProbe2Valid(0xBFFFFE80,0x5FFFF));
     assert(EpiGmuProbe2Valid(0xBFFFFE80,0x1FFFF));
     assert(EpiGmuWddmProbeValid(2,2,0xBFFFFE80,0x1FFFF));
     assert(!EpiGmuProbe2Valid(0xBFFFFE80,0x17FFF));
@@ -2752,8 +2784,8 @@ int main(int argc,char** argv) {
                 allowB1Writes=false; b1Active=false; b1Jobs.clear(); b1DoneJobs=0; b1Writes.clear(); d1Maps=0;
                 resetP1(); GmuP1TraceInit(&p1);
             };
-            const auto runP1=[&]() {const NTSTATUS r=GmuP1Run(&probe,reinterpret_cast<HANDLE>(1),cc,&oob,&p1,&hwork,reinterpret_cast<HANDLE>(2),&b1); p1.Cp.Status=r; return r;};
-            const auto finalP1=[&](ULONG result,bool keep) {GmuP1Final(reinterpret_cast<HANDLE>(1),reinterpret_cast<HANDLE>(2),&p1,result,keep ? TRUE : FALSE);};
+            const auto runP1=[&]() {const NTSTATUS r=GmuRunSession(&probe,reinterpret_cast<HANDLE>(1),cc,&oob,&p1,&hwork,reinterpret_cast<HANDLE>(2),&b1); p1.Cp.Status=r; return r;};
+            const auto finalP1=[&](ULONG result,bool keep) {GmuFinalizeSession(reinterpret_cast<HANDLE>(1),reinterpret_cast<HANDLE>(2),&p1,result,keep ? TRUE : FALSE);};
             // 25 beats, then StopDevice: everything passes, Checks 0x3F only after the teardown result is known.
             prepP1(); p1StopAfter=25;
             assert(GmuP1CanFollow(&b1));
@@ -2871,8 +2903,8 @@ int main(int argc,char** argv) {
                 if(withRegion) { assert(GmuP2Plan(&probe)); GMU_REGION* r=GmuFind(&probe,0x72000000,0x9E4000); assert(r && r->External && r->Pa.QuadPart==0xE1000000); r->Mapped=true; }
                 GmuP2TraceInit(&q2);
             };
-            const auto runP2=[&]() {const NTSTATUS r=GmuP1Run(&probe,reinterpret_cast<HANDLE>(1),cc,&oob,&p1,&hwork,reinterpret_cast<HANDLE>(2),&b1,&q2); p1.Cp.Status=r; return r;};
-            const auto finalP2=[&](ULONG result,bool keep) {GmuP1Final(reinterpret_cast<HANDLE>(1),reinterpret_cast<HANDLE>(2),&p1,result,keep ? TRUE : FALSE,&q2);};
+            const auto runP2=[&]() {const NTSTATUS r=GmuRunSession(&probe,reinterpret_cast<HANDLE>(1),cc,&oob,&p1,&hwork,reinterpret_cast<HANDLE>(2),&b1,&q2); p1.Cp.Status=r; return r;};
+            const auto finalP2=[&](ULONG result,bool keep) {GmuFinalizeSession(reinterpret_cast<HANDLE>(1),reinterpret_cast<HANDLE>(2),&p1,result,keep ? TRUE : FALSE,&q2);};
             // The screen must equal what it was when the mailbox opened, with each request's rects replaced by its source.
             const auto checkScreen=[&](const std::vector<ULONG>& before,std::initializer_list<P2ReqRec*> done) {
                 std::vector<ULONG> want=before;
@@ -3126,9 +3158,9 @@ int main(int argc,char** argv) {
                 assert(z3.Polls==0 && probe.W3Irq.Pending && probe.W3Irq.IrqFences==1);
                 assert(cpRing[(cursor+1)%4096]==0x80000004 && w3Fence[1]==0);
                 testInterruptTime=begin+999999;
-                assert(GmuW3Watchdog(&wx)==0 && probe.W3Irq.Pending && !probe.W3Irq.Watchdogs);
+                assert(GmuCheckFenceTimeout(&wx)==0 && probe.W3Irq.Pending && !probe.W3Irq.Watchdogs);
                 testInterruptTime=begin+1000000;
-                assert(GmuW3Watchdog(&wx)==STATUS_IO_TIMEOUT && probe.W3Irq.Watchdogs==1);
+                assert(GmuCheckFenceTimeout(&wx)==STATUS_IO_TIMEOUT && probe.W3Irq.Watchdogs==1);
                 probe.W3b1=false; probe.W3=nullptr; w3b1Events=irqMockArmed=false; *GmuCfgReg(0x38)=0;
                 w3Active=false;
             }
@@ -3140,9 +3172,9 @@ int main(int argc,char** argv) {
             EPI_W3_JOB irqJob=fenceJob(1); const auto irqBegin=testInterruptTime;
             assert(GmuW3Run(&wx,&irqJob,&z3)==0 && testInterruptTime==irqBegin && z3.Polls==0);
             *GmuCfgReg(0x806)=4094; *g2Shadow=4094;
-            assert(GmuW3Watchdog(&wx)==0 && probe.W3Irq.Pending && !probe.W3Irq.Watchdogs);
+            assert(GmuCheckFenceTimeout(&wx)==0 && probe.W3Irq.Pending && !probe.W3Irq.Watchdogs);
             *GmuCfgReg(0x806)=3; *g2Shadow=3;
-            assert(GmuW3Watchdog(&wx)==0 && !probe.W3Irq.Pending && z3.Good==1 && z3.LastSeq==1);
+            assert(GmuCheckFenceTimeout(&wx)==0 && !probe.W3Irq.Pending && z3.Good==1 && z3.LastSeq==1);
             assert(probe.W3Irq.FenceSeen==1 && !probe.W3Irq.Watchdogs && w3Fence[1]==0);
             probe.W3b1=false; probe.W3=nullptr; w3b1Events=irqMockArmed=false; *GmuCfgReg(0x38)=0;
             w3Active=false;
@@ -3194,7 +3226,7 @@ int main(int argc,char** argv) {
                 assert(w3Opens==1 && w3Closes==0 && !p2IsOpen && d1Band==bandBefore);
                 finalP2(bad==0 ? EPI_GMU_OK : EPI_GMU_E_CP,false);
                 // The enclosing BootTest closes only after its detach; emulate
-                // that boundary here (this fixture calls just GmuP1Run).
+                // that boundary here (this fixture calls just GmuRunSession).
                 EpiW3Close(); assert(w3Closes==1);
                 w3Active=false; probe.W3=nullptr; w3Script.clear(); w3Mailbox=nullptr;
             }
@@ -3358,6 +3390,156 @@ int main(int argc,char** argv) {
                 endPipe(); w3Script.clear(); w3Mailbox=nullptr;
             }
             std::puts("W-3b-2 owner tests passed: pipeline, oldest deadline, partial/cumulative fences, wrap/space, drain, failure, stop, legacy coexistence");
+            // W-3c: real PM4 encoder + independent r2d memory/ordering peer.
+            const auto resetBlitPeer=[&]() {
+                w3cPeer=w3cDetached=w3cDirty=w3cCpError=false; w3cIdle=true;
+                w3cRoot=0x1000080000000ULL; w3cUserRoot=0x180000200ULL;
+                w3cSwitches=w3cSubmits=w3cBlits=w3cFlushes=w3cLastStamp=w3cHangSubmit=0;
+                w3cPacketUs=20; w3cInjectFsr=nullptr;
+                w3cOpenOps=w3cOpens=w3cCompletes=w3cCloses=0; w3cQueued=w3cTaken=false;
+                std::fill(w3cMemory.begin(),w3cMemory.end(),0xDEADBEEF);
+                std::fill(std::begin(w3cRegs),std::end(w3cRegs),0);
+                probe.W3c={};
+            };
+            const auto prepBlit=[&](ULONG cursor) {
+                w3cPeer=false; endPipe(); resetBlitPeer(); prepPipe(cursor);
+                w3PipePeer=false; w3IrqNotify=nullptr; w3cPeer=true;
+                probe.W3c.Ops=3; probe.W3c.Trace.Version=1; probe.W3c.Trace.Bytes=sizeof(GMU_W3C_TRACE);
+                testW2FaultScript=false; testFaultFsr=0x400;
+                *w3Fence=17; w3Fence[1]=0xB3000001; // W-3 / trial values must remain untouched
+            };
+            const auto blitJob=[&](bool copy,ULONG doff,ULONG soff,ULONG size) {
+                EPI_W3C_JOB j={}; j.Op=copy ? EPI_W3C_OP_COPY : EPI_W3C_OP_FILL;
+                j.RootPa=w3cUserRoot; j.Generation=9; j.DstVa=w3cMemoryBase+0x40000+doff;
+                j.SrcVa=copy ? w3cMemoryBase+soff : 0; j.Size=size; j.Pattern=0x89ABCDEF; return j;
+            };
+            for(bool copy:{false,true}) for(ULONG offset:{0UL,4UL,60UL}) {
+                prepBlit(4094); EPI_W3C_JOB j=blitJob(copy,offset,copy ? 60UL-offset : 0UL,0x20004);
+                for(ULONG i=0;i<0x30000/4;++i) w3cMemory[i]=0x10000000UL+i*17;
+                const auto before=w3cMemory;
+                assert(GmuW3cRun(&wx,&j)==0 && j.GpuUs==w3cSubmits*20 && probe.W3c.Trace.Stage==3);
+                assert(w3cSwitches==2 && w3cRoot==0x1000080000000ULL && w3cBlits>=3 && !w3cDirty);
+                assert(probe.W3c.Trace.PreFlushes && w3cFlushes>w3cBlits);
+                for(ULONG i=0;i<w3cMemory.size();++i) {
+                    const ULONGLONG va=w3cMemoryBase+i*4;
+                    const ULONG want=(va>=j.DstVa && va<j.DstVa+j.Size) ?
+                        (copy ? before[static_cast<size_t>((j.SrcVa-w3cMemoryBase+va-j.DstVa)/4)] : j.Pattern) : before[i];
+                    assert(w3cMemory[i]==want);
+                }
+                assert(*w3Fence==17 && w3Fence[1]==0xB3000001 && w3Fence[2]==2);
+                assert(*GmuCfgReg(0x806)==GmuW3PipeTail(&wx) && *g2Shadow==GmuW3PipeTail(&wx));
+                GmuW3cRecord(&probe,0); assert(probe.W3c.Trace.Good==1 && probe.W3c.Trace.Blits==w3cBlits);
+                // Same root, changed source data: table-update/invalidate is not skipped on the next job.
+                j=blitJob(false,0,0,4096); j.Pattern=0x11223344;
+                assert(GmuW3cRun(&wx,&j)==0 && w3cSwitches==4 && W3cMemory(j.DstVa)==j.Pattern);
+                w3cPeer=false; endPipe();
+            }
+            // Reuse the same command ring and mappings over multiple wraparounds.
+            prepBlit(4094);
+            for(ULONG n=0;n<64*18;++n) {
+                const bool copy=(n%18)>=14;
+                EPI_W3C_JOB j=blitJob(copy,(n%16)*4,copy ? (15-n%16)*4 : 0,0x20004);
+                j.Pattern^=n;
+                if(copy) for(ULONG k=0;k<j.Size/4;++k) w3cMemory[(15-n%16)+k]=n^k;
+                const NTSTATUS st=GmuW3cRun(&wx,&j);
+                assert(st==0 && probe.W3c.Trace.Stage==3 && !w3cDirty);
+                GmuW3cRecord(&probe,st);
+                assert(probe.W3c.Trace.Good==n+1 && w3cSwitches==2*(n+1));
+                for(ULONG k=0;k<j.Size/4;++k) {
+                    assert(W3cMemory(j.DstVa+k*4)==(copy ? (n^k) : j.Pattern));
+                }
+            }
+            assert(probe.W3c.History.Rows[17].Op==EPI_W3C_OP_COPY && !probe.W3c.Trace.Failed);
+            w3cPeer=false; endPipe();
+            std::puts("v142: 1152 consecutive simulated FILL/COPY jobs passed");
+            // All partial-line combinations use a preflush, while fully
+            // aligned ranges avoid the additional partial-line preflush.
+            for(ULONG off=0;off<64;off+=4) for(ULONG tail=0;tail<64;tail+=4) {
+                prepBlit(1363); EPI_W3C_JOB j=blitJob(false,off,0,4096+tail);
+                assert(GmuW3cRun(&wx,&j)==0);
+                assert((probe.W3c.Trace.PreFlushes!=0)==(off!=0 || tail!=0));
+                w3cPeer=false; endPipe();
+            }
+            // Reject malformed requests and disabled COPY before any WPTR write.
+            for(ULONG bad=0;bad<12;++bad) {
+                prepBlit(1363); EPI_W3C_JOB j=blitJob(true,0,0,4096);
+                if(bad==0) j.RootPa=0;
+                if(bad==1) j.RootPa|=4;
+                if(bad==2) j.RootPa=1ULL<<36;
+                if(bad==3) ++j.DstVa;
+                if(bad==4) j.Size=4095;
+                if(bad==5) j.DstVa=(1ULL<<36)-4092;
+                if(bad==6) j.SrcVa=j.DstVa-4;
+                if(bad==7) j.Op=3;
+                if(bad==8) j.Flags=1;
+                if(bad==9) j.Reserved=1;
+                if(bad==10) probe.W3c.Ops=1;
+                if(bad==11) j.SrcVa=0;
+                assert(GmuW3cRun(&wx,&j)==STATUS_INVALID_PARAMETER && !w3cSubmits && !probe.W3c.Issued);
+                w3cPeer=false; endPipe();
+            }
+            for(ULONG fail=0;fail<5;++fail) {
+                prepBlit(4094); EPI_W3C_JOB j=blitJob(false,4,0,0x20000);
+                if(fail==0) w3cHangSubmit=1;
+                if(fail==1) w3cHangSubmit=2; // a later chunk cannot refresh the job deadline
+                if(fail==2) w3cPacketUs=60000;
+                if(fail==3) w3cInjectFsr=&testFaultFsr;
+                if(fail==4) w3cCpError=true;
+                const NTSTATUS st=GmuW3cRun(&wx,&j);
+                assert(st==(fail<3 ? STATUS_IO_TIMEOUT : STATUS_IO_DEVICE_ERROR));
+                assert(probe.W3c.Issued && j.GpuUs>=20);
+                if(fail<3) assert(j.GpuUs>=100000 && j.GpuUs<121000);
+                if(fail<2) assert(!probe.W3c.Timing.Ready && probe.W3c.Timing.Packets==fail+1);
+                if(fail==2) assert(probe.W3c.Timing.Ready && probe.W3c.Timing.Packets==2 &&
+                                   probe.W3c.Timing.StartUs==60000 && probe.W3c.Timing.LastUs==60000);
+                if(fail==3) assert(probe.W3c.Trace.Fault.After[0].Fsr==0x402);
+                if(fail==4) assert(p1.Cp.IntStatus&(1UL<<9));
+                GmuW3cRecord(&probe,st); assert(probe.W3c.Trace.Failed==1 && probe.W3c.Trace.FirstBad.Status==st);
+                w3cPeer=false; endPipe();
+            }
+            // Real loop: Open after W-3, success only after boot restoration,
+            // submitted failures remain pinned until detach, including a hang
+            // on the boot-restoration packet itself. Close is always after detach.
+            for(ULONG mode=0;mode<9;++mode) {
+                resetBlitPeer(); probe.W3=nullptr; w3Active=false; cpSmmu.wddm=false; testFaultFsr=2;
+                prepP2(true); attachW3(); probe.W3=&z3; probe.W3b0=probe.W3b1=probe.W3b2=true;
+                probe.Pipe={}; probe.W3Irq={}; probe.Irq={}; probe.W3c.Ops=3;
+                cpSmmu.wddm=true; testFaultFsr=0x400; w3b1Events=true;
+                w3Script.clear(); w3Mailbox=nullptr; w3Open=w3WakePending=false; p1StopAfter=4;
+                w3cRequest=blitJob(false,4,0,4096); w3cQueued=true;
+                if(mode==1) w3cHangSubmit=1;
+                if(mode==2) w3cHangSubmit=2; // boot root restore hangs
+                if(mode==3) w3cRequest.RootPa=0;
+                probe.W3c.HandoffAfter=mode==4 ? 8u : mode>=5 ? 18u : 0u;
+                if(mode>=7) { probe.W3c.HandoffAfter=0; w3cRepeatUntil=37; p1StopAfter=mode==7 ? 50 : 7000; }
+                else if(mode>=4) probe.W3c.Trace.Jobs=probe.W3c.Trace.Good=mode==5 ? 17u : 7u;
+                const NTSTATUS st=runP2();
+                assert(w3cStopped && !w2MailboxOpen);
+                assert(w3cOpens==1 && w3cOpenOps==3 && w3cTaken==(mode==1 || mode==2 || mode==4 || mode==5));
+                if(mode>=7) {
+                    assert(st==0 && w3cCompletes==37 && probe.W3c.Trace.Good==37);
+                    assert(EpiGpuSessionCause()==(mode==7 ? 1u : 3u));
+                    if(mode==8) {
+                        assert(p1.BeatsDone==6000 && p1.BeatsSubmitted==6000 && !p1.SlotBad && !p1.FenceBackwards);
+                        std::puts("v143: continuous owner, 37 jobs, 6000 heartbeats, normal limit stop passed");
+                    }
+                    assert(probe.W3c.History.Total==37 && probe.W3c.History.Fills==37 && !probe.W3c.Pending);
+                    w3cRepeatUntil=0;
+                }
+                else if(mode==0 || mode==6) assert(st==0 && w3cCompletes==1 && !probe.W3c.Pending && w3cRoot==0x1000080000000ULL);
+                else if(mode==4 || mode==5) assert(st==0 && w3cCompletes==0 && probe.W3c.Pending && EpiGpuSessionCause()==5);
+                else if(mode==3) assert(st==STATUS_INVALID_PARAMETER && w3cCompletes==1 && !probe.W3c.Issued);
+                else assert(st==STATUS_IO_TIMEOUT && w3cCompletes==0 && probe.W3c.Pending);
+                assert(w3cCloses==0); // no completion/Close while borrowed root could still be active
+                w3cDetached=true; GmuW3cDetached(&probe,reinterpret_cast<HANDLE>(2));
+                assert(w3cCloses==1 && w3cCompletes==(mode>=7 ? 37u : 1u) && !probe.W3c.Pending);
+                if(mode==1 || mode==2) assert(w3cRequest.Status==STATUS_IO_TIMEOUT);
+                if(mode==5) assert(probe.W3c.History.Rows[17].Stage==3 && probe.W3c.History.Rows[17].Packets==2);
+                if(mode==4 || mode==5) assert(w3cRequest.Status==0 && probe.W3c.Trace.Stage==3);
+                finalP2(NT_SUCCESS(st) ? EPI_GMU_OK : EPI_GMU_E_CP,false); EpiW3Close();
+                w3cPeer=false; endPipe(); resetBlitPeer();
+            }
+            std::puts("W-3c owner tests passed: R32 fill/copy, alignment/width, wrap, cache/root order, deadlines/faults, pinned failure and detach lifecycle");
             w3Fence=nullptr; cpSmmu.wddm=false; testFaultFsr=2;
             allowP1Writes=false; p1Active=false;
             h1Heap=nullptr; h1Active=false; allowH1Writes=false;

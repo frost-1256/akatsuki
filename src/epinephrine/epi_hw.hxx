@@ -57,6 +57,9 @@ NTSTATUS EpiGpuWddmProbe(const EPI_HW_RESOURCES* Res,PDEVICE_OBJECT Pdo,const UL
 // for it to tear the GPU down. Cause: 1 StopDevice/unload, 2 non-D0 power state. No-op without a session.
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID EpiGpuSessionStop(ULONG Cause);
+// TDR can resume CPU execution only after the owner exited without quarantining CX.
+_IRQL_requires_(PASSIVE_LEVEL)
+BOOLEAN EpiGpuSessionQuiesced();
 // P-2: called by a present thread after a failed GPU present; asks the session worker to stop (cause 4), never waits.
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID EpiGpuSessionRequestStop(ULONG Cause);

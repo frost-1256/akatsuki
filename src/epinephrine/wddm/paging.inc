@@ -1,0 +1,493 @@
+// SPDX-License-Identifier: MIT
+// Portions Copyright (c) Microsoft Corporation. See ../LICENSE-ROS-MIT.txt and ../epi_wddm.cxx.
+// Included by ../epi_wddm.cxx in declaration order.
+#include "paging_records.inc"
+
+// Bit positions exposed in EpiDiag/WddmPagingErrorMask; append only.
+enum EPI_PAGING_FAULT {
+    EpiPagingFillAlignment = 0,
+    EpiPagingFillVa = 1,
+    EpiPagingTransferVa = 2,
+    EpiPagingBufferBounds = 3,
+    EpiPagingRecordBounds = 4,
+    EpiPagingPteSize = 5,
+    EpiPagingOpSize = 6,
+    EpiPagingApertureFill = 7,
+    EpiPagingVidMemFill = 8,
+    EpiPagingPhysicalTransfer = 9,
+    EpiPagingUnknownOp = 10,
+    EpiPagingMapBounds = 11,
+    EpiPagingUnmapBounds = 12,
+    EpiPagingChanged = 13,
+};
+static VOID EpiPagingError(EPI_WDDM* W,EPI_PAGING_FAULT Site,const EPI_DMA_SUB* S=NULL,
+                           ULONG Pos=0,const EPI_PAGING_REC* H=NULL)
+{
+    if (InterlockedCompareExchange(&W->FaultPublished,1,0)==0)
+    {
+        ULONG* f=W->FirstFault;
+        f[0]=1; f[1]=(ULONG)Site;
+        if (S)
+        {
+            RtlCopyMemory(W->FirstRange,S->RangeInfo,sizeof(S->RangeInfo));
+            W->FirstRange[6]=W->T.W3cJobs; W->FirstRange[7]=W->T.W3cGood;
+            W->FirstRange[8]=W->T.W3cRedo; W->FirstRange[9]=W->T.W3cCpu;
+            f[2]=S->Fence; f[3]=S->Start; f[4]=S->End; f[5]=Pos;
+            f[6]=S->SubmitKind; f[7]=S->SubmitBytes;
+            if (H) { f[8]=H->Kind; f[9]=H->Bytes; }
+        }
+        f[10]=W->T.PtUpdates; f[11]=W->T.PtEntries;
+        InterlockedExchange(&W->FaultPublished,2);
+    }
+    InterlockedOr(&W->PagingErrorMask,1L<<Site);
+    EPI_COUNT(W, PagingError);
+}
+
+// Section 9.21.93: maps [Offset, Offset + Size) of the aperture segment through its PFN table (MAP_APERTURE_SEGMENT).
+// Returns NULL when out of range or a page is not mapped; otherwise *pMdl and *pBase are freed by EpiUnmapAperture.
+static PUCHAR EpiMapAperture(_In_ EPI_WDDM* W, LONGLONG Offset, SIZE_T Size, _Out_ PMDL* pMdl, _Out_ PVOID* pBase)
+{
+    *pMdl = NULL;
+    *pBase = NULL;
+    const ULONGLONG total = (ULONGLONG)EPI_WDDM_APERTURE_PAGES * PAGE_SIZE;
+    if (Offset < 0 || Size == 0 || (ULONGLONG)Offset > total || Size > total - (ULONGLONG)Offset) { return NULL; }
+    const SIZE_T first = (SIZE_T)Offset / PAGE_SIZE;
+    const SIZE_T inPage = (SIZE_T)Offset % PAGE_SIZE;
+    PMDL mdl = IoAllocateMdl(NULL, (ULONG)(inPage + Size), FALSE, FALSE, NULL);
+    if (mdl == NULL) { return NULL; }
+    const SIZE_T pages = ADDRESS_AND_SIZE_TO_SPAN_PAGES(0, inPage + Size);
+    PPFN_NUMBER pfn = MmGetMdlPfnArray(mdl);
+    for (SIZE_T i = 0; i < pages; ++i)
+    {
+        pfn[i] = W->Aperture[first + i];
+        if (pfn[i] == 0) { IoFreeMdl(mdl); EPI_COUNT(W, ApMapFail); return NULL; }
+    }
+    mdl->MdlFlags |= MDL_PAGES_LOCKED;   // VidMm keeps resident aperture pages locked
+    PVOID va = MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmCached, NULL, FALSE, HighPagePriority | MdlMappingNoExecute);
+    if (va == NULL) { IoFreeMdl(mdl); EPI_COUNT(W, ApMapFail); return NULL; }
+    EPI_COUNT(W, ApMapOk);
+    *pMdl = mdl;
+    *pBase = va;
+    return static_cast<PUCHAR>(va) + inPage;
+}
+
+static VOID EpiUnmapAperture(_In_opt_ PMDL Mdl, _In_opt_ PVOID Base)
+{
+    if (Mdl == NULL) { return; }
+    MmUnmapLockedPages(Base, Mdl);
+    IoFreeMdl(Mdl);
+}
+
+// One side of a paging TRANSFER: video memory segment, aperture segment or system memory (MDL). Returns NULL when
+// out of range. *pApMdl / *pApBase are set for the aperture (EpiUnmapAperture).
+static PUCHAR EpiWddmXferSide(_In_ EPI_WDDM* W, UINT Segment, LONGLONG Address, _In_opt_ MDL* Mdl, UINT MdlOffset,
+                              SIZE_T Size, _Inout_ PMDL* pUnmapMdl, _Inout_ PVOID* pUnmapVa, _Inout_ PMDL* pApMdl,
+                              _Inout_ PVOID* pApBase)
+{
+    if (Segment == EPI_WDDM_SEG_VIDMEM)
+    {
+        if (Address < 0 || (ULONGLONG)Address > W->VidMemSize || Size > W->VidMemSize - (SIZE_T)Address) { return NULL; }
+        return W->VidMem + Address;
+    }
+    if (Segment == EPI_WDDM_SEG_APERTURE) { return EpiMapAperture(W, Address, Size, pApMdl, pApBase); }
+    if (Segment != 0 || Mdl == NULL) { return NULL; }
+    const SIZE_T off = (SIZE_T)MdlOffset * PAGE_SIZE;
+    const SIZE_T bytes = MmGetMdlByteCount(Mdl);
+    if (off > bytes || Size > bytes - off) { return NULL; }
+    const BOOLEAN wasMapped = (Mdl->MdlFlags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL)) ? TRUE : FALSE;
+    PUCHAR va = static_cast<PUCHAR>(MmGetSystemAddressForMdlSafe(Mdl, HighPagePriority | MdlMappingNoExecute));
+    if (va == NULL) { return NULL; }
+    if (!wasMapped) { *pUnmapMdl = Mdl; *pUnmapVa = va; }
+    return va + off;
+}
+
+// ---- emulated GpuMmu (profile 2): CPU access to the pages a DXGK_PTE points at ----
+
+// Maps one page. Segment 0: system memory, Address is the physical address. Aperture: offset into the aperture
+// (its PFN table). Video memory: offset into the segment. *pMapped is TRUE when EpiUnmapPage must be called.
+static PUCHAR EpiMapPage(_Inout_ EPI_WDDM* W, ULONG Slot, UINT Segment, ULONGLONG Address, _Out_ BOOLEAN* pMapped)
+{
+    *pMapped = FALSE;
+    const ULONGLONG page = Address & ~(ULONGLONG)(PAGE_SIZE - 1);
+    PFN_NUMBER pfn = 0;
+    if (Segment == EPI_WDDM_SEG_VIDMEM)
+    {
+        if (page >= W->VidMemSize) { return NULL; }
+        return W->VidMem + page;
+    }
+    if (Segment == EPI_WDDM_SEG_APERTURE)
+    {
+        const ULONGLONG idx = page / PAGE_SIZE;
+        if (idx >= EPI_WDDM_APERTURE_PAGES) { return NULL; }
+        pfn = W->Aperture[idx];
+    }
+    else if (Segment == 0)
+    {
+        pfn = (PFN_NUMBER)(page / PAGE_SIZE);
+    }
+    if (pfn == 0 || Slot >= RTL_NUMBER_OF(W->MapMdl) || W->MapMdl[Slot] == NULL) { return NULL; }
+    PMDL mdl = W->MapMdl[Slot];
+    MmInitializeMdl(mdl, NULL, PAGE_SIZE);
+    MmGetMdlPfnArray(mdl)[0] = pfn;
+    mdl->MdlFlags |= MDL_PAGES_LOCKED;   // VidMm keeps page tables and resident allocations locked
+    PUCHAR va = static_cast<PUCHAR>(MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmCached, NULL, FALSE,
+                                                                  HighPagePriority | MdlMappingNoExecute));
+    if (va == NULL) { return NULL; }
+    *pMapped = TRUE;
+    return va;
+}
+
+static VOID EpiUnmapPage(_Inout_ EPI_WDDM* W, ULONG Slot, _In_ PUCHAR Va, BOOLEAN Mapped)
+{
+    if (Mapped) { MmUnmapLockedPages(reinterpret_cast<PVOID>(reinterpret_cast<ULONG_PTR>(Va)&~(ULONG_PTR)(PAGE_SIZE-1)), W->MapMdl[Slot]); }
+}
+
+// Section 9.21.95: maps the page of a physical address (the video memory segment through its own mapping).
+// Returns the page start.
+static PUCHAR EpiMapPa(_Inout_ EPI_WDDM* W, ULONG Slot, ULONGLONG Pa, _Out_ BOOLEAN* pMapped)
+{
+    const ULONGLONG base = (ULONGLONG)W->VidMemPa.QuadPart;
+    if (Pa >= base && Pa - base < W->VidMemSize) { return EpiMapPage(W, Slot, EPI_WDDM_SEG_VIDMEM, Pa - base, pMapped); }
+    return EpiMapPage(W, Slot, 0, Pa, pMapped);
+}
+
+// Section 9.21.95: the physical address of a DXGK_PTE target. 0 when there is none.
+static ULONGLONG EpiPtePa(_Inout_ EPI_WDDM* W, UINT Segment, ULONGLONG Address)
+{
+    if (Segment == 0) { EPI_COUNT(W, PtSys); return Address; }
+    if (Segment == EPI_WDDM_SEG_VIDMEM)
+    {
+        if (Address >= W->VidMemSize) { return 0; }
+        EPI_COUNT(W, PtVidMem);
+        return (ULONGLONG)W->VidMemPa.QuadPart + Address;
+    }
+    if (Segment == EPI_WDDM_SEG_APERTURE)
+    {
+        const ULONGLONG idx = Address / PAGE_SIZE;
+        if (idx >= EPI_WDDM_APERTURE_PAGES || W->Aperture[idx] == 0) { return 0; }
+        EPI_COUNT(W, PtAperture);
+        return ((ULONGLONG)W->Aperture[idx] << PAGE_SHIFT) | (Address & (PAGE_SIZE - 1));
+    }
+    return 0;
+}
+
+// Section 9.21.95: DXGK_PTE -> stage 1 descriptor. Level 0 is the leaf (page descriptor), the others hold tables.
+static ULONGLONG EpiPteToDesc(_Inout_ EPI_WDDM* W, const DXGK_PTE& e, ULONG Level)
+{
+    if (!e.Valid) { EPI_COUNT(W, PtInvalid); return 0; }
+    if (Level != 0)
+    {   // Page tables are in system memory (PageTableSegmentId 0).
+        const ULONGLONG pa = EpiPtePa(W, (UINT)e.Segment, e.PageTableAddress << PAGE_SHIFT);
+        if (pa == 0 || pa>=(1ULL<<36) || (pa&(PAGE_SIZE-1))!=0) { EPI_COUNT(W, PtPaBad); return 0; }
+        EPI_COUNT(W, PtTable);
+        return (pa & EPI_LPAE_PA_MASK) | EPI_LPAE_VALID | EPI_LPAE_NSTABLE;
+    }
+    ULONGLONG pa;
+    BOOLEAN readOnly = e.ReadOnly ? TRUE : FALSE;
+    if (e.Zero)
+    {
+        EPI_COUNT(W, PtZero);
+        pa = W->ZeroPagePa;
+        readOnly = TRUE;
+    }
+    else
+    {
+        pa = EpiPtePa(W, (UINT)e.Segment, e.PageAddress << PAGE_SHIFT);
+    }
+    if (pa == 0 || pa>=(1ULL<<36) || (pa&(PAGE_SIZE-1))!=0) { EPI_COUNT(W, PtPaBad); return 0; }
+    EPI_COUNT(W, PtPage);
+    ULONGLONG d = (pa & EPI_LPAE_PA_MASK) | EPI_LPAE_VALID | EPI_LPAE_NS | EPI_LPAE_AP_EL0 | EPI_LPAE_SH_OUTER |
+                  EPI_LPAE_AF | EPI_LPAE_NG;   // AttrIndx 0
+    if (readOnly) { d |= EPI_LPAE_AP_RO; }
+    if (e.NoExecute) { d |= EPI_LPAE_PXN | EPI_LPAE_UXN; }
+    return d;
+}
+
+// Walks the root of the submission down to the leaf for Va and maps the data page (slot Slot). Returns the CPU
+// address of Va itself.
+static PUCHAR EpiVaMap(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S, ULONGLONG Va, ULONG Slot,
+                       _Out_ BOOLEAN* pMapped, ULONGLONG* Leaf=NULL)
+{
+    *pMapped = FALSE;
+    // Section 9.21.95: the root is in system memory (segment 0, SegmentOffset = physical address); every level
+    // below holds physical addresses, as the SMMU walks them.
+    ULONGLONG pa = S->RootOffset;
+    LONG level = EPI_PT_LEVELS - 1;
+    if ((Va >> EPI_GPUVA_BITS) == 0 && S->RootSeg == 0 && pa != 0)
+    {
+        for (; level >= 0; --level)
+        {
+            const ULONG idx = (ULONG)(Va >> EPI_PT_SHIFT_AT(level)) & (EPI_PT_ENTRIES_AT(level) - 1);
+            BOOLEAN m = FALSE;
+            PUCHAR table = EpiMapPa(W, 2, pa, &m);
+            if (table == NULL) { EPI_COUNT(W, VaMapFail); break; }
+            const ULONGLONG e = reinterpret_cast<const ULONGLONG*>(table + (pa & (PAGE_SIZE - 1)))[idx];
+            EpiUnmapPage(W, 2, table, m);
+            if (e == 0) { break; }
+            if ((e & 3) != EPI_LPAE_VALID) { EPI_COUNT(W, WalkBadDesc); break; }
+            if (level==0 && Leaf!=NULL) { *Leaf=e; }
+            pa = e & EPI_LPAE_PA_MASK;
+        }
+        if (level < 0)
+        {
+            PUCHAR page = EpiMapPa(W, Slot, pa, pMapped);
+            if (page != NULL) { return page + (Va & (PAGE_SIZE - 1)); }
+            EPI_COUNT(W, VaMapFail);
+        }
+    }
+    EPI_COUNT(W, VaWalkFail);
+    InterlockedExchange(&EPI_T(W, LastWalkVaLow), (LONG)(ULONG)Va);
+    InterlockedExchange(&EPI_T(W, LastWalkVaHigh), (LONG)(ULONG)(Va >> 32));
+    InterlockedExchange(&EPI_T(W, LastWalkLevel), level);
+    return NULL;
+}
+
+// Called only by the paging worker, while S's resident root/data are still owned
+// by the submission. No fence is reported until the GPU has returned/detached.
+static VOID EpiW2Transaction(EPI_WDDM* W,const EPI_DMA_SUB* S,ULONGLONG Va)
+{
+    if (W->T.W2Disabled) { return; }
+    KIRQL irql; KeAcquireSpinLock(&g_W2Lock,&irql);
+    const BOOLEAN ready=g_W2Open && g_W2Request==NULL;
+    KeReleaseSpinLock(&g_W2Lock,irql);
+    if (!ready || S->RootSeg!=0 || S->RootOffset==0 || (S->RootOffset&511)!=0 ||
+        S->RootOffset>=(1ULL<<36) || (Va&3)!=0 || Va>=(1ULL<<36)) { return; }
+    BOOLEAN mapped=FALSE; ULONGLONG leaf=0; PUCHAR target=NULL; ULONG saved=0;
+    if (Va!=0)
+    {
+        if (W->W2TestedGeneration==S->RootGeneration) { return; }
+        target=EpiVaMap(W,S,Va,0,&mapped,&leaf);
+        if (target==NULL) { return; }
+        if (leaf&EPI_LPAE_AP_RO) { EpiUnmapPage(W,0,target,mapped); return; }
+        saved=*reinterpret_cast<ULONG*>(target);
+        // Clean the entire containing cache line/page before device ownership.
+        EpiW2Cache(reinterpret_cast<PVOID>(reinterpret_cast<ULONG_PTR>(target)&~(ULONG_PTR)(PAGE_SIZE-1)),PAGE_SIZE,FALSE);
+    }
+    EPI_W2_REQUEST request={}; KeInitializeEvent(&request.Done,NotificationEvent,FALSE);
+    request.Job.RootPa=S->RootOffset; request.Job.Generation=S->RootGeneration;
+    request.Job.GpuVa=Va; request.Job.Pattern=saved^0x57324231UL;
+    request.Job.Status=STATUS_PENDING;
+    KeAcquireSpinLock(&g_W2Lock,&irql);
+    const BOOLEAN queued=g_W2Open && g_W2Request==NULL;
+    if (queued) { g_W2Request=&request; g_W2Taken=FALSE; }
+    KeReleaseSpinLock(&g_W2Lock,irql);
+    if (queued)
+    {
+        EPI_COUNT(W,W2Attempts);
+        // No timeout may release a root still referenced by hardware. The GPU
+        // owner bounds execution and closes pending jobs after SMMU detach.
+        KeWaitForSingleObject(&request.Done,Executive,KernelMode,FALSE,NULL);
+        if (target!=NULL)
+        {
+            EpiW2Cache(reinterpret_cast<PVOID>(reinterpret_cast<ULONG_PTR>(target)&~(ULONG_PTR)(PAGE_SIZE-1)),PAGE_SIZE,TRUE);
+            if (NT_SUCCESS(request.Job.Status) && *reinterpret_cast<volatile ULONG*>(target)==request.Job.Pattern)
+            { request.Job.Checks|=8; }
+            else if (NT_SUCCESS(request.Job.Status)) { request.Job.Status=STATUS_DATA_ERROR; }
+            *reinterpret_cast<ULONG*>(target)=saved;
+            EpiW2Cache(target,sizeof(ULONG),FALSE);
+        }
+        W->T.W2Last=request.Job;
+        if (Va!=0) { W->T.W2LastWrite=request.Job; }
+        if (NT_SUCCESS(request.Job.Status))
+        {
+            EPI_COUNT(W,W2Good);
+            if (Va!=0) { EPI_COUNT(W,W2WritesGood); W->W2TestedGeneration=S->RootGeneration; }
+        }
+        else { InterlockedExchange(&EPI_T(W,W2Disabled),1); }
+    }
+    if (target!=NULL) { EpiUnmapPage(W,0,target,mapped); }
+}
+
+static VOID EpiRunFillVirtual(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S, _In_ const DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL* F)
+{
+    ULONGLONG va = F->DestinationVirtualAddress;
+    ULONGLONG left = F->FillSizeInBytes;
+    if ((va % sizeof(ULONG)) != 0 || (left % sizeof(ULONG)) != 0) { EpiPagingError(W,EpiPagingFillAlignment); return; }
+    while (left != 0)
+    {
+        const ULONG chunk = (ULONG)min(left, (ULONGLONG)(PAGE_SIZE - (va & (PAGE_SIZE - 1))));
+        BOOLEAN m = FALSE;
+        PUCHAR dst = EpiVaMap(W, S, va, 0, &m);
+        if (dst == NULL) { EpiPagingError(W,EpiPagingFillVa); return; }
+        ULONG* p = reinterpret_cast<ULONG*>(dst);
+        for (ULONG i = 0; i < chunk / sizeof(ULONG); ++i) { p[i] = F->FillPattern; }
+        EpiUnmapPage(W, 0, dst - (va & (PAGE_SIZE - 1)), m);
+        va += chunk;
+        left -= chunk;
+    }
+    EPI_COUNT(W, VaFills);
+    InterlockedExchangeAdd(&EPI_T(W, VaFillKb), (LONG)(F->FillSizeInBytes / 1024));
+}
+
+static VOID EpiRunTransferVirtual(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S,
+                                  _In_ const DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL* T)
+{
+    ULONGLONG src = T->SourceVirtualAddress;
+    ULONGLONG dst = T->DestinationVirtualAddress;
+    ULONGLONG left = T->TransferSizeInBytes;
+    while (left != 0)
+    {
+        ULONGLONG chunk = min(left, (ULONGLONG)(PAGE_SIZE - (src & (PAGE_SIZE - 1))));
+        chunk = min(chunk, (ULONGLONG)(PAGE_SIZE - (dst & (PAGE_SIZE - 1))));
+        BOOLEAN ms = FALSE, md = FALSE;
+        PUCHAR ps = EpiVaMap(W, S, src, 1, &ms);
+        PUCHAR pd = (ps != NULL) ? EpiVaMap(W, S, dst, 0, &md) : NULL;
+        if (pd != NULL) { RtlCopyMemory(pd, ps, (SIZE_T)chunk); }
+        if (pd != NULL) { EpiUnmapPage(W, 0, pd - (dst & (PAGE_SIZE - 1)), md); }
+        if (ps != NULL) { EpiUnmapPage(W, 1, ps - (src & (PAGE_SIZE - 1)), ms); }
+        if (pd == NULL) { EpiPagingError(W,EpiPagingTransferVa); return; }
+        src += chunk;
+        dst += chunk;
+        left -= chunk;
+    }
+    EPI_COUNT(W, VaXfers);
+    InterlockedExchangeAdd(&EPI_T(W, VaXferKb), (LONG)(T->TransferSizeInBytes / 1024));
+}
+
+#include "../epi_w3c_worker.inc"
+
+static VOID EpiRunPteUpdate(_Inout_ EPI_WDDM* W, _In_ const EPI_PTE_REC* R)
+{
+    const DXGK_PTE* src = reinterpret_cast<const DXGK_PTE*>(R + 1);
+    ULONGLONG* dst = R->Table + R->Start;
+    if (R->Repeat)
+    {
+        const ULONGLONG d = EpiPteToDesc(W, src[0], R->Level);
+        for (ULONG i = 0; i < R->Count; ++i) { dst[i] = d; }
+    }
+    else
+    {
+        for (ULONG i = 0; i < R->Count; ++i) { dst[i] = EpiPteToDesc(W, src[i], R->Level); }
+    }
+    KeMemoryBarrier();
+    EpiW2Cache(R->Table,EPI_PT_BYTES_AT(R->Level),FALSE);
+    EPI_COUNT(W,W2CacheCleans);
+    InterlockedExchangeAdd(&EPI_T(W, PtEntries), (LONG)R->Count);
+}
+
+// Paging buffer: EPI_PAGING_REC records written by EpiWddmBuildPagingBuffer (the ROS scheme, with records).
+static VOID EpiWddmRunPaging(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
+{
+    if (S->End <= S->Start) { return; }   // fence only
+    if (S->Kind != EPI_DMA_PAGING || S->Buffer == NULL || S->End > S->Size || (S->Start % 8) != 0)
+    {
+        EpiPagingError(W,EpiPagingBufferBounds,S);
+        const ULONG why = ((S->Kind != EPI_DMA_PAGING) ? 1u : 0u) | ((S->Buffer == NULL) ? 2u : 0u) |
+                          ((S->End > S->Size) ? 4u : 0u) | (((S->Start % 8) != 0) ? 8u : 0u);
+        InterlockedOr(&EPI_T(W, RunFailWhy), (LONG)why);
+        InterlockedExchange(&EPI_T(W, RunFailKind), (LONG)S->Kind);
+        InterlockedExchange(&EPI_T(W, RunFailSize), (LONG)S->Size);
+        InterlockedExchange(&EPI_T(W, RunFailStart), (LONG)S->Start);
+        InterlockedExchange(&EPI_T(W, RunFailEnd), (LONG)S->End);
+        return;
+    }
+    EPI_COUNT(W, PagingBuffers);
+    ULONG pos = S->Start;
+    while (pos < S->End)
+    {
+        const ULONG cursor=pos;
+        const EPI_PAGING_REC* h = reinterpret_cast<const EPI_PAGING_REC*>(S->Buffer + pos);
+        if (S->End - pos < sizeof(*h) || h->Bytes < sizeof(*h) || h->Bytes > S->End - pos || (h->Bytes % 8) != 0)
+        {
+            EpiPagingError(W,EpiPagingRecordBounds,S,cursor,S->End-pos>=sizeof(*h) ? h : NULL);
+            return;
+        }
+        if (cursor==S->Start && S->SubmitKind &&
+            (S->SubmitKind!=h->Kind || S->SubmitBytes!=h->Bytes))
+        {
+            EpiPagingError(W,EpiPagingChanged,S,cursor,h);
+            return;
+        }
+        pos += h->Bytes;
+        if (h->Kind == EPI_PREC_PTE)
+        {
+            const EPI_PTE_REC* r = reinterpret_cast<const EPI_PTE_REC*>(h);
+            if (!EpiValidPteRecord(h))
+            { EpiPagingError(W,EpiPagingPteSize,S,cursor,h); return; }
+            EpiRunPteUpdate(W, r);
+            continue;
+        }
+        if (h->Kind != EPI_PREC_OP || h->Bytes < sizeof(*h) + sizeof(DXGKARG_BUILDPAGINGBUFFER))
+        {
+            EpiPagingError(W,EpiPagingOpSize,S,cursor,h);
+            return;
+        }
+        const DXGKARG_BUILDPAGINGBUFFER* op = reinterpret_cast<const DXGKARG_BUILDPAGINGBUFFER*>(h + 1);
+        switch (op->Operation)
+        {
+        case DXGK_OPERATION_FILL:
+        {
+            const LONGLONG addr = op->Fill.Destination.SegmentAddress.QuadPart;
+            const SIZE_T size = op->Fill.FillSize;
+            if (op->Fill.Destination.SegmentId == EPI_WDDM_SEG_APERTURE && (size % sizeof(ULONG)) == 0 &&
+                (addr % sizeof(ULONG)) == 0)
+            {   // Section 9.21.93: shared CPU-visible allocations live in the aperture
+                EPI_COUNT(W, ApFill);
+                PMDL apMdl;
+                PVOID apBase;
+                ULONG* p = reinterpret_cast<ULONG*>(EpiMapAperture(W, addr, size, &apMdl, &apBase));
+                if (p == NULL) { EpiPagingError(W,EpiPagingApertureFill,S,cursor,h); break; }
+                for (SIZE_T i = 0; i < size / sizeof(ULONG); ++i) { p[i] = op->Fill.FillPattern; }
+                EpiUnmapAperture(apMdl, apBase);
+                break;
+            }
+            if (op->Fill.Destination.SegmentId != EPI_WDDM_SEG_VIDMEM || addr < 0 || (size % sizeof(ULONG)) != 0 ||
+                (ULONGLONG)addr > W->VidMemSize || size > W->VidMemSize - (SIZE_T)addr || (addr % sizeof(ULONG)) != 0)
+            {
+                EpiPagingError(W,EpiPagingVidMemFill,S,cursor,h);
+                break;
+            }
+            ULONG* p = reinterpret_cast<ULONG*>(W->VidMem + addr);
+            for (SIZE_T i = 0; i < size / sizeof(ULONG); ++i) { p[i] = op->Fill.FillPattern; }
+            break;
+        }
+        case DXGK_OPERATION_TRANSFER:
+        {
+            // ROS ignores TransferOffset; W-1a does the same and counts the transfers where it is not 0.
+            if (op->Transfer.TransferOffset != 0) { EPI_COUNT(W, PagingXferOffset); }
+            const SIZE_T size = op->Transfer.TransferSize;
+            PMDL unmapMdl[2] = { NULL, NULL };
+            PVOID unmapVa[2] = { NULL, NULL };
+            PMDL apMdl[2] = { NULL, NULL };
+            PVOID apBase[2] = { NULL, NULL };
+            if (op->Transfer.Source.SegmentId == EPI_WDDM_SEG_APERTURE ||
+                op->Transfer.Destination.SegmentId == EPI_WDDM_SEG_APERTURE) { EPI_COUNT(W, ApXfer); }
+            PUCHAR src = EpiWddmXferSide(W, op->Transfer.Source.SegmentId, op->Transfer.Source.SegmentAddress.QuadPart,
+                                         op->Transfer.Source.SegmentId == 0 ? op->Transfer.Source.pMdl : NULL,
+                                         op->Transfer.MdlOffset, size, &unmapMdl[0], &unmapVa[0], &apMdl[0], &apBase[0]);
+            PUCHAR dst = EpiWddmXferSide(W, op->Transfer.Destination.SegmentId,
+                                         op->Transfer.Destination.SegmentAddress.QuadPart,
+                                         op->Transfer.Destination.SegmentId == 0 ? op->Transfer.Destination.pMdl : NULL,
+                                         op->Transfer.MdlOffset, size, &unmapMdl[1], &unmapVa[1], &apMdl[1], &apBase[1]);
+            if (src != NULL && dst != NULL) { RtlCopyMemory(dst, src, size); }
+            else { EpiPagingError(W,EpiPagingPhysicalTransfer,S,cursor,h); }
+            for (ULONG i = 0; i < 2; ++i)
+            {
+                if (unmapMdl[i] != NULL) { MmUnmapLockedPages(unmapVa[i], unmapMdl[i]); }
+                EpiUnmapAperture(apMdl[i], apBase[i]);
+            }
+            break;
+        }
+        case DXGK_OPERATION_VIRTUAL_FILL:
+            if (!EpiW3cFill(W, S, &op->FillVirtual)) { EpiRunFillVirtual(W, S, &op->FillVirtual); }
+            if (op->FillVirtual.FillSizeInBytes>=sizeof(ULONG))
+            { EpiW2Transaction(W,S,op->FillVirtual.DestinationVirtualAddress); }
+            break;
+        case DXGK_OPERATION_FLUSH_TLB:
+        {
+            EPI_DMA_SUB flush=*S;
+            flush.RootSeg=op->FlushTlb.RootPageTableAddress.SegmentId;
+            flush.RootOffset=op->FlushTlb.RootPageTableAddress.SegmentOffset;
+            if (flush.RootSeg!=S->RootSeg || flush.RootOffset!=S->RootOffset) { flush.RootGeneration=0; }
+            EpiW2Transaction(W,&flush,0);
+            break;
+        }
+        case DXGK_OPERATION_VIRTUAL_TRANSFER:
+            if (!EpiW3cTransfer(W, S, &op->TransferVirtual)) { EpiRunTransferVirtual(W, S, &op->TransferVirtual); }
+            break;
+        default:
+            EpiPagingError(W,EpiPagingUnknownOp,S,cursor,h);   // only the operations above are recorded
+            break;
+        }
+    }
+}

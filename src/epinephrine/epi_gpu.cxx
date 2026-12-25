@@ -874,7 +874,12 @@ static ULONG EpiGpuCxTest(HANDLE hParams, HANDLE hDiag, ULONG Flags, ULONG Flags
                                                (Flags2 & EPI_GMU_PROBE2_W3A) ? TRUE : FALSE,
                                                (Flags2 & EPI_GMU_PROBE2_W3B0) ? TRUE : FALSE,
                                                (Flags2 & EPI_GMU_PROBE2_W3B1) ? TRUE : FALSE,
-                                               (Flags2 & EPI_GMU_PROBE2_W3B2) ? TRUE : FALSE);
+                                               (Flags2 & EPI_GMU_PROBE2_W3B2) ? TRUE : FALSE,
+                                               (Flags2 & EPI_GMU_PROBE2_W3C_FILL) ? TRUE : FALSE,
+                                               (Flags2 & EPI_GMU_PROBE2_W3C_COPY) ? TRUE : FALSE,
+                                               (Flags2 & EPI_GMU_PROBE2_ENDPOINTS) ? TRUE : FALSE,
+                                               (Flags2 & EPI_GMU_PROBE2_EXTENDED) ? 18u :
+                                               (Flags2 & EPI_GMU_PROBE2_HANDOFF) ? 8u : 0u);
         EpiSetDword(hDiag, L"GpuGmuStatus", gmuStatus);
         if (gmuStatus != EPI_GMU_OK) { status = 16; }
         // No further probes after boot, especially when teardown retained the CX window.
@@ -980,6 +985,8 @@ static VOID NTAPI EpiGpuCxCallout(PVOID Context)
                               ctx->Cc,ctx->Text,ctx->Fw,&ctx->FwStatus,&ctx->KeepCx);
 }
 
+// KeepCx is sticky for this driver lifetime, just like g_KeptGmu.
+static volatile LONG g_GpuQuarantined=0;
 static VOID EpiGpuProbeRun(_In_ const EPI_HW_RESOURCES* pRes, _In_ PDEVICE_OBJECT Pdo,const ULONG* Display=NULL)
 {
     PAGED_CODE();
@@ -1204,6 +1211,7 @@ static VOID EpiGpuProbeRun(_In_ const EPI_HW_RESOURCES* pRes, _In_ PDEVICE_OBJEC
             EpiSetDword(hDiag,L"GpuStackExpandStatus",static_cast<ULONG>(expanded));
             cxStatus=NT_SUCCESS(expanded) ? ctx.CxStatus : 18;
             fwStatus=ctx.FwStatus; keepCx=ctx.KeepCx;
+            if (keepCx) { InterlockedExchange(&g_GpuQuarantined,1); }
             EpiSetDword(hDiag,L"GpuStackMin",EpiGmuStackMinimum());
         }
     }
@@ -1242,7 +1250,7 @@ done:
 
 // ---- P-1: the GPU keeps running after StartDevice returns ----
 // Once EpiGpuProbe2 bit10 is requested, a system thread runs the whole probe (EpiGpuProbeRun) exactly as before,
-// including its teardown. At the point where the old probe would have shut the GPU down, the GMU code (GmuP1Run)
+// including its teardown. At the point where the old probe would have shut the GPU down, the GMU code (GmuRunSession)
 // signals HandoverEvent and keeps issuing heartbeats until StopEvent, a failure or the heartbeat limit; only then
 // the unchanged teardown runs, in the same thread. StartDevice waits for the handover and returns while the GPU
 // stays powered. StopDevice, a non-D0 power state and DriverUnload stop the session (5 s bound).
@@ -1267,6 +1275,10 @@ VOID EpiGpuSessionWake()
 {
     if (InterlockedCompareExchange(&g_GpuOwnerWakeReady,0,0)==1)
     { KeSetEvent(&g_GpuOwnerWake,IO_NO_INCREMENT,FALSE); }
+}
+BOOLEAN EpiGpuSessionQuiesced()
+{
+    return g_GpuSession==NULL && InterlockedCompareExchange(&g_GpuQuarantined,0,0)==0;
 }
 BOOLEAN EpiGpuSessionActive(VOID) { return g_GpuSession!=NULL; }
 VOID EpiGpuSessionHandover(VOID)

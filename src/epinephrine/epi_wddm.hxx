@@ -12,6 +12,7 @@
 #include "epi_w2b.hxx"
 #include "epi_w3.hxx"
 #include "epi_w3b.hxx"
+#include "epi_w3c.hxx"
 // Include after BDD.hxx.
 
 // Segments (same layout as ROS): 1 = aperture (DMA and paging buffers), 2 = video memory (physically contiguous
@@ -218,11 +219,24 @@ typedef struct _EPI_WDDM_TRACE
     ULONG W3bIrqFences, W3bIsrDup, W3bIsrUnknown, W3bLastIrqFence;
     ULONG W3bInFlightMax, W3bDrainFences;
     ULONG W3bSubmitToIrqSumUs, W3bSubmitToIrqMaxUs;
+    // Version 19 (section 9.21.98 W-3c): paging VIRTUAL_FILL / VIRTUAL_TRANSFER on the CP.
+    ULONG W3cJobs, W3cGood;      // jobs published / completed by the CP and verified
+    ULONG W3cCpu;                // ops run on the CPU after the mailbox was first opened (closed, disabled, not eligible)
+    ULONG W3cRedo;               // jobs redone on the CPU (failed status or mismatch)
+    ULONG W3cDisabled;           // first redo disables W-3c for this adapter
+    ULONG W3cVerifyFail;         // CP reported success but the CPU sample did not match
+    ULONG W3cKb;                 // KB done by the CP (verified)
+    ULONG W3cSumUs, W3cMaxUs;    // worker: publish to completion event
+    ULONG W3cCacheUs;            // worker: cache clean before + invalidate/verify after
+    EPI_W3C_JOB W3cLast;
+    EPI_W3C_JOB W3cLastBad;      // first redone job, retained
 } EPI_WDDM_TRACE;
 // No implicit padding in the version 17/18 tails (tools/decw1.py reads them by position).
 static_assert(FIELD_OFFSET(EPI_WDDM_TRACE, W3Last) == FIELD_OFFSET(EPI_WDDM_TRACE, W2Disabled) + 40, "WddmTrace v17 layout");
 static_assert(FIELD_OFFSET(EPI_WDDM_TRACE, IsrCalls) == FIELD_OFFSET(EPI_WDDM_TRACE, W3LastBad) + sizeof(EPI_W3_JOB), "WddmTrace v18 layout");
-static_assert(sizeof(EPI_WDDM_TRACE) == FIELD_OFFSET(EPI_WDDM_TRACE, W3bSubmitToIrqMaxUs) + sizeof(ULONG), "WddmTrace v18 size");
+static_assert(FIELD_OFFSET(EPI_WDDM_TRACE, W3cJobs) == FIELD_OFFSET(EPI_WDDM_TRACE, W3bSubmitToIrqMaxUs) + sizeof(ULONG), "WddmTrace v18 size");
+static_assert(FIELD_OFFSET(EPI_WDDM_TRACE, W3cLast) == FIELD_OFFSET(EPI_WDDM_TRACE, W3cJobs) + 40, "WddmTrace v19 layout");
+static_assert(sizeof(EPI_WDDM_TRACE) == FIELD_OFFSET(EPI_WDDM_TRACE, W3cLastBad) + sizeof(EPI_W3C_JOB), "WddmTrace v19 size");
 
 // Section 9.21.97 W-3b-0. bdd.cxx publishes its DXGKRNL_INTERFACE for EpiWddmSyncIsr at the end of a successful
 // StartDevice and withdraws it (NULL) in StopDevice after the GPU session has stopped.
