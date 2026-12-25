@@ -46,13 +46,20 @@ NTSTATUS APIENTRY EpiWddmPresent(IN_CONST_HANDLE hContext, INOUT_PDXGKARG_PRESEN
     else { EPI_COUNT(W, PresentOther); }
     // Flips are shown by SetVidPnSourceAddress. Section 9.21.92: dxgkrnl asserts that a present advances
     // pDmaBuffer (v110 ETW "pPresentDdiArg->pDmaBuffer > pDmaBuffer", "DMABufferLength > 0"), so one 8-byte
-    // no-op word is written; the CPU engine completes present buffers without work (blt contents: W-5).
+    // no-op word is written. A blt or color fill becomes an EPI_PBLT_CMD run by the CPU engine.
     // Section 9.21.94: DWM's flips on its virtual (GpuMmu) context arrive with no DMA buffer; v116 answered
     // STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER (0xC01E0001) and every DWM flip failed.
     InterlockedExchange(&EPI_T(W, PresentLastDmaSize), (LONG)p->DmaSize);
     if (p->pDmaBuffer == NULL || p->DmaSize == 0) { EPI_COUNT(W, PresentNoDma); return STATUS_SUCCESS; }
     if (p->DmaSize < 8) { return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER; }
     EpiDmaInfo(p->pDmaBufferPrivateData, p->DmaBufferPrivateDataSize, EPI_DMA_PRESENT, p->pDmaBuffer, p->DmaSize);
+    if (p->Flags.Blt || p->Flags.ColorFill)
+    {
+        ULONG written = 0;
+        const NTSTATUS st = EpiPbltBuild(p, c->Flags.Value, c->Flags.VirtualAddressing ? TRUE : FALSE, &written);
+        if (written != 0) { p->pDmaBuffer = static_cast<PUCHAR>(p->pDmaBuffer) + written; }
+        if (written != 0 || !NT_SUCCESS(st)) { return st; }
+    }
     *static_cast<ULONGLONG*>(p->pDmaBuffer) = 0;
     p->pDmaBuffer = static_cast<PUCHAR>(p->pDmaBuffer) + 8;
     return STATUS_SUCCESS;

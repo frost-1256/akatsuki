@@ -5,7 +5,8 @@ Upstream Mesa **Turnip** (Adreno A6xx Vulkan 1.3 driver, SPIR-V → NIR → `ir3
 ## Architecture
 
 - **Zero LLVM dependency**: Built with `-Dllvm=disabled` using `clang-cl` + `lld-link` targeting `aarch64-pc-windows-msvc` and static `zlib` + static CRT (`/MT`).
-- **Inbox DLLs only**: `vulkan_freedreno.dll` imports only `GDI32.dll`, `KERNEL32.dll`, and `api-ms-win-core-synch-l1-2-0.dll`.
+- **Inbox DLLs only**: `vulkan_freedreno.dll` imports only `GDI32.dll`, `KERNEL32.dll`, `USER32.dll`, and `api-ms-win-core-synch-l1-2-0.dll` (zero DXGI/DComp dependency).
+- **Win32 WSI**: Enables `VK_KHR_surface`, `VK_KHR_win32_surface`, and `VK_KHR_swapchain` (`wsi_common_win32` `sw_device = true` blit path on `_WIN32`), discovered automatically by the official LunarG Windows ARM64 Vulkan Loader (`vulkan-1.dll`) via `epinephrine_icd.arm64.json`.
 - **Direct IB1 submission**: Adreno A6xx CP supports 2 indirect buffer levels (`RB0 → IB1 → IB2`). `tu_knl_epinephrine.cc` submits each `tu_cs_entry` directly as a top-level IB1 via `D3DKMTSubmitCommand` so Turnip's internal draw-state IB2 calls execute natively under `Epinephrine.sys` hardware `CP_SET_PROTECTED_MODE(1)`.
 - **Memory & Sync**: Write-Combined VidMem BOs (`D3DKMTCreateAllocation2` + `MakeResident` + `MapGpuVirtualAddress` + `Lock2`) and binary/timeline `vk_sync` backed by WDDM `D3DDDI_MONITORED_FENCE`.
 - **Windows ARM64 EL0 cache ops**: `src/util/cache_ops_aarch64.c` avoids `mrs ctr_el0` / `dc cvac` (which trap with `0xC000001D` under Windows ARM64 EL0 `SCTLR_EL1.UCT=0, UCI=0`) and uses `dsb sy` for Write-Combined buffers.

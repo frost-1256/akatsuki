@@ -317,3 +317,39 @@ v34 一時起動・サインイン済みデスクトップ（`Desktop=True`、`D
 | KMD / Adreno 642L 実行（`GpuWddmRender`） | **4 / 4 IB1 成功**（251 DW/IB1、計 **1,004 PM4 DWORD**、GPU 実働最大 **174 µs**） |
 | 保護違反 / CP HW フォールト / IB 残数 | **`0x00000000` / `0x00000000` / `0`**（`WddmRenderGpu`: `jobs=4, good=4, fail=0, skipped=0`） |
 | 表示専用復帰 | `WddmMode=0`, `GpuSessionState=2`, `POST_STOP_PNP=OK` |
+
+## M3 DXVK v3.2.1 Direct3D 11 → Turnip 実機試験（2026-12-25）
+
+### 実装概要
+
+- **Win32 WSI + 公式 Vulkan Loader**：[mesa-win-arm64-epinephrine.patch](../../src/turnip/patches/mesa-win-arm64-epinephrine.patch) で `VK_KHR_surface` / `VK_KHR_win32_surface` / `VK_KHR_swapchain`（`wsi_common_win32` の `sw_device = true` GDI ブリット経路、DXGI/DComp 非依存）を有効化し、[tu_knl_epinephrine.cc](../../src/turnip/tu_knl_epinephrine.cc) の `VK_SYNC_WAIT_PENDING` 処理も修正。公式 LunarG Windows ARM64 `vulkan-1.dll`（1.4.370.0）＋ `epinephrine_icd.arm64.json` 登録により、標準 `vulkaninfo --summary` で `Turnip Adreno 7c+ Gen 3` を自動検出。
+- **DXVK v3.2.1 ARM64**：上流 `doitsujin/dxvk` `v3.2.1` に Adreno A6xx 向け 1 行パッチ（[dxvk-v3.2.1-adreno-a6xx.patch](../../src/dxvk/patches/dxvk-v3.2.1-adreno-a6xx.patch)：`storageBuffer8BitAccess` を任意化）を適用し、`clang-cl` + `lld-link` + `meson` で `d3d11.dll`（5.22 MB）と `dxgi.dll`（1.07 MB）をクロスビルド。
+- **3D 検証デモ**：[epivkprobe](../../tools/epivkprobe/epivkprobe.cpp) に `--window`（回転 RGB 三角形 WSI）を追加し、新たに [epid3d11demo](../../tools/epid3d11demo/epid3d11demo.cpp)（実 `fxc.exe` `vs_4_0` / `ps_4_0` DXBC、動的 MVP 定数バッファ、`D24_UNORM_S8_UINT` 深度バッファ付き 6 色 3D キューブ）を作成。
+
+### 実測結果（8 コア全開・サインイン済みデスクトップ・Session 1）
+
+| 項目 | 実測値 |
+|---|---:|
+| 強制 GMEM（`TU_DEBUG=gmem`、`epivkprobe` 2 周） | **内部 7,200/7,200・背景 56,288/56,288 完全一致** `maxErr=(0,0,0)`（295 DW/IB1、平均 175 µs） |
+| Turnip Win32 WSI 回転三角（`epivkprobe --window 1000 --size 720`） | **1,000 / 1,000 フレーム（5.13 秒、194.9 FPS）**、2,000/2,000 IB1、エラー 0 |
+| DXVK D3D11 回転 3D キューブ（`epid3d11demo --frames 800 --size 640`, `DXVK_HUD=fps,devinfo,api`） | **800 / 800 フレーム（9.07 秒、88.2 FPS）**、`D3D_FEATURE_LEVEL_11_1`、`Turnip Adreno 7c+ Gen 3` |
+| KMD / Adreno 642L 累計（`GpuWddmRender`） | **5,203 / 5,203 IB1 成功**（計 **997,162 PM4 DWORD**、平均 **260 µs**） |
+| 保護違反 / CP HW フォールト / 表示専用復帰 | **`0x00000000` / `0x00000000` / `POST_STOP_PNP=OK`** |
+
+## v158 `WddmMode=2` 実画面デスクトップ出力修正（2026-12-25）
+
+### 原因と修正
+
+- フル WDDM ディスプレイアダプタ上では `dwm.exe` が自動で WARP にフォールバックせず、`Versions=2` では毎フレーム `E_NOTIMPL` により `0x8898008D`（`MILERR_NO_HARDWARE_DEVICE`）で再起動ループ、`Versions=3` では空 `Draw` で真っ黒なプライマリをフリップしていた。さらに旧 WIP の `Present.Blt` も `EPI_DEVICE_ALLOCATION` ハンドル型と `VirtualAddressing` 構造体ストライドに不整合があった。
+- [epiumd_warp.inc](../../src/epinephrine/umd/epiumd_warp.inc) を新設して新デフォルト **`Versions=4`** を実装：`epiumd.dll` 内で `d3d10warp.dll` をレンダラーとしてホストし、共有サーフェス・スワップチェーン・プライマリを Epinephrine 側に確保して KMD がフリップ／ブリット／スキャンアウトできるようにした（DxgKrnl トレース時の profile marker によるヒストリバッファ拒否も回避）。
+- [epi_pblt.hxx](../../src/epinephrine/epi_pblt.hxx) / [present_blt.inc](../../src/epinephrine/wddm/present_blt.inc) で `Present.Blt` / `ColorFill` をクリーンに再実装し、dxgkrnl の制約に合わせてプライマリのみ非キャッシュ（`EPI_ALLOC_CACHED` 除外）に統一。単体テスト [pblt_test.cxx](../../tools/smmu_test/pblt_test.cxx) を追加。
+
+### 実測結果（v20.0.2.158、WDDM mode 2 / profile 2、Probe 0/0）
+
+| 項目 | 実測値 |
+|---|---:|
+| 物理フレームバッファ読み戻し（`0xE1000000`） | **25,918〜25,920 / 25,920 サンプル非黒**（1 Hz 読み戻しで動画更新確認、プライマリ差分 0） |
+| Flip / ScanCopy 実績 | **779 Flip / 780 ScanCopy**（約 55 秒、DWM 安定稼働・再起動 0） |
+| D3D11 フリップモデル SwapChain 試験 | **1,459 フレーム（38 秒）・Present 失敗 0・Device Removed 0・WARP 確保失敗 0** |
+| Vulkan 認識維持 | `vulkaninfo --summary` で `Turnip Adreno 7c+ Gen 3` 認識継続 |
+| ビルド・ホスト検証・復帰 | `stack_check=PASS`（544 関数、最大 1,920 B）、IRQ 検査全 PASS、C++ 全 12 スイート＋Python 7 本 PASS、`POST_STOP_PNP=OK`（mode 0 復帰済み） |

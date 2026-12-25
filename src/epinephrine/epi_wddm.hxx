@@ -16,6 +16,7 @@
 #include "epi_w4a.hxx"
 #include "epi_w4b.hxx"
 #include "epi_w5.hxx"
+#include "epi_pblt.hxx"
 // Include after BDD.hxx.
 
 // Segments (same layout as ROS): 1 = aperture (DMA and paging buffers), 2 = video memory (physically contiguous
@@ -72,6 +73,7 @@
 #define EPI_ALLOC_STAGING   0x4
 #define EPI_ALLOC_SHARED    0x8
 #define EPI_ALLOC_CPUVIS    0x10          // UMD (section 9.21.91): CPU visible even if shared / primary (CPU-emulated UMD)
+#define EPI_ALLOC_CACHED    0x20          // with CPUVIS: cached system memory behind the aperture (read and written by the CPU only)
 typedef struct _EPI_ALLOC_DESC
 {
     ULONG          Magic;

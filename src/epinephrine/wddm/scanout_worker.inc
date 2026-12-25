@@ -27,13 +27,16 @@ static VOID EpiW4aCleanVidMem(_In_ EPI_WDDM* W, _In_ PUCHAR Base, ULONG Bytes)
 static VOID EpiWddmScanout(_Inout_ EPI_WDDM* W)
 {
     const LONG s1 = ReadAcquire(&W->FlipSeq);
-    if ((s1 & 1) != 0 || s1 == W->ScanDoneSeq) { return; }   // writer active: its DPC wakes us again
+    if ((s1 & 1) != 0) { return; }   // writer active: its DPC wakes us again
+    const BOOLEAN force = (InterlockedExchange(&W->ScanForce, 0) != 0) ? TRUE : FALSE;
+    if (s1 == W->ScanDoneSeq && (!force || s1 == 0)) { return; }
     const UINT source = W->Flip.Source;
     const UINT segment = W->Flip.Segment;
     const LONGLONG address = W->Flip.Address;
     const ULONG width = W->Flip.Width, height = W->Flip.Height, pitch = W->Flip.Pitch;
     KeMemoryBarrier();
     if (ReadAcquire(&W->FlipSeq) != s1) { return; }
+    if (s1 == W->ScanDoneSeq) { W->Frame.Rescans++; }
     W->ScanDoneSeq = s1;
 
     BOOLEAN copied = FALSE;
@@ -52,8 +55,8 @@ static VOID EpiWddmScanout(_Inout_ EPI_WDDM* W)
     {
         const LONGLONG t0 = KeQueryPerformanceCounter(NULL).QuadPart;
         KeWaitForSingleObject(&W->ScanLock, Executive, KernelMode, FALSE, NULL);
-        CURRENT_BDD_MODE* m = W->Bdd->EpiModeMut(source);
-        if (m != NULL && m->FrameBuffer.Ptr != NULL && m->Flags.FrameBufferIsActive && m->DispInfo.Pitch != 0)
+        CURRENT_BDD_MODE* m = EpiScanMode(W, source);
+        if (m != NULL)
         {
             const ULONG rows = min(height, m->DispInfo.Height);
             ULONG rowBytes = min(width, m->DispInfo.Width) * 4;
@@ -102,6 +105,64 @@ static VOID EpiWddmScanout(_Inout_ EPI_WDDM* W)
     InterlockedExchange64(&W->Vsync->CrtcAddress, address);
 }
 
+// Reads a grid of framebuffer pixels back (and the same grid of the primary) so that what is on the panel can be
+// checked without looking at it. Thumb: optional copy of the framebuffer samples, ThumbCount entries.
+static VOID EpiWddmProbeFrame(_Inout_ EPI_WDDM* W, _Out_writes_opt_(ThumbCount) ULONG* Thumb, ULONG ThumbCount)
+{
+    KeWaitForSingleObject(&W->ScanLock, Executive, KernelMode, FALSE, NULL);
+    EPI_FRAME_DIAG* d = &W->Frame;
+    d->Version = 1;
+    d->Bytes = sizeof(*d);
+    const CURRENT_BDD_MODE* m = W->Bdd->EpiModeMut(0);
+    d->Active = (m != NULL && m->FrameBuffer.Ptr != NULL && m->Flags.FrameBufferIsActive && m->DispInfo.Pitch != 0) ? 1 : 0;
+    d->Visible = (m != NULL && !m->Flags.SourceNotVisible) ? 1 : 0;
+    if (d->Active)
+    {
+        d->FbPaLow = m->DispInfo.PhysicAddress.LowPart;
+        d->FbPaHigh = (ULONG)m->DispInfo.PhysicAddress.HighPart;
+        d->Width = m->DispInfo.Width;
+        d->Height = m->DispInfo.Height;
+        d->Pitch = m->DispInfo.Pitch;
+        const UCHAR* fb = static_cast<const UCHAR*>(m->FrameBuffer.Ptr);
+        const LONG seq = ReadAcquire(&W->FlipSeq);
+        const LONGLONG at = W->Flip.Address;
+        const ULONG pitch = W->Flip.Pitch;
+        const UCHAR* primary = ((seq & 1) == 0 && W->Flip.Segment == EPI_WDDM_SEG_VIDMEM && W->Flip.Width == d->Width &&
+                                W->Flip.Height == d->Height && at >= 0 && (ULONGLONG)at <= W->VidMemSize &&
+                                (ULONGLONG)pitch * d->Height <= W->VidMemSize - (ULONGLONG)at) ? W->VidMem + at : NULL;
+        KeMemoryBarrier();
+        if (ReadAcquire(&W->FlipSeq) != seq) { primary = NULL; }
+        ULONG n = 0, lit = 0, hash = 2166136261UL, primaryLit = 0, differ = 0;
+        for (ULONG y = 0; y < d->Height; y += EPI_FRAME_STEP)
+        {
+            for (ULONG x = 0; x < d->Width; x += EPI_FRAME_STEP, ++n)
+            {
+                const ULONG v = *reinterpret_cast<const volatile ULONG*>(fb + (SIZE_T)y * d->Pitch + (SIZE_T)x * 4) & 0xFFFFFFUL;
+                if (v != 0) { ++lit; }
+                hash = (hash ^ v) * 16777619UL;
+                if (Thumb != NULL && n < ThumbCount) { Thumb[n] = v; }
+                if (primary != NULL)
+                {
+                    const ULONG q = *reinterpret_cast<const volatile ULONG*>(primary + (SIZE_T)y * pitch + (SIZE_T)x * 4) & 0xFFFFFFUL;
+                    if (q != 0) { ++primaryLit; }
+                    if (q != v) { ++differ; }
+                }
+            }
+        }
+        if (d->Probes != 0 && hash != d->Hash) { d->HashChanges++; }
+        d->Probes++;
+        d->Samples = n;
+        d->NonBlack = lit;
+        d->Hash = hash;
+        if (lit != 0) { d->LitProbes++; }
+        if (lit > d->MaxNonBlack) { d->MaxNonBlack = lit; }
+        d->PrimarySamples = (primary != NULL) ? n : 0;
+        d->PrimaryNonBlack = primaryLit;
+        d->PrimaryDiffer = differ;
+    }
+    KeSetEvent(&W->ScanLock, 0, FALSE);
+}
+
 static VOID EpiWddmWriteTrace(_Inout_ EPI_WDDM* W)
 {
     HANDLE hParams = NULL;
@@ -125,6 +186,10 @@ static VOID EpiWddmWriteTrace(_Inout_ EPI_WDDM* W)
     EpiSetValue(hDiag, L"WddmFlipMdp", REG_BINARY, &w4bCopy, sizeof(w4bCopy));
     const EPI_W5_WORKER_TRACE w5Copy = W->W5;
     EpiSetValue(hDiag, L"WddmRenderGpu", REG_BINARY, &w5Copy, sizeof(w5Copy));
+    g_EpiPblt.Version = 1;
+    g_EpiPblt.Bytes = sizeof(g_EpiPblt);
+    EpiSetValue(hDiag, L"WddmPresentBlt", REG_BINARY, &g_EpiPblt, sizeof(g_EpiPblt));
+    EpiSetValue(hDiag, L"WddmFrame", REG_BINARY, &W->Frame, sizeof(W->Frame));
     EpiSetValue(hDiag, L"WddmTrace", REG_BINARY, &copy, sizeof(copy));
     ZwFlushKey(hDiag);   // section 9.21.93: keep it across a forced reboot
     ZwClose(hDiag);
@@ -176,6 +241,18 @@ static KSTART_ROUTINE EpiWddmWatch;
 static VOID EpiWddmWatch(_In_ PVOID Context)
 {
     EPI_WDDM* W = static_cast<EPI_WDDM*>(Context);
+    // Device Parameters\EpiFrameThumb = 1 (one shot): also store the framebuffer samples as EpiDiag WddmFrameThumb.
+    ULONG* thumb = NULL;
+    HANDLE hParams = NULL, hDiag = NULL;
+    if (NT_SUCCESS(EpiOpenDiag(W->Pdo, &hParams, &hDiag)))
+    {
+        if (EpiQueryDword(hParams, L"EpiFrameThumb", 0) != 0 && NT_SUCCESS(EpiSetDword(hParams, L"EpiFrameThumb", 0)))
+        {
+            thumb = static_cast<ULONG*>(ExAllocatePool2(POOL_FLAG_NON_PAGED, EPI_FRAME_THUMB_MAX * sizeof(ULONG), EPI_WDDM_TAG));
+        }
+        ZwClose(hDiag);
+        ZwClose(hParams);
+    }
     while (!W->Exit && !W->WatchExit)
     {
         LARGE_INTEGER delay;
@@ -183,8 +260,16 @@ static VOID EpiWddmWatch(_In_ PVOID Context)
         KeDelayExecutionThread(KernelMode, FALSE, &delay);
         if (W->Exit || W->WatchExit) { break; }
         W->T.WatchWrites++;
+        EpiWddmProbeFrame(W, thumb, EPI_FRAME_THUMB_MAX);
         EpiWddmWriteTrace(W);
+        if (thumb != NULL && NT_SUCCESS(EpiOpenDiag(W->Pdo, &hParams, &hDiag)))
+        {
+            EpiSetValue(hDiag, L"WddmFrameThumb", REG_BINARY, thumb, min(W->Frame.Samples, (ULONG)EPI_FRAME_THUMB_MAX) * sizeof(ULONG));
+            ZwClose(hDiag);
+            ZwClose(hParams);
+        }
     }
+    if (thumb != NULL) { ExFreePoolWithTag(thumb, EPI_WDDM_TAG); }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 

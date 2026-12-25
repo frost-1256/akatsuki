@@ -1,9 +1,9 @@
-// Epinephrine user-mode display driver, W-1c-1 (G0_GPU_SURVEY sections 9.21.79 and 9.21.87): the probe UMD.
+// Epinephrine user-mode display driver (G0_GPU_SURVEY sections 9.21.79 and 9.21.87).
 // SPDX-License-Identifier: MIT
 // The adapter part follows the render-only sample's rosumd (RosUmdAdapter.cpp, Microsoft, MIT, see
 // LICENSE-ROS-MIT.txt). It answers the D3D10/11 adapter DDI, logs every call to
-// C:\ProgramData\Epinephrine\umd.log (one line per call, appended), and fails CreateDevice: W-1c-1 only finds out
-// who loads the UMD and what the runtime asks before a device exists.
+// C:\ProgramData\Epinephrine\umd.log (one line per call, appended). The device it returns by default is WARP drawing
+// into Epinephrine's surfaces (epiumd_warp.inc); the other devices are bring-up probes selected by umd.cfg.
 #include <windows.h>
 #include <strsafe.h>
 #include <stdlib.h>
@@ -12,7 +12,12 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
 #pragma warning(push)
 #pragma warning(disable : 4201)
 #include <d3d10umddi.h>
+#include <d3dkmthk.h>
 #pragma warning(pop)
+
+#ifndef EPI_UMD_DIR
+#define EPI_UMD_DIR L"C:\\ProgramData\\Epinephrine\\"   // umd.log and umd.cfg; host tests use their own directory
+#endif
 
 // Same layout as EPI_UMD_ADAPTER_INFO in epi_wddm.hxx (DXGKQAITYPE_UMDRIVERPRIVATE).
 struct EPI_UMD_ADAPTER_INFO
@@ -30,6 +35,12 @@ struct EPI_UMD_ADAPTER
     const D3DDDI_ADAPTERCALLBACKS* Cb;
     EPI_UMD_ADAPTER_INFO Info;
     HRESULT InfoHr;
+    // Versions=4 (epiumd_warp.inc): d3d10warp.dll opened on the Basic Render adapter
+    BOOL WarpOpen;
+    D3DKMT_HANDLE WarpKmt;
+    D3D10DDI_HADAPTER hWarp;
+    D3D10_2DDI_ADAPTERFUNCS WarpFuncs;
+    D3DDDI_ADAPTERCALLBACKS WarpCb;
 };
 
 static void EpiLog(_In_z_ _Printf_format_string_ const char* Fmt, ...)
@@ -53,7 +64,7 @@ static void EpiLog(_In_z_ _Printf_format_string_ const char* Fmt, ...)
     va_end(a);
     StringCchCatA(line, ARRAYSIZE(line), "\r\n");
     StringCchLengthA(line, ARRAYSIZE(line), &used);
-    HANDLE h = CreateFileW(L"C:\\ProgramData\\Epinephrine\\umd.log", FILE_APPEND_DATA,
+    HANDLE h = CreateFileW(EPI_UMD_DIR L"umd.log", FILE_APPEND_DATA,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) { return; }
     DWORD n = 0;
@@ -67,20 +78,24 @@ static void EpiLog(_In_z_ _Printf_format_string_ const char* Fmt, ...)
 //   Options   bit 0 OutputMergerLogicOp, bit 1 AssignDebugBinarySupport (default 0x3, as rosumd)
 //   Threading D3D11DDI_THREADING_CAPS.Caps       (default 0)
 //   Pipeline  D3D11DDI_3DPIPELINESUPPORT_CAPS    (default 9_1 to 11_1 = 0x7F)
-//   Versions  0 = WDDM 2.3..2.0, 1.3, 11.1, 11.0; 1 = WDDM 1.3 only (rosumd, default); 2 = 11.1, 11.0;
-//             3 = WDDM 2.0 only (the CPU-emulated device of section 9.21.91, epiumd_dev20.inc)
+//   Versions  4 = WDDM 2.0 device drawn by WARP (epiumd_warp.inc), the default and the only one that draws.
+//             Probes: 0 = WDDM 2.3..2.0, 1.3, 11.1, 11.0; 1 = WDDM 1.3 stub (rosumd); 2 = 11.1, 11.0 (CreateDevice
+//             fails, and DWM then ends itself with 0x8898008D: black panel); 3 = WDDM 2.0 CPU device without Draw
+//             (section 9.21.91, epiumd_dev20.inc)
+// Shader, Options, Threading and Pipeline apply to the probes only; with Versions=4 the caps are WARP's.
 // v105 (9.21.88): the runtime calls CalcPrivateDeviceSize / CreateDevice only when Shader has bit 0x2
 // (D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X); W-1c-2 starts on the WDDM 1.3 DDI.
 struct EPI_UMD_CFG
 {
     UINT Shader, Threading, Pipeline, Versions, Options, GpuRender, Gpu3d;
 };
-static EPI_UMD_CFG g_Cfg = { 0x7, 0, 0x7F, 1, 0x3, 0, 0 };
+static const UINT EPI_UMD_VERSIONS_WARP = 4;
+static EPI_UMD_CFG g_Cfg = { 0x7, 0, 0x7F, EPI_UMD_VERSIONS_WARP, 0x3, 0, 0 };
 
 static UINT EpiCfgValue(const WCHAR* Key, UINT Default)
 {
     WCHAR s[32] = {};
-    GetPrivateProfileStringW(L"umd", Key, L"", s, ARRAYSIZE(s), L"C:\\ProgramData\\Epinephrine\\umd.cfg");
+    GetPrivateProfileStringW(L"umd", Key, L"", s, ARRAYSIZE(s), EPI_UMD_DIR L"umd.cfg");
     if (s[0] == 0) { return Default; }
     return (UINT)wcstoul(s, NULL, 0);
 }
@@ -91,9 +106,10 @@ static void EpiCfgRead()
     g_Cfg.Options = EpiCfgValue(L"Options", 0x3);
     g_Cfg.Threading = EpiCfgValue(L"Threading", 0);
     g_Cfg.Pipeline = EpiCfgValue(L"Pipeline", 0x7F);
-    g_Cfg.Versions = EpiCfgValue(L"Versions", 1);
+    g_Cfg.Versions = EpiCfgValue(L"Versions", EPI_UMD_VERSIONS_WARP);
     g_Cfg.GpuRender = EpiCfgValue(L"GpuRender", 0);
     g_Cfg.Gpu3d = EpiCfgValue(L"Gpu3d", 0);
+    if (g_Cfg.Versions == EPI_UMD_VERSIONS_WARP) { g_Cfg.GpuRender = g_Cfg.Gpu3d = 0; }   // PM4 of the CPU device only
 }
 
 static EPI_UMD_ADAPTER* EpiAdapter(D3D10DDI_HADAPTER h) { return static_cast<EPI_UMD_ADAPTER*>(h.pDrvPrivate); }
@@ -244,10 +260,12 @@ static void APIENTRY EpiDestroyDevice(D3D10DDI_HDEVICE hDevice)
 }
 
 #include "epiumd_dev20.inc"
+#include "epiumd_warp.inc"
 
 static SIZE_T APIENTRY EpiCalcPrivateDeviceSize(D3D10DDI_HADAPTER hAdapter, const D3D10DDIARG_CALCPRIVATEDEVICESIZE* p)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
+    EPI_UMD_ADAPTER* a = EpiAdapter(hAdapter);
+    if (a->WarpOpen) { return a->WarpFuncs.pfnCalcPrivateDeviceSize(a->hWarp, p); }
     EpiLog("CalcPrivateDeviceSize Interface=0x%08X Version=0x%08X Flags=0x%08X", p->Interface, p->Version,
            *reinterpret_cast<const UINT*>(&p->Flags));
     return sizeof(EPI_UMD_DEVICE);
@@ -256,6 +274,7 @@ static SIZE_T APIENTRY EpiCalcPrivateDeviceSize(D3D10DDI_HADAPTER hAdapter, cons
 static HRESULT APIENTRY EpiCreateDevice(D3D10DDI_HADAPTER hAdapter, D3D10DDIARG_CREATEDEVICE* p)
 {
     const BOOL wddm20 = (p->Interface == D3DWDDM2_0_DDI_INTERFACE_VERSION) ? TRUE : FALSE;
+    if (EpiAdapter(hAdapter)->WarpOpen) { return wddm20 ? EpiWarpCreateDevice(EpiAdapter(hAdapter), p) : E_NOTIMPL; }
     if (p->Interface != D3DWDDM1_3_DDI_INTERFACE_VERSION && !wddm20)
     {
         // WDDM 1.3 (stub device, 9.21.89) and WDDM 2.0 (CPU-emulated device, 9.21.91) only; umd.cfg Versions 0 / 2
@@ -303,7 +322,8 @@ static HRESULT APIENTRY EpiCreateDevice(D3D10DDI_HADAPTER hAdapter, D3D10DDIARG_
 
 static HRESULT APIENTRY EpiCloseAdapter(D3D10DDI_HADAPTER hAdapter)
 {
-    EpiLog("CloseAdapter");
+    if (EpiAdapter(hAdapter)->WarpOpen) { EpiWarpClose(EpiAdapter(hAdapter)); }
+    else { EpiLog("CloseAdapter"); }
     HeapFree(GetProcessHeap(), 0, EpiAdapter(hAdapter));
     return S_OK;
 }
@@ -321,15 +341,18 @@ static const UINT64 c_Versions3[] = { D3DWDDM2_0_DDI_SUPPORTED };
 
 static HRESULT APIENTRY EpiGetSupportedVersions(D3D10DDI_HADAPTER hAdapter, UINT32* puEntries, UINT64* pVersions)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    EpiLog("GetSupportedVersions entries=%u buffer=%s", *puEntries, pVersions ? "yes" : "no");
+    if (!EpiAdapter(hAdapter)->WarpOpen)
+    {
+        EpiLog("GetSupportedVersions entries=%u buffer=%s", *puEntries, pVersions ? "yes" : "no");
+    }
     const UINT64* v = c_Versions0;
     UINT32 n = ARRAYSIZE(c_Versions0);
     switch (g_Cfg.Versions)
     {
     case 1: v = c_Versions1; n = ARRAYSIZE(c_Versions1); break;
     case 2: v = c_Versions2; n = ARRAYSIZE(c_Versions2); break;
-    case 3: v = c_Versions3; n = ARRAYSIZE(c_Versions3); break;
+    case 3:
+    case EPI_UMD_VERSIONS_WARP: v = c_Versions3; n = ARRAYSIZE(c_Versions3); break;
     default: break;
     }
     if (pVersions != NULL && *puEntries < n) { return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER); }
@@ -340,7 +363,8 @@ static HRESULT APIENTRY EpiGetSupportedVersions(D3D10DDI_HADAPTER hAdapter, UINT
 
 static HRESULT APIENTRY EpiGetCaps(D3D10DDI_HADAPTER hAdapter, const D3D10_2DDIARG_GETCAPS* p)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
+    const EPI_UMD_ADAPTER* a = EpiAdapter(hAdapter);
+    if (a->WarpOpen) { return a->WarpFuncs.pfnGetCaps(a->hWarp, p); }
     HRESULT hr = S_OK;
     switch (p->Type)
     {
@@ -409,6 +433,11 @@ extern "C" HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER* p)
            p->Interface, p->Version, (UINT)a->InfoHr, a->Info.Magic, a->Info.Version,
            a->Info.WddmVersion, a->Info.VidMemBytes, g_Cfg.Shader, g_Cfg.Threading, g_Cfg.Pipeline, g_Cfg.Versions,
            g_Cfg.Options, g_Cfg.GpuRender, g_Cfg.Gpu3d);
+    if (g_Cfg.Versions == EPI_UMD_VERSIONS_WARP)
+    {
+        const HRESULT hr = EpiWarpOpen(a, p);
+        if (FAILED(hr)) { HeapFree(GetProcessHeap(), 0, a); return hr; }
+    }
     const D3D10_2DDI_ADAPTERFUNCS f = { EpiCalcPrivateDeviceSize, EpiCreateDevice, EpiCloseAdapter,
                                         EpiGetSupportedVersions, EpiGetCaps };
     *p->pAdapterFuncs_2 = f;

@@ -77,6 +77,14 @@ NTSTATUS APIENTRY EpiWddmSetPalette(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_
     return STATUS_SUCCESS;   // 32 bpp only
 }
 
+// The display-only code blacks the framebuffer out on a commit and when a source is hidden. A scanout engine would show
+// the primary again by itself, without another flip or present: copy it again.
+static VOID EpiWddmRescan(_Inout_ EPI_WDDM* W)
+{
+    InterlockedExchange(&W->ScanForce, 1);
+    KeSetEvent(&W->WorkEvent, 0, FALSE);
+}
+
 NTSTATUS APIENTRY EpiWddmCommitVidPn(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_COMMITVIDPN_CONST p)
 {
     EPI_WDDM* W = EpiW(hAdapter);
@@ -87,6 +95,7 @@ NTSTATUS APIENTRY EpiWddmCommitVidPn(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG
     const NTSTATUS st = BddDdiCommitVidPn(hAdapter, p);
     KeSetEvent(&W->ScanLock, 0, FALSE);
     if (!NT_SUCCESS(st)) { EpiFail(W, EpiDdiCommitVidPn, st); }
+    else { EpiWddmRescan(W); }
     return st;
 }
 
@@ -215,9 +224,14 @@ static NTSTATUS APIENTRY EpiWddmSetVidPnSourceVisibility(
     CONST DXGKARG_SETVIDPNSOURCEVISIBILITY* p)
 {
     EPI_WDDM* W = EpiW(const_cast<HANDLE>(hAdapter));
-    if (W != NULL) { EpiDdi(W, EpiDdiSetVidPnSourceVisibility); }
+    if (W == NULL) { return BddDdiSetVidPnSourceVisibility(hAdapter, p); }
+    EpiDdi(W, EpiDdiSetVidPnSourceVisibility);
+    // ScanLock: hiding blacks the framebuffer out, and no copy may land after that.
+    KeWaitForSingleObject(&W->ScanLock, Executive, KernelMode, FALSE, NULL);
     const NTSTATUS st = BddDdiSetVidPnSourceVisibility(hAdapter, p);
-    if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiSetVidPnSourceVisibility, st); }
+    KeSetEvent(&W->ScanLock, 0, FALSE);
+    if (!NT_SUCCESS(st)) { EpiFail(W, EpiDdiSetVidPnSourceVisibility, st); }
+    else if (p->Visible) { EpiWddmRescan(W); }
     return st;
 }
 

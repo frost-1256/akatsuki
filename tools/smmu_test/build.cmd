@@ -61,4 +61,8 @@ if not "%errorlevel%"=="0" exit /b 1
 cl /nologo /EHsc /W4 /WX /std:c++17 /I"%~dp0." /Fo"%OUT%\\" /Fe"%OUT%\irq_test.exe" "%~dp0irq_test.cxx"
 if not "%errorlevel%"=="0" exit /b 1
 "%OUT%\irq_test.exe"
+if not "%errorlevel%"=="0" exit /b 1
+cl /nologo /EHsc /W4 /WX /std:c++17 /I"%~dp0." /Fo"%OUT%\\" /Fe"%OUT%\pblt_test.exe" "%~dp0pblt_test.cxx"
+if not "%errorlevel%"=="0" exit /b 1
+"%OUT%\pblt_test.exe"
 exit /b %errorlevel%

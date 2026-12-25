@@ -120,7 +120,9 @@ NTSTATUS APIENTRY EpiWddmCreateAllocation(IN_CONST_HANDLE hAdapter, INOUT_PDXGKA
         // ROS: shared allocations (including the primary) are not CPU visible unless they live only in an
         // aperture segment; allocations that are flipped are not cached.
         // Section 9.21.91: the CPU-emulated UMD writes its presented surfaces with Lock2 and asks for EPI_ALLOC_CPUVIS;
-        // those stay uncached (they are flipped).
+        // those stay uncached. EPI_ALLOC_CACHED surfaces are only ever used by the CPU (WARP, GDI, the present blt), so
+        // nothing reads past the cache. Not for primaries: dxgkrnl refuses them (v155 ETW "Cached ... and Primary flags
+        // can't be specified", 0xC000000D) and DWM ends with 0xC00001AD.
         const BOOLEAN sharedOrPrimary = (desc.Flags & (EPI_ALLOC_SHARED | EPI_ALLOC_PRIMARY)) ? TRUE : FALSE;
         info->Flags.CpuVisible = (!sharedOrPrimary || (desc.Flags & EPI_ALLOC_CPUVIS)) ? 1 : 0;
         // Section 9.21.93 (v112 ETW): "Cached CPUVisible allocations must have an aperture segment in their supported
@@ -128,8 +130,10 @@ NTSTATUS APIENTRY EpiWddmCreateAllocation(IN_CONST_HANDLE hAdapter, INOUT_PDXGKA
         // supported segment set contains exclusively aperture segment" -> shared CPU-visible allocations live only in
         // the aperture. That includes the shadow surface: v113 ETW shows CDD's CreateDeviceBitmap failing the same
         // check for it, then DWM's flip is denied (0xC01E0005) and the device is removed.
-        info->Flags.Cached = 0;
-        const BOOLEAN inAperture = (info->Flags.CpuVisible && (desc.Flags & EPI_ALLOC_SHARED)) ? TRUE : FALSE;
+        const BOOLEAN cached = (info->Flags.CpuVisible && (desc.Flags & (EPI_ALLOC_CACHED | EPI_ALLOC_PRIMARY)) == EPI_ALLOC_CACHED)
+                                   ? TRUE : FALSE;
+        info->Flags.Cached = cached ? 1 : 0;
+        const BOOLEAN inAperture = (cached || (info->Flags.CpuVisible && (desc.Flags & EPI_ALLOC_SHARED))) ? TRUE : FALSE;
         const UINT segment = inAperture ? EPI_WDDM_SEG_APERTURE : EPI_WDDM_SEG_VIDMEM;
         info->HintedBank.Value = 0;
         info->MaximumRenamingListLength = 0;
@@ -270,7 +274,8 @@ NTSTATUS APIENTRY EpiWddmGetStandardAllocationDriverData(IN_CONST_HANDLE hAdapte
         D3DKMDT_SHADOWSURFACEDATA* s = p->pCreateShadowSurfaceData;
         // Section 9.21.92: dxgkrnl requires the shadow surface to be CPU visible (v109 ETW AzureTriage "Driver did
         // not create CPUVisible allocation for standard allocation type 2", 0xC000000D) and stops the mode set.
-        st = EpiStdSurface(d, EPI_ALLOC_SHADOW | EPI_ALLOC_SHARED | EPI_ALLOC_CPUVIS, s->Width, s->Height, s->Format);
+        st = EpiStdSurface(d, EPI_ALLOC_SHADOW | EPI_ALLOC_SHARED | EPI_ALLOC_CPUVIS | EPI_ALLOC_CACHED,
+                           s->Width, s->Height, s->Format);
         if (NT_SUCCESS(st)) { s->Pitch = d->Pitch; }
         break;
     }
@@ -285,8 +290,8 @@ NTSTATUS APIENTRY EpiWddmGetStandardAllocationDriverData(IN_CONST_HANDLE hAdapte
     {
         // Section 9.21.92: dxgkrnl asks for GDI surfaces in WDDM 2.x even without GDI hardware acceleration, and
         // takes STATUS_NOT_SUPPORTED as an invalid NTSTATUS (v110 ETW AzureTriage "Driver failed to generate
-        // pPrivateDriverData buffer"). Textures and staging surfaces become CPU-visible VidMem allocations; an
-        // existing system-memory surface (no aperture segment for it) and lookup tables are refused.
+        // pPrivateDriverData buffer"). Textures and staging surfaces become cached CPU-visible allocations (GDI and
+        // WARP both use them with the CPU); an existing system-memory surface and lookup tables are refused.
         D3DKMDT_GDISURFACEDATA* s = p->pCreateGdiSurfaceData;
         switch (s->Type)
         {
@@ -294,7 +299,7 @@ NTSTATUS APIENTRY EpiWddmGetStandardAllocationDriverData(IN_CONST_HANDLE hAdapte
         case D3DKMDT_GDISURFACE_TEXTURE_CPUVISIBLE:
         case D3DKMDT_GDISURFACE_STAGING:
         case D3DKMDT_GDISURFACE_STAGING_CPUVISIBLE:
-            st = EpiStdSurface(d, EPI_ALLOC_CPUVIS, s->Width, s->Height, s->Format);
+            st = EpiStdSurface(d, EPI_ALLOC_CPUVIS | EPI_ALLOC_CACHED, s->Width, s->Height, s->Format);
             if (NT_SUCCESS(st)) { s->Pitch = d->Pitch; }
             break;
         default:

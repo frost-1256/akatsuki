@@ -226,6 +226,7 @@ vk_epi_sync_wait_many(struct vk_device *vk_dev,
       return VK_ERROR_DEVICE_LOST;
 
    const bool wait_any = (wait_flags & VK_SYNC_WAIT_ANY) != 0;
+   const bool wait_pending = (wait_flags & VK_SYNC_WAIT_PENDING) != 0;
    uint64_t max_fence = 0;
 
    for (uint32_t i = 0; i < wait_count; ++i) {
@@ -240,6 +241,11 @@ vk_epi_sync_wait_many(struct vk_device *vk_dev,
             continue;
          return VK_TIMEOUT;
       }
+      if (wait_pending) {
+         if (wait_any)
+            return VK_SUCCESS;
+         continue;
+      }
       if (wait_any) {
          if (fv == 0)
             return VK_SUCCESS;
@@ -251,6 +257,9 @@ vk_epi_sync_wait_many(struct vk_device *vk_dev,
       if (fv > max_fence)
          max_fence = fv;
    }
+
+   if (wait_pending)
+      return VK_SUCCESS;
 
    if (wait_any)
       return wait_count == 0 ? VK_SUCCESS : VK_TIMEOUT;
@@ -727,6 +736,9 @@ epi_queue_submit(struct tu_queue *queue, void *_submit,
       static_cast<struct epi_submit_entry *>(sub->entries.data);
 
    for (unsigned i = 0; i < count; ++i) {
+      if (entries[i].size > 65536u) {
+         mesa_loge("epinephrine: IB1 entry %u size=%u exceeds KMD 64KiB limit!", i, entries[i].size);
+      }
       D3DKMT_SUBMITCOMMAND sc = {};
       sc.Commands = entries[i].gpuva;
       sc.CommandLength = entries[i].size;

@@ -13,6 +13,7 @@ set SDK_LIB=%EWDK%\Program Files\Windows Kits\10\Lib\10.0.28000.0
 
 echo [1/3] Compiling GLSL -> SPIR-V headers...
 "%GLSLANG%" -V --vn tri_vert_spv "%DIR%\tri.vert" -o "%DIR%\tri_vert_spv.h" || exit /b 1
+"%GLSLANG%" -V --vn tri_spin_vert_spv "%DIR%\tri_spin.vert" -o "%DIR%\tri_spin_vert_spv.h" || exit /b 1
 "%GLSLANG%" -V --vn tri_frag_spv "%DIR%\tri.frag" -o "%DIR%\tri_frag_spv.h" || exit /b 1
 
 echo [2/3] Compiling epivkprobe.exe for Windows ARM64...
@@ -29,6 +30,6 @@ echo [2/3] Compiling epivkprobe.exe for Windows ARM64...
     /LIBPATH:"%MSVC_LIB%" ^
     /LIBPATH:"%SDK_LIB%\ucrt\arm64" ^
     /LIBPATH:"%SDK_LIB%\um\arm64" ^
-    kernel32.lib || exit /b 1
+    kernel32.lib user32.lib gdi32.lib || exit /b 1
 
 echo [3/3] Built %DIR%\epivkprobe.exe OK!

@@ -4,10 +4,68 @@
 // W-5a: user-mode PM4 IB1 mailbox and worker dispatch.
 #include "../epi_w5_worker.inc"
 
+static __forceinline BOOLEAN EpiIsResidentKernelVa(_In_opt_ const VOID* P)
+{
+    return (reinterpret_cast<LONG_PTR>(P) < 0 && MmIsAddressValid(const_cast<PVOID>(P))) ? TRUE : FALSE;
+}
+#include "present_blt.inc"
+
+// The scanned framebuffer of a VidPN source, NULL while it is not mapped or the source is not visible. ScanLock held.
+static CURRENT_BDD_MODE* EpiScanMode(_In_ EPI_WDDM* W, UINT Source)
+{
+    CURRENT_BDD_MODE* m = W->Bdd->EpiModeMut(Source);
+    return (m != NULL && m->FrameBuffer.Ptr != NULL && m->Flags.FrameBufferIsActive && !m->Flags.SourceNotVisible &&
+            m->DispInfo.Pitch != 0) ? m : NULL;
+}
+
+static VOID EpiWddmRunPresent(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
+{
+    // A no-op word (flips, refused handles) is shorter than a command.
+    if (S->Buffer == NULL || S->End > S->Size || S->End < S->Start || S->End - S->Start < sizeof(EPI_PBLT_CMD)) { return; }
+    const EPI_PBLT_CMD* c = reinterpret_cast<const EPI_PBLT_CMD*>(S->Buffer + S->Start);
+    if (c->Magic != EPI_PBLT_MAGIC) { return; }
+    g_EpiPblt.Runs++;
+    if (c->Bytes > S->End - S->Start || c->RectCount > (c->Bytes - FIELD_OFFSET(EPI_PBLT_CMD, Rects)) / sizeof(RECT))
+    {
+        g_EpiPblt.RunBad++;
+        return;
+    }
+    const LONGLONG t0 = KeQueryPerformanceCounter(NULL).QuadPart;
+    KeWaitForSingleObject(&W->ScanLock, Executive, KernelMode, FALSE, NULL);
+
+    // Is the destination the primary on the screen? Both sides are compared as physical addresses. A flip that is
+    // being written or not copied yet copies the whole primary after this queue has run.
+    EPI_PBLT_FB fb = {};
+    const LONG seq = ReadAcquire(&W->FlipSeq);
+    const UINT source = W->Flip.Source;
+    const ULONGLONG scanned = (W->Flip.Width != 0) ? EpiSegPa(W, W->Flip.Segment, W->Flip.Address) : 0;
+    KeMemoryBarrier();
+    if ((seq & 1) == 0 && ReadAcquire(&W->FlipSeq) == seq && scanned != 0 && EpiPbltPa(W, S, &c->Dst, 0) == scanned)
+    {
+        g_EpiPblt.FbRuns++;
+        const CURRENT_BDD_MODE* m = EpiScanMode(W, source);
+        if (m == NULL) { g_EpiPblt.FbHidden++; }
+        else if (!W->W4b.Active || W->W4b.CurrentPa == W->W4b.BootFbPa)   // else the MDP reads the primary itself
+        {
+            fb.Ptr = static_cast<PUCHAR>(m->FrameBuffer.Ptr);
+            fb.Width = min(m->DispInfo.Width, m->DispInfo.Pitch / 4);
+            fb.Height = m->DispInfo.Height;
+            fb.Pitch = m->DispInfo.Pitch;
+        }
+    }
+    if (!EpiPbltRun(W, S, c, &fb)) { g_EpiPblt.RunBad++; }
+    KeSetEvent(&W->ScanLock, 0, FALSE);
+
+    LARGE_INTEGER f;
+    const LONGLONG t1 = KeQueryPerformanceCounter(&f).QuadPart;
+    const ULONG us = f.QuadPart ? (ULONG)((t1 - t0) * 1000000 / f.QuadPart) : 0;
+    if (us > g_EpiPblt.MaxUs) { g_EpiPblt.MaxUs = us; }
+}
+
 static VOID EpiWddmExecute(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
 {
     if (S->Paging) { EpiWddmRunPaging(W, S); return; }
-    if (S->Kind == EPI_DMA_PRESENT) { EPI_COUNT(W, PresentDone); return; }
+    if (S->Kind == EPI_DMA_PRESENT) { EpiWddmRunPresent(W, S); EPI_COUNT(W, PresentDone); return; }
     if (S->DmaVa != 0 && S->End != 0) { (void)EpiW5Execute(W, S); }
     EPI_COUNT(W, RenderDone);
 }

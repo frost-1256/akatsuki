@@ -191,15 +191,18 @@ struct _EPI_WDDM
         ULONG    Width, Height, Pitch;
     } Flip;
     LONG   ScanDoneSeq;
+    volatile LONG ScanForce;     // copy the current primary again (mode set or visibility change)
     EPI_W4A_WORKER_TRACE W4a;
     EPI_W4B_STATE W4b;
     EPI_W5_WORKER_TRACE W5;
     KEVENT ScanLock;             // synchronization event used as a PASSIVE_LEVEL mutex: scanout vs CommitVidPn
     // Diagnostics
     EPI_WDDM_TRACE T;
+    EPI_FRAME_DIAG Frame;        // ScanLock
     EPI_WDDM_ROOT_STATE RootState; // QueueLock; generation increments on every SetRoot
     ULONGLONG W2TestedGeneration;
     volatile LONG  Changes;
+    ULONG PbltRow[PAGE_SIZE / sizeof(ULONG)];   // worker only: cached copy of up to one page of a present row
     // Section 9.21.95: the page behind Zero PTEs. The structure is larger than a page, so ExAllocatePool2 returns
     // it page aligned, and this member is page aligned inside it.
     DECLSPEC_ALIGN(PAGE_SIZE) UCHAR ZeroPage[PAGE_SIZE];
