@@ -253,6 +253,11 @@ NTSTATUS EpiSmmuMap(EPI_SMMU*,ULONGLONG iova,PHYSICAL_ADDRESS pa,SIZE_T size,ULO
         for(const auto& a:allocations) if(a.second==static_cast<ULONGLONG>(pa.QuadPart)) h1Heap=static_cast<ULONG*>(a.first);
         assert(h1Heap && size==0x40000 && flags==(EPI_SMMU_READ|EPI_SMMU_WRITE));
     }
+    if(iova==0x71000000) {
+        d1Offscreen=nullptr;
+        for(const auto& a:allocations) if(a.second==static_cast<ULONGLONG>(pa.QuadPart))
+            d1Offscreen=static_cast<ULONG*>(a.first);
+    }
     if(iova==0x60008000) {
         for(const auto& a:allocations) if(a.second==static_cast<ULONGLONG>(pa.QuadPart))
             hfiMemory=static_cast<ULONG*>(a.first);
@@ -260,7 +265,7 @@ NTSTATUS EpiSmmuMap(EPI_SMMU*,ULONGLONG iova,PHYSICAL_ADDRESS pa,SIZE_T size,ULO
     }
     return 0;
 }
-NTSTATUS EpiSmmuUnmap(EPI_SMMU*,ULONGLONG,SIZE_T) {return 0;}
+NTSTATUS EpiSmmuUnmap(EPI_SMMU*,ULONGLONG iova,SIZE_T) { if(iova==0x71000000) d1Offscreen=nullptr; return 0; }
 NTSTATUS EpiSmmuEnable(EPI_SMMU* c,volatile ULONG*,volatile ULONG*) {
     if(smmuEnableFails) return STATUS_IO_DEVICE_ERROR; c->enabled=true; return 0;
 }
@@ -415,7 +420,7 @@ static void Reset() {
     v1Delta[0]=0; v1Delta[1]=0; v1Delta[2]=0; v1Writes.clear();
     allowD1Writes=false; d1Completes=true; d1Odd=true; d1Fences=true; d1Outside=false; d1FenceForever=false;
     d1MapFails=false; d1Restoring=false; d1RestoreDrop=0xFFFFFFFF; d1ErrorBits=0; d1FenceDrops=0;
-    d1Maps=0; d1Unmaps=0; d1Writes.clear();
+    d1Maps=0; d1Unmaps=0; d1Writes.clear(); d1Offscreen=nullptr;
     for(ULONG i=0;i<d1Band.size();++i) d1Band[i]=0xAB000000+i;
 
     r1CopyTarget=nullptr; r1CopyBadDword=0xFFFFFFFF;
@@ -1962,7 +1967,7 @@ int main(int argc,char** argv) {
                 assert(GmuD1Plan(&probe)); probe.Regions[3].Mapped=true;
                 allowD1Writes=true; d1Completes=true; d1Odd=true; d1Fences=true; d1Outside=false; d1FenceForever=false;
                 d1Restoring=false; d1MapFails=false; d1RestoreDrop=0xFFFFFFFF; d1ErrorBits=0; d1FenceDrops=0;
-                d1Maps=0; d1Unmaps=0; d1Writes.clear(); failAfter=-1;
+                d1Maps=0; d1Unmaps=0; d1Writes.clear(); d1Offscreen=nullptr; failAfter=-1;
                 std::memcpy(cpRing.data()+0x4000/4,GmuR1Ib,sizeof(GmuR1Ib));
                 std::memcpy(cpRing.data()+0x4800/4,GmuR1Vs,sizeof(GmuR1Vs));
                 std::memcpy(cpRing.data()+0x4880/4,GmuR1Fs,sizeof(GmuR1Fs));
@@ -2978,6 +2983,24 @@ int main(int argc,char** argv) {
             assert(p1.Cp.Reason==0); assert(p1.BeatsDone>=1); assert(p1.LiveBytes==1088); assert(p1.RetirePending==0); assert(p1.FailCount==0);
             finalP2(0,false);
             assert(q2.Checks==0x3F && q2.State==2 && p1.Checks==0x3F && q2.GpuPresents==2);
+            // 1b) Offscreen P-2 self-test: draws both 256x256 passes into offscreen 0x71000000 without touching d1Band or fbShim.
+            {
+                prepP2(true); p1StopAfter=2;
+                probe.OffscreenDiag=TRUE;
+                GMU_REGION* offReg=GmuFind(&probe,0x71000000,0x120000);
+                if(!offReg) { assert(GmuD1Plan(&probe,TRUE)); offReg=GmuFind(&probe,0x71000000,0x120000); }
+                assert(offReg);
+                std::vector<ULONG> offBuf(0x120000/4,0);
+                offReg->External=FALSE; offReg->Pa.QuadPart=0; offReg->Va=offBuf.data(); offReg->Mapped=TRUE; d1Offscreen=offBuf.data();
+                const auto origBand=d1Band;
+                std::fill(fbShim.begin(),fbShim.end(),0xDEADBEEFUL);
+                d1Maps=0; d1Unmaps=0;
+                assert(runP2()==0 && q2.Prepared==1 && q2.SelfBad[0]==0 && q2.SelfBad[1]==0 && (q2.Checks&3)==3);
+                assert(d1Maps==0 && d1Unmaps==0 && d1Band==origBand && p2PixelsDrawn==256*256*2);
+                for(ULONG px:fbShim) assert(px==0xDEADBEEFUL);
+                d1Offscreen=nullptr; probe.OffscreenDiag=FALSE;
+                finalP2(0,false);
+            }
             d1Band=bandBefore; // the desktop presents above drew into the band's rows; later cases start from the original screen
             // 2) a request that arrives right at the stop is still served (the stop is only seen when no request waits)
             prepP2(true); p1StopAfter=1; newReq(1,{{300,2000,700,2100}});
@@ -4230,6 +4253,29 @@ int main(int argc,char** argv) {
         assert(EpiZapLoad(nullptr,nullptr,zap.data(),static_cast<ULONG>(zap.size()),&warmPas,checkpoint,nullptr,false)==STATUS_DEVICE_BUSY);
         Reset();
         std::puts("W-7a warm restart tests passed: RSCC wake, masked STATUS0, ZAP reuse, fail-closed auth guard");
+    }
+    // Offscreen boot diagnostics tests: D-1..H-1 render into offscreen 0x71000000 RAM,
+    // never mapping or modifying visible UEFI framebuffer (d1Maps == 0, d1Band untouched).
+    {
+        const auto sqe=SqeImage();
+        const auto zap=ZapImage();
+        Reset(); g5Fill=false; g5bFill=false;
+        allowStageFWrite=true; allowG1Writes=true; allowG2Writes=true; allowG3Writes=true; allowG3bWrites=true;
+        allowG3cWrites=true; allowG4Writes=true; allowG5Writes=true; allowG5bWrites=true; allowZ1Writes=true;
+        allowS1Writes=true; allowR1Writes=true; allowD1Writes=true; allowV1Writes=true; allowA1Writes=true;
+        allowT1Writes=true; allowW1Writes=true; allowM1Writes=true; allowQ1Writes=true; allowH1Writes=true;
+        const auto origBand=d1Band;
+        const ULONG disp[]={0xE1000000,0,1080,2400,4320,21};
+        WCHAR text[3072]={};
+        assert(EpiGmuBootTest(reinterpret_cast<HANDLE>(1),reinterpret_cast<HANDLE>(2),cc,f.data(),static_cast<ULONG>(f.size()),
+                              text,3072,&keep,true,true,true,true,true,true,true,true,true,true,true,true,true,
+                              sqe.data(),static_cast<ULONG>(sqe.size()),true,true,true,true,true,true,true,
+                              true,zap.data(),static_cast<ULONG>(zap.size()),true,true,true,disp,true,true,true,
+                              true,true,true,true,false,false,false,false,false,false,false,false,false,false,false,0,
+                              false,0,0,false,false,true)==0 && !keep && allocations.empty());
+        assert(d1Maps==0 && d1Unmaps==0 && d1Band==origBand);
+        Reset();
+        std::puts("Offscreen boot diagnostics tests passed: D-1..H-1 + P-2 SelfTest verified with 0 visible FB writes");
     }
     std::puts("GMU tests passed: firmware regions, synthetic/real image load, allocation failures, boot timeout, reset and SMMU teardown quarantine.");
 }

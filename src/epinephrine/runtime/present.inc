@@ -17,7 +17,7 @@ struct GMU_P2_TRACE {
     ULONG PresentStatsCount;
 };
 static_assert(sizeof(GMU_P2_TRACE)==4*(7+2+2+2+2+1+10+4+64+1),"P-2 diagnostic ABI");
-struct GMU_P2_CHUNK { ULONG Off,Size,Seq,X0,W,P,Na,Nb,Va0,Vb0,Y0; };
+struct GMU_P2_CHUNK { ULONG Off,Size,Seq,X0,W,P,Na,Nb,Va0,Vb0,Y0,DstBase; };
 static VOID GmuP2TraceInit(GMU_P2_TRACE* t)
 {
     RtlFillMemory(t,sizeof(*t),0xFF);
@@ -48,9 +48,9 @@ static ULONG GmuP2F(ULONG V)
 }
 static ULONG GmuP2Up(ULONG N,ULONG A) { return (N+A-1)/A*A; }
 static ULONG GmuP2Xy(ULONG X,ULONG Y) { return X|(Y<<16); }
-static VOID GmuP2Layout(GMU_P2_CHUNK* C,ULONG X0,ULONG X1,ULONG Cy0,ULONG Cy1)
+static VOID GmuP2Layout(GMU_P2_CHUNK* C,ULONG X0,ULONG X1,ULONG Cy0,ULONG Cy1,ULONG DstBase = GMU_P2_FB_IOVA)
 {
-    C->X0=X0; C->W=X1-X0; C->P=GmuP2Up(4*C->W,64); C->Y0=Cy0;
+    C->X0=X0; C->W=X1-X0; C->P=GmuP2Up(4*C->W,64); C->Y0=Cy0; C->DstBase=DstBase;
     C->Na=(Cy1+1)/2-(Cy0+1)/2; C->Nb=Cy1/2-Cy0/2;
     C->Va0=C->Na ? (Cy0+(Cy0&1))/2 : 0;                 // first even row / 2
     C->Vb0=C->Nb ? ((Cy0&1 ? Cy0 : Cy0+1)-1)/2 : 0;     // (first odd row - 1) / 2
@@ -117,7 +117,7 @@ static ULONG GmuP2IbWord(ULONG Word,const GMU_P2_CHUNK* C)
     case 2: case 5: case 8: return br;
     case 10: return base+0x80+(second ? 192 : 0);
     case 12: return 0xC0;
-    case 17: return second ? GMU_P2_FB_IOVA+4320-32 : GMU_P2_FB_IOVA;
+    case 17: return second ? C->DstBase+4320-32 : C->DstBase;
     case 22: return 6;
     case 25: return 0x70100404UL+(second ? 4 : 0);
     default: return GmuQ1Ib[src];
@@ -197,7 +197,7 @@ static NTSTATUS GmuP2Submit(GMU_P2_CTX* X,const UCHAR* Src,LONG SrcPitch,const G
 // One request (a present, or the self-test): every rect, in chunks, at most two chunks in flight.
 // Handle != NULL: EpiP2SourceReleased is called once the last staging row is written.
 static NTSTATUS GmuPresentDirtyRects(GMU_P2_CTX* X,PVOID Handle,const UCHAR* Src,LONG SrcPitch,ULONG NumRects,const EPI_P2_RECT* Rects,
-                             ULONG* ChunksOut,ULONG* MaxInFlightOut)
+                             ULONG* ChunksOut,ULONG* MaxInFlightOut,ULONG DstBase = GMU_P2_FB_IOVA)
 {
     NTSTATUS st=STATUS_SUCCESS; ULONG chunks=0,maxInFlight=0;
     ULONG prevSeq=0xFFFFFFFF,lastSeq=0xFFFFFFFF,lastTarget=0xFFFFFFFF;
@@ -211,7 +211,7 @@ static NTSTATUS GmuPresentDirtyRects(GMU_P2_CTX* X,PVOID Handle,const UCHAR* Src
         for (ULONG cy0=static_cast<ULONG>(r.Top);cy0<static_cast<ULONG>(r.Bottom) && NT_SUCCESS(st);)
         {
             const ULONG cy1=(static_cast<ULONG>(r.Bottom)-cy0>rowsPer) ? cy0+rowsPer : static_cast<ULONG>(r.Bottom);
-            GMU_P2_CHUNK c; GmuP2Layout(&c,static_cast<ULONG>(r.Left),static_cast<ULONG>(r.Right),cy0,cy1);
+            GMU_P2_CHUNK c; GmuP2Layout(&c,static_cast<ULONG>(r.Left),static_cast<ULONG>(r.Right),cy0,cy1,DstBase);
             ULONG seq=0,target=0;
             st=GmuP2Submit(X,Src,SrcPitch,&c,&seq,&target);
             if (!NT_SUCCESS(st)) { break; }
@@ -235,24 +235,40 @@ static ULONG GmuP2Pattern(ULONG X,ULONG Y) { return 0xFF000000UL|((Y&0xFF)<<16)|
 static NTSTATUS GmuP2SelfTest(GMU_P2_CTX* X,HANDLE Params)
 {
     GMU_P2_TRACE* Q=X->Q; GMU_G2_TRACE* C=&X->G->Cp;
-    const ULONG x0=412,y0=1072,n=256,pitch=n*4;
+    const BOOLEAN offscreen=X->S->OffscreenDiag;
+    const ULONG x0=412,y0=offscreen ? 0UL : 1072UL,n=256,pitch=n*4;
+    const ULONG dstBase=offscreen ? 0x71000000UL : GMU_P2_FB_IOVA;
     ULONG* saved=static_cast<ULONG*>(ExAllocatePool2(POOL_FLAG_NON_PAGED,n*n*4,EPI_GMU_TAG));
     ULONG* pattern=static_cast<ULONG*>(ExAllocatePool2(POOL_FLAG_NON_PAGED,n*n*4,EPI_GMU_TAG));
     PVOID band=NULL; NTSTATUS st=STATUS_SUCCESS;
     if (saved==NULL || pattern==NULL) { st=STATUS_INSUFFICIENT_RESOURCES; C->Reason=19; }
     else
     {
-        PHYSICAL_ADDRESS pa; pa.QuadPart=0xE1462000;
-        band=MmMapIoSpaceEx(pa,0x120000,PAGE_READWRITE|PAGE_NOCACHE);
+        band=GmuD1BandMap(X->S);
         if (band==NULL) { st=STATUS_INSUFFICIENT_RESOURCES; C->Reason=GX_REG_MAP_FAILED; }
     }
     volatile ULONG* b=static_cast<volatile ULONG*>(band);
-    const auto off=[](ULONG x,ULONG y)->ULONG { return (y*4320+x*4-0x462000)/4; };
+    const auto off=[offscreen](ULONG x,ULONG y)->ULONG { return offscreen ? ((y*4320+x*4)/4) : ((y*4320+x*4-0x462000)/4); };
     if (NT_SUCCESS(st))
     {
         st=GmuStep(Params,0x2300);
-        for (ULONG y=0;y<n && NT_SUCCESS(st);++y) for (ULONG x=0;x<n;++x)
-        { saved[y*n+x]=READ_REGISTER_ULONG(b+off(x0+x,y0+y)); pattern[y*n+x]=GmuP2Pattern(x0+x,y0+y); }
+        if (offscreen)
+        {
+            RtlZeroMemory(band,0x120000);
+            for (ULONG y=0;y<n && NT_SUCCESS(st);++y) for (ULONG x=0;x<n;++x)
+            {
+                const ULONG seed=0xFF000000UL|(((x^y)&0xFF)<<8)|((x+y)&0xFF);
+                saved[y*n+x]=seed;
+                b[off(x0+x,y0+y)]=seed;
+                pattern[y*n+x]=GmuP2Pattern(x0+x,1072+y);
+            }
+            KeMemoryBarrier();
+        }
+        else
+        {
+            for (ULONG y=0;y<n && NT_SUCCESS(st);++y) for (ULONG x=0;x<n;++x)
+            { saved[y*n+x]=READ_REGISTER_ULONG(b+off(x0+x,y0+y)); pattern[y*n+x]=GmuP2Pattern(x0+x,y0+y); }
+        }
     }
     BOOLEAN wrote=FALSE;
     if (NT_SUCCESS(st))
@@ -268,7 +284,7 @@ static NTSTATUS GmuP2SelfTest(GMU_P2_CTX* X,HANDLE Params)
             const UCHAR* src=reinterpret_cast<const UCHAR*>(source)-static_cast<LONG_PTR>(y0)*pitch-static_cast<LONG_PTR>(x0)*4;
             ULONG chunks=0,inFlight=0;
             wrote=TRUE;
-            st=GmuPresentDirtyRects(X,NULL,src,static_cast<LONG>(pitch),1,&rect,&chunks,&inFlight);
+            st=GmuPresentDirtyRects(X,NULL,src,static_cast<LONG>(pitch),1,&rect,&chunks,&inFlight,dstBase);
             if (step==0) { Q->SelfChunks=chunks; }
             if (!NT_SUCCESS(st)) { break; }
             st=GmuStep(Params,0x2302+step*3);
@@ -283,7 +299,7 @@ static NTSTATUS GmuP2SelfTest(GMU_P2_CTX* X,HANDLE Params)
         if (NT_SUCCESS(st) && Q->SelfBad[0]==0 && Q->SelfBad[1]==0) { Q->Checks|=2; }
     }
     Q->SelfStatus=static_cast<ULONG>(st);
-    if (wrote && band!=NULL)
+    if (wrote && band!=NULL && !offscreen)
     {
         // Whatever happened, the saved screen values go back (a no-op after a successful second step).
         GmuStep(Params,0x2306);
@@ -292,7 +308,7 @@ static NTSTATUS GmuP2SelfTest(GMU_P2_CTX* X,HANDLE Params)
         KeMemoryBarrier();
         GmuCleanupStep(Params,0x2307,&st,&C->Reason); // mandatory CPU restore complete
     }
-    if (band!=NULL) { MmUnmapIoSpace(band,0x120000); }
+    GmuD1BandUnmap(X->S,band);
     GmuCleanupStep(Params,0x2308,&st,&C->Reason);
     if (saved!=NULL) { ExFreePoolWithTag(saved,EPI_GMU_TAG); }
     if (pattern!=NULL) { ExFreePoolWithTag(pattern,EPI_GMU_TAG); }

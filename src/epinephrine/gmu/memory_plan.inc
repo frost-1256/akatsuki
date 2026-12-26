@@ -32,7 +32,7 @@ static BOOLEAN GmuAdd(GMU_TEST* S, ULONG Addr, ULONG Size, ULONG Flags)
     r->Iova = Addr; r->Size = rounded; r->Flags = Flags; r->External=FALSE;
     return TRUE;
 }
-static BOOLEAN GmuD1Plan(GMU_TEST* S)
+static BOOLEAN GmuD1Plan(GMU_TEST* S, BOOLEAN Offscreen = FALSE)
 {
     if (S->Count==EPI_GMU_MAX_REGIONS) { return FALSE; }
     for (ULONG i=0;i<S->Count;++i)
@@ -42,8 +42,44 @@ static BOOLEAN GmuD1Plan(GMU_TEST* S)
     }
     GMU_REGION* r=&S->Regions[S->Count++];
     r->Iova=0x71000000; r->Size=0x120000; r->Flags=EPI_SMMU_READ|EPI_SMMU_WRITE;
-    r->Va=NULL; r->Pa.QuadPart=0xE1462000; r->Mapped=FALSE; r->External=TRUE;
+    r->Va=NULL; r->Mapped=FALSE;
+    if (Offscreen) { r->Pa.QuadPart=0; r->External=FALSE; }
+    else { r->Pa.QuadPart=0xE1462000; r->External=TRUE; }
     return TRUE;
+}
+static BOOLEAN GmuD1BandOk(const GMU_TEST* S)
+{
+    const GMU_REGION* ext=GmuFind(const_cast<GMU_TEST*>(S),0x71000000,0x120000);
+    if (ext==NULL || !ext->Mapped || ext->Size!=0x120000 ||
+        ext->Flags!=(EPI_SMMU_READ|EPI_SMMU_WRITE)) { return FALSE; }
+    if (S->OffscreenDiag) { return !ext->External && ext->Va!=NULL; }
+    return ext->External && ext->Pa.QuadPart==0xE1462000;
+}
+static PVOID GmuD1BandMap(GMU_TEST* S)
+{
+    if (S->OffscreenDiag)
+    {
+        GMU_REGION* ext=GmuFind(S,0x71000000,0x120000);
+        return (ext!=NULL && !ext->External) ? ext->Va : NULL;
+    }
+    PHYSICAL_ADDRESS pa; pa.QuadPart=0xE1462000;
+    return MmMapIoSpaceEx(pa,0x120000,PAGE_READWRITE|PAGE_NOCACHE);
+}
+static VOID GmuD1BandUnmap(const GMU_TEST* S, PVOID Band)
+{
+    if (Band!=NULL && !S->OffscreenDiag) { MmUnmapIoSpace(Band,0x120000); }
+}
+static VOID GmuD1BandBackup(const GMU_TEST* S, PVOID Band, ULONG* Backup)
+{
+    if (S->OffscreenDiag)
+    {
+        RtlZeroMemory(Band,0x120000);
+        RtlZeroMemory(Backup,0x120000);
+        KeMemoryBarrier();
+        return;
+    }
+    for (ULONG i=0;i<0x120000/4;++i) { Backup[i]=READ_REGISTER_ULONG(static_cast<volatile ULONG*>(Band)+i); }
+    KeMemoryBarrier();
 }
 // No MMIO or allocation. Validate the complete stream before using any data block.
 static BOOLEAN GmuPlan(GMU_TEST* S, const UCHAR* Fw, ULONG Length)

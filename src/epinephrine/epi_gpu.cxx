@@ -743,7 +743,7 @@ out:
 //              18 stack expansion failed (CX test not entered)
 static ULONG EpiGpuCxTest(HANDLE hParams, HANDLE hDiag, ULONG Flags, ULONG Flags2, const ULONG* Disp, volatile ULONG* Cc, PWCHAR Text,
                           const EPI_GMU_FW* Fw, PULONG FwStatus, BOOLEAN* KeepCx, ULONGLONG VidMemPa = 0, SIZE_T VidMemSize = 0,
-                          BOOLEAN AllowWarm = FALSE)
+                          BOOLEAN AllowWarm = FALSE, BOOLEAN OffscreenDiag = FALSE)
 {
     *KeepCx = FALSE;
     ULONG status = 0;
@@ -884,7 +884,8 @@ static ULONG EpiGpuCxTest(HANDLE hParams, HANDLE hDiag, ULONG Flags, ULONG Flags
                                                (Flags2 & EPI_GMU_PROBE2_W4A) ? TRUE : FALSE,
                                                VidMemPa, VidMemSize,
                                                (Flags2 & EPI_GMU_PROBE2_W5_IB) ? TRUE : FALSE,
-                                               AllowWarm);
+                                               AllowWarm,
+                                               OffscreenDiag);
         EpiSetDword(hDiag, L"GpuGmuStatus", gmuStatus);
         if (gmuStatus != EPI_GMU_OK) { status = 16; }
         // No further probes after boot, especially when teardown retained the CX window.
@@ -1097,6 +1098,7 @@ struct EPI_GPU_CX_CALLOUT_CONTEXT {
     ULONGLONG VidMemPa;
     SIZE_T VidMemSize;
     BOOLEAN AllowWarm;
+    BOOLEAN OffscreenDiag;
 };
 _Function_class_(EXPAND_STACK_CALLOUT)
 static VOID NTAPI EpiGpuCxCallout(PVOID Context)
@@ -1106,7 +1108,7 @@ static VOID NTAPI EpiGpuCxCallout(PVOID Context)
     EpiSetDword(ctx->Diag,L"GpuStackAtCx",remaining);
     ctx->CxStatus=EpiGpuCxTest(ctx->Params,ctx->Diag,ctx->Flags,ctx->Flags2,ctx->Disp,
                               ctx->Cc,ctx->Text,ctx->Fw,&ctx->FwStatus,&ctx->KeepCx,
-                              ctx->VidMemPa,ctx->VidMemSize,ctx->AllowWarm);
+                              ctx->VidMemPa,ctx->VidMemSize,ctx->AllowWarm,ctx->OffscreenDiag);
 }
 
 static VOID EpiGpuProbeRun(_In_ const EPI_HW_RESOURCES* pRes, _In_ PDEVICE_OBJECT Pdo,const ULONG* Display=NULL,
@@ -1336,7 +1338,10 @@ static VOID EpiGpuProbeRun(_In_ const EPI_HW_RESOURCES* pRes, _In_ PDEVICE_OBJEC
         }
         if (flags & EPI_GPU_CX_FLAGS)
         {
-            EPI_GPU_CX_CALLOUT_CONTEXT ctx={hParams,hDiag,flags,flags2,disp,c,cxText,&fw,18,fwStatus,FALSE,VidMemPa,VidMemSize,AllowWarm};
+            const ULONG offDef = (Display != NULL && g_EpiWddmPersistent) ? 1UL : 0UL;
+            const BOOLEAN offscreenDiag = EpiQueryDword(hParams, L"EpiGpuOffscreenDiag", offDef) != 0 ? TRUE : FALSE;
+            EpiSetDword(hDiag, L"GpuOffscreenDiag", offscreenDiag ? 1UL : 0UL);
+            EPI_GPU_CX_CALLOUT_CONTEXT ctx={hParams,hDiag,flags,flags2,disp,c,cxText,&fw,18,fwStatus,FALSE,VidMemPa,VidMemSize,AllowWarm,offscreenDiag};
             EpiGmuStackReset();
             EpiSetDword(hDiag,L"GpuStackAtCx",0xFFFFFFFF);
             const NTSTATUS expanded=KeExpandKernelStackAndCalloutEx(EpiGpuCxCallout,&ctx,MAXIMUM_EXPANSION_SIZE,TRUE,NULL);

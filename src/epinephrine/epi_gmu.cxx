@@ -203,7 +203,7 @@ struct GMU_TEST {
     ULONG SmmuCbar[5][3]; // GX snapshot stages: {stage, query NTSTATUS, CBAR0}
     BOOLEAN W2Pending;
     EPI_W2B_JOB W2Job;
-    BOOLEAN W3b0,W3b1,W3b2,IrqKeep,AllowWarm;
+    BOOLEAN W3b0,W3b1,W3b2,IrqKeep,AllowWarm,OffscreenDiag;
     GMU_W3_PIPE Pipe;
     GMU_A1_TIMING A1Timing;
     GMU_W3C_WORK W3c;
@@ -352,7 +352,7 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
                      BOOLEAN GxOn, BOOLEAN GxReg, BOOLEAN ClearHalt, BOOLEAN Secvid, BOOLEAN AddrMode, BOOLEAN Hwcg,
                      BOOLEAN GxCfg, BOOLEAN StageE, BOOLEAN StageF, BOOLEAN G1, const UCHAR* Sqe, ULONG SqeLen,
                      BOOLEAN G2, BOOLEAN G3, BOOLEAN G3b, BOOLEAN G3c, BOOLEAN G4, BOOLEAN G5, BOOLEAN G5b,
-                     BOOLEAN Z1,const UCHAR* Zap,ULONG ZapLen,BOOLEAN S1,BOOLEAN R1,BOOLEAN D1,const ULONG* Disp,BOOLEAN V1,BOOLEAN A1,BOOLEAN T1,BOOLEAN W1,BOOLEAN M1,BOOLEAN Q1,BOOLEAN H1,BOOLEAN B1,BOOLEAN P1,BOOLEAN P2,BOOLEAN W2b,BOOLEAN W3a,BOOLEAN W3b0,BOOLEAN W3b1,BOOLEAN W3b2,BOOLEAN W3cFill,BOOLEAN W3cCopy,BOOLEAN Endpoints,ULONG HandoffAfter,BOOLEAN W4a,ULONGLONG VidMemPa,SIZE_T VidMemSize,BOOLEAN W5Ib,BOOLEAN AllowWarm)
+                     BOOLEAN Z1,const UCHAR* Zap,ULONG ZapLen,BOOLEAN S1,BOOLEAN R1,BOOLEAN D1,const ULONG* Disp,BOOLEAN V1,BOOLEAN A1,BOOLEAN T1,BOOLEAN W1,BOOLEAN M1,BOOLEAN Q1,BOOLEAN H1,BOOLEAN B1,BOOLEAN P1,BOOLEAN P2,BOOLEAN W2b,BOOLEAN W3a,BOOLEAN W3b0,BOOLEAN W3b1,BOOLEAN W3b2,BOOLEAN W3cFill,BOOLEAN W3cCopy,BOOLEAN Endpoints,ULONG HandoffAfter,BOOLEAN W4a,ULONGLONG VidMemPa,SIZE_T VidMemSize,BOOLEAN W5Ib,BOOLEAN AllowWarm,BOOLEAN OffscreenDiag)
 {
     PAGED_CODE();
     if (KeepCx == NULL) { return EPI_GMU_E_PRECOND; }
@@ -476,6 +476,7 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
     GMU_TEST* s=static_cast<GMU_TEST*>(ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(GMU_TEST),EPI_GMU_TAG));
     if (s==NULL) { ExFreePoolWithTag(p,EPI_GMU_TAG); return EPI_GMU_E_NOMEM; }
     s->AllowWarm=AllowWarm;
+    s->OffscreenDiag=OffscreenDiag;
     s->W3c.Ops=(W3cFill ? EPI_W3C_OP_FILL : 0UL)|(W3cCopy ? EPI_W3C_OP_COPY : 0UL) |
                (Endpoints ? EPI_W3C_ENDPOINTS : 0UL);
     s->W3c.HandoffAfter=HandoffAfter;
@@ -510,7 +511,7 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
     }
     if (H1 && !GmuH1Plan(s)) { result=EPI_GMU_E_GPU_MEMORY; st=STATUS_INSUFFICIENT_RESOURCES; goto cleanup; }
     if (P2 && !GmuP2Plan(s)) { result=EPI_GMU_E_GPU_MEMORY; st=STATUS_INSUFFICIENT_RESOURCES; goto cleanup; }
-    if (D1 && !GmuD1Plan(s)) { result=EPI_GMU_E_GPU_MEMORY; st=STATUS_INSUFFICIENT_RESOURCES; goto cleanup; }
+    if (D1 && !GmuD1Plan(s,OffscreenDiag)) { result=EPI_GMU_E_GPU_MEMORY; st=STATUS_INSUFFICIENT_RESOURCES; goto cleanup; }
     if (W3a && !GmuW3Plan(s)) { result=EPI_GMU_E_GPU_MEMORY; st=STATUS_INSUFFICIENT_RESOURCES; goto cleanup; }
     if (W4a && !GmuW4aPlan(s,VidMemPa,VidMemSize)) { result=EPI_GMU_E_GPU_MEMORY; st=STATUS_INSUFFICIENT_RESOURCES; goto cleanup; }
     // Confirm the CX window before accessing any GMU register.

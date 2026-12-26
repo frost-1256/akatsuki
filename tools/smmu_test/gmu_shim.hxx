@@ -110,6 +110,8 @@ static bool allowD1Writes=false,d1Completes=true,d1Odd=true,d1Fences=true,d1Outs
 static bool d1MapFails=false,d1Restoring=false;
 static ULONG d1RestoreDrop=0xFFFFFFFF,d1ErrorBits=0,d1FenceDrops=0,d1Maps=0,d1Unmaps=0;
 static std::vector<ULONG> d1Band(0x120000/4),d1Writes;
+static ULONG* d1Offscreen=nullptr;
+inline ULONG* D1BandBuf() { return d1Offscreen ? d1Offscreen : d1Band.data(); }
 static bool allowV1Writes=false,v1Completes=true,v1Odd=true,v1BadAlpha=false,v1Outside=false,v1CoreOut=false,v1EdgeOnly=false;
 static bool v1FenceForever=false,v1BadRptr=false,v1SaveFails=false;
 static LONG v1Delta[3]={};
@@ -164,10 +166,10 @@ inline void A1PeerComplete(ULONG f) {
     a1Pending=0xFFFFFFFF;
     if(f==240) {
         for(ULONG y=1072;y<1328;++y) if(a1Odd || !(y&1)) for(ULONG x=412;x<668;++x)
-            d1Band[(y*4320+x*4-0x462000)/4]=A1PeerColor(x,(y-1072)/2);
-        if(a1BadSq) d1Band[(1200*4320+540*4-0x462000)/4]=0;
-        if(a1BadBg) d1Band[(1076*4320+414*4-0x462000)/4]=0;
-        if(a1Outside) d1Band[(1072*4320+411*4-0x462000)/4]^=1;
+            D1BandBuf()[(y*4320+x*4-0x462000)/4]=A1PeerColor(x,(y-1072)/2);
+        if(a1BadSq) D1BandBuf()[(1200*4320+540*4-0x462000)/4]=0;
+        if(a1BadBg) D1BandBuf()[(1076*4320+414*4-0x462000)/4]=0;
+        if(a1Outside) D1BandBuf()[(1072*4320+411*4-0x462000)/4]^=1;
     }
     if(a1Fences&1) g2Ring[0x705C/4]=0xCAFE0015;
     if(a1Fences&2) g2Ring[0x7060/4]=0xCAFE0016;
@@ -187,10 +189,10 @@ inline void T1PeerComplete() {
         ULONG color=g2Ring[0x6C00/4+j*16+i];
         if(j*8+i==t1BadTexel) color^=1;
         if(t1Zero) color=0; if(t1Black) color=0xFF000000; if(t1Pad) color=0xFFFF00FF;
-        d1Band[(y*4320+x*4-0x462000)/4]=color;
+        D1BandBuf()[(y*4320+x*4-0x462000)/4]=color;
     }
-    if(t1BoxDamage) d1Band[(1076*4320+414*4-0x462000)/4]^=1;
-    if(t1Outside) d1Band[(1072*4320+411*4-0x462000)/4]^=1;
+    if(t1BoxDamage) D1BandBuf()[(1076*4320+414*4-0x462000)/4]^=1;
+    if(t1Outside) D1BandBuf()[(1072*4320+411*4-0x462000)/4]^=1;
     if(t1Fences&1) g2Ring[0x7068/4]=0xCAFE0017;
     if(t1Fences&2) g2Ring[0x706C/4]=0xCAFE0018;
     if(t1Fences&4) g2Ring[0x7070/4]=0xCAFE0019;
@@ -240,8 +242,8 @@ inline void M1Blit(ULONG info) {
         const ULONG px=ox+x,py=oy+y;
         if(px<(tl&0xFFFF) || px>(br&0xFFFF) || py<(tl>>16) || py>(br>>16)) continue;
         const ULONG byte=base-0x71000000+py*pitch+px*4; assert(byte<0x120000);
-        if(info==3) m1TileMemory[y*128+x]=d1Band[byte/4];
-        else d1Band[byte/4]=m1TileMemory[y*128+x];
+        if(info==3) m1TileMemory[y*128+x]=D1BandBuf()[byte/4];
+        else D1BandBuf()[byte/4]=m1TileMemory[y*128+x];
     }
 }
 inline bool M1Execute(ULONG begin,ULONG count,ULONG depth=0) {
@@ -287,7 +289,7 @@ inline void M1PeerComplete() {
     *g2Shadow=done ? 3272 : 3095; *GmuCfgReg(0x806)=*g2Shadow; *GmuCfgReg(0x92A)=done ? 0 : 23;
     if(m1DamageRing<4096) g2Ring[m1DamageRing]^=1;
     if(m1DamageOutside>=0x4000 && m1DamageOutside<0x8000) g2Ring[m1DamageOutside/4]^=1;
-    if(m1DamagePixel<d1Band.size()) d1Band[m1DamagePixel]^=1;
+    if(m1DamagePixel<d1Band.size()) D1BandBuf()[m1DamagePixel]^=1;
 }
 // Q-1 peer checks each unique fence and VB publication; only its final frame is rasterized.
 static bool allowQ1Writes=false,q1Active=false,q1Pending=false,q1FenceForever=false,q1ShadowOnly=false,q1SaveFails=false;
@@ -307,10 +309,10 @@ inline void Q1PeerComplete(ULONG frame) {
             if(square && q1Zero) color=0;
             if(square && q1Pad) color=0xFFFF00FF;
             if(square && q1Bg) color=0xFF202020;
-            d1Band[(y*4320+x*4-0x462000)/4]=color;
+            D1BandBuf()[(y*4320+x*4-0x462000)/4]=color;
         }
-        if(q1Outside) d1Band[(1072*4320+411*4-0x462000)/4]^=1;
-        if(q1BackgroundBad) d1Band[(1076*4320+414*4-0x462000)/4]^=1;
+        if(q1Outside) D1BandBuf()[(1072*4320+411*4-0x462000)/4]^=1;
+        if(q1BackgroundBad) D1BandBuf()[(1076*4320+414*4-0x462000)/4]^=1;
         if(q1DamageRing<4096) g2Ring[q1DamageRing]^=1;
     }
     g2Ring[0x70B4/4]=0xCAFE001B; g2Ring[0x70B8/4]=0xCAFE001C;
@@ -341,10 +343,10 @@ inline void H1Drain() {
             if(!h1NoDraw) for(ULONG y=1072;y<1328;++y) for(ULONG x=412;x<668;++x) {
                 const ULONG v=(y-1072)/2;
                 const ULONG color=x>=460 && x<620 && v>=24 && v<104 ? h1Heap[0x200/4+(v-24)/10*16+(x-460)/20] : 0xFF202020;
-                d1Band[(y*4320+x*4-0x462000)/4]=color;
+                D1BandBuf()[(y*4320+x*4-0x462000)/4]=color;
             }
-            if(h1Outside) d1Band[(1072*4320+411*4-0x462000)/4]^=1;
-            if(h1BackgroundBad) d1Band[(1076*4320+414*4-0x462000)/4]^=1;
+            if(h1Outside) D1BandBuf()[(1072*4320+411*4-0x462000)/4]^=1;
+            if(h1BackgroundBad) D1BandBuf()[(1076*4320+414*4-0x462000)/4]^=1;
             if(h1DamageOldTail>=0x4000 && h1DamageOldTail<0x8000) g2Ring[h1DamageOldTail/4]^=1;
             if(h1DamageRing<4096) g2Ring[h1DamageRing]^=1;
         }
@@ -390,9 +392,9 @@ inline void B1Drain() {
             if(!b1NoDraw) for(ULONG y=1072;y<1328;++y) for(ULONG x=412;x<668;++x) {
                 const ULONG v=(y-1072)/2;
                 const ULONG color=x>=460 && x<620 && v>=24 && v<104 ? h1Heap[0x200/4+(v-24)/10*16+(x-460)/20] : 0xFF202020;
-                d1Band[(y*4320+x*4-0x462000)/4]=color;
+                D1BandBuf()[(y*4320+x*4-0x462000)/4]=color;
             }
-            if(b1Outside) d1Band[(1072*4320+411*4-0x462000)/4]^=1;
+            if(b1Outside) D1BandBuf()[(1072*4320+411*4-0x462000)/4]^=1;
             if(b1DamageHeap<0x40000) h1Heap[b1DamageHeap/4]^=1;
         }
         *g2Shadow=job.Target; *GmuCfgReg(0x806)=job.Target;
@@ -501,20 +503,33 @@ inline void P2Render(const ULONG* ib) {
         const ULONG w=tc[1]&0x7FFF,h=(tc[1]>>15)&0x7FFF,pitch=(tc[2]&0x1FFFFFFF)>>7,base=tc[4];
         assert(tc[0]==0x0C006880 && (tc[2]>>29)==1 && !(base&63) && !(pitch&63) && pitch>=w*4);
         const ULONG x0=tl&0xFFFF,y0=tl>>16,x1=br&0xFFFF,y1=br>>16;
-        assert(w==x1-x0+1 && h==y1-y0+1 && (mrt==0x72000000 || mrt==0x720010C0));
+        const bool offMrt=(mrt==0x71000000 || mrt==0x710010C0);
+        assert(w==x1-x0+1 && h==y1-y0+1 && (offMrt || mrt==0x72000000 || mrt==0x720010C0));
         for(ULONG v=y0;v<=y1;++v) for(ULONG x=x0;x<=x1;++x) {
             ULONG texel=h1Heap[(base-0x70100000)/4+(v-y0)*pitch/4+(x-x0)];
             if(p2PixelsDrawn==p2CorruptAt) texel^=1; // injected GPU error
-            const ULONG off=(mrt-0x72000000)+v*8640+x*4;
-            assert(off+4<=0x9E4000);
-            fbShim[off/4]=texel; ++p2PixelsDrawn;
-            if(off>=0x462000 && off<0x582000) d1Band[(off-0x462000)/4]=texel;
+            if(offMrt) {
+                assert(d1Offscreen!=nullptr);
+                const ULONG off=(mrt-0x71000000)+v*8640+x*4;
+                assert(off+4<=0x120000);
+                d1Offscreen[off/4]=texel; ++p2PixelsDrawn;
+            } else {
+                const ULONG off=(mrt-0x72000000)+v*8640+x*4;
+                assert(off+4<=0x9E4000);
+                fbShim[off/4]=texel; ++p2PixelsDrawn;
+                if(off>=0x462000 && off<0x582000) d1Band[(off-0x462000)/4]=texel;
+            }
         }
     }
 }
 inline bool D1BandPointer(volatile ULONG* p) {
     const auto address=reinterpret_cast<std::uintptr_t>(p),base=reinterpret_cast<std::uintptr_t>(d1Band.data());
-    return address>=base && address<base+0x120000;
+    if(address>=base && address<base+0x120000) return true;
+    if(d1Offscreen) {
+        const auto ob=reinterpret_cast<std::uintptr_t>(d1Offscreen);
+        if(address>=ob && address<ob+0x120000) return true;
+    }
+    return false;
 }
 inline void GmuUnmap(void* p,SIZE_T n) {
     if(p==d1Band.data()) {assert(n==0x120000); ++d1Unmaps;}
@@ -951,12 +966,12 @@ inline void GmuMmioWrite(volatile ULONG* p,ULONG v) {
         *GmuCfgReg(0x928)=0x70015100; *GmuCfgReg(0x929)=0; *GmuCfgReg(0x92A)=115;
         if(v1Completes) {
             for(ULONG y=1072;y<1328;++y) if(v1Odd || !(y&1)) for(ULONG x=412;x<668;++x) {
-                ULONG color=0; if(V1PeerColor(x,(y-1072)/2,&color)) d1Band[(y*4320+x*4-0x462000)/4]=color;
+                ULONG color=0; if(V1PeerColor(x,(y-1072)/2,&color)) D1BandBuf()[(y*4320+x*4-0x462000)/4]=color;
             }
-            if(v1BadCore<d1Band.size()) d1Band[v1BadCore]=0;
-            if(v1Outside) d1Band[(1072*4320+411*4-0x462000)/4]^=1;
-            if(v1CoreOut) d1Band[(1072*4320+412*4-0x462000)/4]^=1;
-            if(v1EdgeOnly) d1Band[(1072*4320+540*4-0x462000)/4]=0x12345678;
+            if(v1BadCore<d1Band.size()) D1BandBuf()[v1BadCore]=0;
+            if(v1Outside) D1BandBuf()[(1072*4320+411*4-0x462000)/4]^=1;
+            if(v1CoreOut) D1BandBuf()[(1072*4320+412*4-0x462000)/4]^=1;
+            if(v1EdgeOnly) D1BandBuf()[(1072*4320+540*4-0x462000)/4]=0x12345678;
             if(v1Scatter<0x8000) g2Ring[v1Scatter/4]=0xFF123456;
             if(v1Fences&1) g2Ring[0x7050/4]=0xCAFE0012;
             if(v1Fences&2) g2Ring[0x7054/4]=0xCAFE0013;
@@ -983,8 +998,8 @@ inline void GmuMmioWrite(volatile ULONG* p,ULONG v) {
         *GmuCfgReg(0x928)=0x70014500; *GmuCfgReg(0x929)=0; *GmuCfgReg(0x92A)=72;
         if(d1Completes) {
             for(ULONG y=1072;y<1328;++y) if(d1Odd || !(y&1)) for(ULONG x=412;x<668;++x)
-                d1Band[(y*4320+x*4-0x462000)/4]=0xFFFF3300;
-            if(d1Outside) d1Band[(1072*4320+411*4-0x462000)/4]^=1;
+                D1BandBuf()[(y*4320+x*4-0x462000)/4]=0xFFFF3300;
+            if(d1Outside) D1BandBuf()[(1072*4320+411*4-0x462000)/4]^=1;
             if(d1Fences) {g2Ring[0x7044/4]=0xCAFE000F; g2Ring[0x7048/4]=0xCAFE0010; g2Ring[0x704C/4]=0xCAFE0011;}
             *g2Shadow=100; *GmuCfgReg(0x806)=100; *GmuCfgReg(0x92A)=0;
         }

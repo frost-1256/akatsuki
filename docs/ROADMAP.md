@@ -61,7 +61,7 @@
      - TZ 認証済み ZAP（`ZapOnce\ZapAuthenticated=1`）は PAS SMC を重複発行せず `EPI_ZAP_STEP_WARM_REUSED (0x14FF)` で再利用し、毎回 `CP_SET_SECURE_MODE(0)` + 16×16 塗りつぶし検証を実行（未認証クレイムは fail-closed）。
      - 揮発性 `BootState` に `GpuWarmStarts` / `GpuWarmFails`（上限 2）/ `GpuQuarantined`（ブート単位隔離）を実装し、`EpiResetAdapter` / `EpiWddmRestartFromTimeout`（TDR 復帰）と Admin 限定 `EPI_ESCAPE_WARM_RESTART`（ライブ温間再起動）を実装。実機で **3 回連続ライブ温間 GMU 再起動（各 ~2.7 s、失敗 0）** 後に `epid3dtest` 37/38 PASS・`epiprobe --d3d11-gpu` PASS・DVFS 550 MHz 稼働を確認。
      - 備考：稼働中 POST ディスプレイドライバへの強制 PnP 置換（`UpdateDriverForPlugAndPlayDevicesW`）は DWM / `dxgmms2` 側の `0x10E (0xB, STATUS_INSUFFICIENT_RESOURCES)` を誘発し得るため、ドライバ置換自体は再起動またはオフスクリーン診断導入後に別途整理。
-     - 次の小ステップ：起動時・温間再起動時の `D-1`〜`B-1` / `P-2` 診断描画の**オフスクリーン化**（画面チラつきゼロ化＋温間再起動 ~2.7 s → <0.3 s 高速化）。
+     - **診断描画のオフスクリーン化（`v20.0.2.190` ✅ 完了・実機検証済み）**：`EpiGpuOffscreenDiag`（永続 WDDM 既定 `1`）有効時は IOVA `0x71000000`（`0x120000` B）を UEFI FB ではなく非キャッシュ RAM へ割り当て、`D-1`〜`B-1` と `P-2 SelfTest` をすべてオフスクリーン描画＆検証（可視画面 `0xE1000000` への書き込み 0、起動時／温間再起動時の画面チラつき解消、温間再起動時間を **~2.74 s → ~1.72 s（約 1 秒短縮）** へ改善）。
    - **`W-7b`：表示系 D3 完全消灯→D0 復帰・PEP0 / PoFx 連携（高難易度）**
      - `\_SB.PEP0` の表示コンポーネント（`G0MD` / `G4MD` / `G5MD`：`disp_cc` / MDSS GDSC / MDP 帯域）と Windows PoFx / `DxgkDdiSetPowerState` を連携させ、コマンドモード OLED パネル＋DSI PLL＋DSC の完全電源 OFF→再初期化シーケンスを実装し、本物のスリープ復帰・画面消灯復帰を実現する。
 5. **GPU メモリ拡張 & D3D11 FL 11_0 / 11_1 フル対応**

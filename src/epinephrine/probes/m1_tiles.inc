@@ -142,9 +142,7 @@ static NTSTATUS GmuM1Submit(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const G
                 for (ULONG off=0x6880;off<0x6E00;off+=4)
                     { if (words[off/4]!=GmuT1Word(off)) { previous=FALSE; } }
                 if (!(D!=NULL && EpiGmuD1DisplayMatches(D->Disp))) { previous=FALSE; }
-                GMU_REGION* ext=GmuFind(S,0x71000000,0x120000);
-                if (ext==NULL || !ext->External || !ext->Mapped || ext->Pa.QuadPart!=0xE1462000 ||
-                    ext->Size!=0x120000 || ext->Flags!=(EPI_SMMU_READ|EPI_SMMU_WRITE)) { previous=FALSE; }
+                if (!GmuD1BandOk(S)) { previous=FALSE; }
                 // These are unused W-1 ranges; never overwrite an unexpected earlier resource.
                 for (ULONG off=0x5B80;off<0x5EC0;off+=4) { if (words[off/4]!=0) { previous=FALSE; } }
                 for (ULONG off=0x7078;off<0x70B4;off+=4) { if (words[off/4]!=0) { previous=FALSE; } }
@@ -167,12 +165,11 @@ static NTSTATUS GmuM1Submit(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const G
                 if (backup==NULL) { st=STATUS_INSUFFICIENT_RESOURCES; }
                 else
                 {
-                    PHYSICAL_ADDRESS pa; pa.QuadPart=0xE1462000;
-                    band=MmMapIoSpaceEx(pa,0x120000,PAGE_READWRITE|PAGE_NOCACHE);
+                    band=GmuD1BandMap(S);
                     if (band==NULL) { st=STATUS_INSUFFICIENT_RESOURCES; }
                     else
                     {
-                        for (ULONG i=0;i<0x120000/4;++i) { backup[i]=READ_REGISTER_ULONG(static_cast<volatile ULONG*>(band)+i); }
+                        GmuD1BandBackup(S,band,backup);
                         for (ULONG i=0;i<0x4000/4;++i) { backup[0x120000/4+i]=words[0x4000/4+i]; }
                         KeMemoryBarrier();
                     }
@@ -347,36 +344,45 @@ static NTSTATUS GmuM1Submit(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const G
     { C->Fsr=fsr; C->FarLow=static_cast<ULONG>(faultAddr); C->FarHigh=static_cast<ULONG>(faultAddr>>32); C->Fsynr=syn; }
     if (band!=NULL && NT_SUCCESS(G->BackupStatus))
     {
-        if (C->Attempted && NT_SUCCESS(st))
+        if (S->OffscreenDiag)
         {
-            C->Status=st;
-            NTSTATUS held=GmuStep(Params,0x1E30);
-            if (NT_SUCCESS(held)) { held=EpiSetValue(Diag,L"GpuGmuM1",REG_BINARY,G,sizeof(*G)); }
-            if (NT_SUCCESS(held)) { held=ZwFlushKey(Diag); }
-            if (NT_SUCCESS(held))
-            {
-                held=GmuA1Pause(5000);
-                if (NT_SUCCESS(held)) { G->HoldMs=5000; }
-            }
-            G->HoldStatus=held;
-            if (NT_SUCCESS(st) && !NT_SUCCESS(held)) { st=held; C->Reason=6; }
+            G->HoldMs=0; G->HoldStatus=STATUS_SUCCESS;
+            G->RestoreMismatch=0; G->RestoreStatus=STATUS_SUCCESS;
+            G->Checks|=32;
         }
-        // Restoring display RAM is mandatory even when a breadcrumb or GX prerequisite failed.
-        NTSTATUS restored=GmuStep(Params,0x1E31);
-        for (ULONG i=0;i<0x120000/4;++i) { WRITE_REGISTER_ULONG(static_cast<volatile ULONG*>(band)+i,backup[i]); }
-        KeMemoryBarrier();
-        const NTSTATUS verified=GmuStep(Params,0x1E32);
-        G->RestoreMismatch=0;
-        for (ULONG i=0;i<0x120000/4;++i) if (READ_REGISTER_ULONG(static_cast<volatile ULONG*>(band)+i)!=backup[i])
-        { ++G->RestoreMismatch; if (G->RestoreFirst==0xFFFFFFFF) { G->RestoreFirst=i*4; } }
-        if (NT_SUCCESS(restored) && !NT_SUCCESS(verified)) { restored=verified; }
-        if (G->RestoreMismatch==0) { G->Checks|=32; }
-        else if (NT_SUCCESS(restored)) { restored=STATUS_IO_DEVICE_ERROR; }
-        G->RestoreStatus=restored;
-        if (NT_SUCCESS(st) && !NT_SUCCESS(restored)) { st=restored; C->Reason=13; }
+        else
+        {
+            if (C->Attempted && NT_SUCCESS(st))
+            {
+                C->Status=st;
+                NTSTATUS held=GmuStep(Params,0x1E30);
+                if (NT_SUCCESS(held)) { held=EpiSetValue(Diag,L"GpuGmuM1",REG_BINARY,G,sizeof(*G)); }
+                if (NT_SUCCESS(held)) { held=ZwFlushKey(Diag); }
+                if (NT_SUCCESS(held))
+                {
+                    held=GmuA1Pause(5000);
+                    if (NT_SUCCESS(held)) { G->HoldMs=5000; }
+                }
+                G->HoldStatus=held;
+                if (NT_SUCCESS(st) && !NT_SUCCESS(held)) { st=held; C->Reason=6; }
+            }
+            // Restoring display RAM is mandatory even when a breadcrumb or GX prerequisite failed.
+            NTSTATUS restored=GmuStep(Params,0x1E31);
+            for (ULONG i=0;i<0x120000/4;++i) { WRITE_REGISTER_ULONG(static_cast<volatile ULONG*>(band)+i,backup[i]); }
+            KeMemoryBarrier();
+            const NTSTATUS verified=GmuStep(Params,0x1E32);
+            G->RestoreMismatch=0;
+            for (ULONG i=0;i<0x120000/4;++i) if (READ_REGISTER_ULONG(static_cast<volatile ULONG*>(band)+i)!=backup[i])
+            { ++G->RestoreMismatch; if (G->RestoreFirst==0xFFFFFFFF) { G->RestoreFirst=i*4; } }
+            if (NT_SUCCESS(restored) && !NT_SUCCESS(verified)) { restored=verified; }
+            if (G->RestoreMismatch==0) { G->Checks|=32; }
+            else if (NT_SUCCESS(restored)) { restored=STATUS_IO_DEVICE_ERROR; }
+            G->RestoreStatus=restored;
+            if (NT_SUCCESS(st) && !NT_SUCCESS(restored)) { st=restored; C->Reason=13; }
+        }
     }
     GmuCleanupStep(Params,0x1E33,&st,&C->Reason); // restore/verify finished
-    if (band!=NULL) { MmUnmapIoSpace(band,0x120000); }
+    GmuD1BandUnmap(S,band);
     GmuCleanupStep(Params,0x1E34,&st,&C->Reason); // framebuffer unmapped
     if (backup!=NULL) { ExFreePoolWithTag(backup,EPI_GMU_TAG); }
     GmuCleanupStep(Params,0x1E35,&st,&C->Reason); // backup freed
