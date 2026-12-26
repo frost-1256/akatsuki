@@ -16,7 +16,7 @@ static VOID EpiSegmentVidMem4(_In_ const EPI_WDDM* W, _Out_ DXGK_SEGMENTDESCRIPT
     d->Size = W->VidMemSize;
 }
 
-static VOID EpiSegmentAperture4(_Out_ DXGK_SEGMENTDESCRIPTOR4* d)
+static VOID EpiSegmentAperture4(_In_ const EPI_WDDM* W, _Out_ DXGK_SEGMENTDESCRIPTOR4* d)
 {
     RtlZeroMemory(d, sizeof(*d));
     d->Flags.Aperture = TRUE;
@@ -24,7 +24,7 @@ static VOID EpiSegmentAperture4(_Out_ DXGK_SEGMENTDESCRIPTOR4* d)
     d->Flags.CpuVisible = TRUE;                      // legacy requirement (ROS); never mapped
     d->BaseAddress.QuadPart = EPI_WDDM_APERTURE_BASE;
     d->CpuTranslatedAddress.QuadPart = (LONGLONG)0xFFFFFFFE00000000ULL;
-    d->Size = (SIZE_T)EPI_WDDM_APERTURE_PAGES * PAGE_SIZE;
+    d->Size = (SIZE_T)W->ApertureSize;
     d->CommitLimit = d->Size;
 }
 
@@ -124,7 +124,7 @@ NTSTATUS APIENTRY EpiWddmQueryAdapterInfo(IN_CONST_HANDLE hAdapter, IN_CONST_PDX
         d[0].Flags.CpuVisible = TRUE;                      // legacy requirement (ROS); never mapped
         d[0].BaseAddress.QuadPart = EPI_WDDM_APERTURE_BASE;
         d[0].CpuTranslatedAddress.QuadPart = (LONGLONG)0xFFFFFFFE00000000ULL;
-        d[0].Size = (SIZE_T)EPI_WDDM_APERTURE_PAGES * PAGE_SIZE;
+        d[0].Size = (SIZE_T)W->ApertureSize;
         d[0].CommitLimit = d[0].Size;
         RtlZeroMemory(&d[1], sizeof(d[1]));
         d[1].BaseAddress.QuadPart = 0;
@@ -150,7 +150,7 @@ NTSTATUS APIENTRY EpiWddmQueryAdapterInfo(IN_CONST_HANDLE hAdapter, IN_CONST_PDX
         q->PagingBufferPrivateDataSize = sizeof(EPI_DMABUF_INFO);
         q->PagingBufferSegmentId = 0;                      // physically contiguous system memory (COS)
         q->PagingBufferSize = EPI_WDDM_PAGING_BUFFER_SIZE;
-        EpiSegmentAperture4(reinterpret_cast<DXGK_SEGMENTDESCRIPTOR4*>(q->pSegmentDescriptor));
+        EpiSegmentAperture4(W, reinterpret_cast<DXGK_SEGMENTDESCRIPTOR4*>(q->pSegmentDescriptor));
         EpiSegmentVidMem4(W, reinterpret_cast<DXGK_SEGMENTDESCRIPTOR4*>(q->pSegmentDescriptor + stride));
         return STATUS_SUCCESS;
     }

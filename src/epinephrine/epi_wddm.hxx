@@ -24,8 +24,9 @@
 // system memory allocated at StartDevice, CPU visible, cached; explicit cache handoff for W-2b).
 #define EPI_WDDM_SEG_APERTURE        1
 #define EPI_WDDM_SEG_VIDMEM          2
-#define EPI_WDDM_APERTURE_BASE       0xC0000000ULL
-#define EPI_WDDM_APERTURE_PAGES      65536   // 256 MB (section 9.21.93: shared CPU-visible allocations)
+#define EPI_WDDM_APERTURE_BASE       0x80000000ULL   // 2 GB-aligned, stays within [2 GB, 4 GB)
+#define EPI_WDDM_APERTURE_MAX_PAGES  524288u         // 2 GB (4 MiB PFN table)
+#define EPI_WDDM_APERTURE_MIN_PAGES  65536u          // 256 MB fallback (512 KiB PFN table)
 #define EPI_WDDM_VIDMEM_MAX          (128u * 1024 * 1024)
 #define EPI_WDDM_VIDMEM_MIN          (32u * 1024 * 1024)
 #define EPI_WDDM_DMA_BUFFER_SIZE     PAGE_SIZE

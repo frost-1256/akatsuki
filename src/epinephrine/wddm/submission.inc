@@ -216,7 +216,7 @@ NTSTATUS APIENTRY EpiWddmBuildPagingBuffer(IN_CONST_HANDLE hAdapter, IN_PDXGKARG
         PMDL mdl = p->MapApertureSegment.pMdl;
         const SIZE_T mdlPages = (mdl != NULL)
             ? ADDRESS_AND_SIZE_TO_SPAN_PAGES(MmGetMdlVirtualAddress(mdl), MmGetMdlByteCount(mdl)) : 0;
-        if (first > EPI_WDDM_APERTURE_PAGES || count > EPI_WDDM_APERTURE_PAGES - first ||
+        if (W->Aperture == NULL || first > W->AperturePages || count > W->AperturePages - first ||
             p->MapApertureSegment.MdlOffset > mdlPages || count > mdlPages - p->MapApertureSegment.MdlOffset)
         {
             EpiPagingError(W,EpiPagingMapBounds);
@@ -233,7 +233,7 @@ NTSTATUS APIENTRY EpiWddmBuildPagingBuffer(IN_CONST_HANDLE hAdapter, IN_PDXGKARG
         if (p->UnmapApertureSegment.SegmentId != EPI_WDDM_SEG_APERTURE) { break; }
         const SIZE_T first = p->UnmapApertureSegment.OffsetInPages;
         const SIZE_T count = p->UnmapApertureSegment.NumberOfPages;
-        if (first > EPI_WDDM_APERTURE_PAGES || count > EPI_WDDM_APERTURE_PAGES - first)
+        if (W->Aperture == NULL || first > W->AperturePages || count > W->AperturePages - first)
         {
             EpiPagingError(W,EpiPagingUnmapBounds);
             break;

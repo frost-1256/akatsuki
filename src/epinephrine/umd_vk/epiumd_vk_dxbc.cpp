@@ -117,14 +117,15 @@ static bool AppendChunk(std::vector<std::vector<uint8_t>>& chunks, const char* t
 }
 
 // Wraps the token stream and the signatures from the runtime in a DXBC container, which is what the converter reads.
-static bool BuildContainer(const EpiVkShaderSource& src, std::vector<uint8_t>& out)
+static bool BuildContainer(const EpiVkShaderSource& src, const std::vector<D3D11_1DDIARG_SIGNATURE_ENTRY2>& outSig,
+                           std::vector<uint8_t>& out)
 {
     if (src.code.size() < 2u) return false;
 
     std::vector<std::vector<uint8_t>> chunks;
     const bool isPs = (src.stage == EpiVkStage::Ps);
     if (src.stage != EpiVkStage::Cs) {
-        if (!AppendChunk(chunks, "ISG1", src.in, true, false) || !AppendChunk(chunks, "OSG1", src.out, false, isPs)) return false;
+        if (!AppendChunk(chunks, "ISG1", src.in, true, false) || !AppendChunk(chunks, "OSG1", outSig, false, isPs)) return false;
         if (src.stage == EpiVkStage::Hs || src.stage == EpiVkStage::Ds) {
             if (!AppendChunk(chunks, "PSG1", src.patch, src.stage == EpiVkStage::Ds, false)) return false;
         }
@@ -229,10 +230,45 @@ static ir::CompileOptions LegalizeOptions(const EpiVkShaderCaps& caps)
     return o;
 }
 
-static std::optional<ir::Builder> BuildIr(const EpiVkShaderSource& src)
+// The D3D11 runtime omits non-rasterized GS streams from pOutputSignature (empty when RasterizedStream is
+// D3D11_SO_NO_RASTERIZED_STREAM). Synthesize missing entries from the SO decl so dxbc-spirv emits Op::Semantic
+// and XfbEntries can bind every streamed output register.
+static std::vector<D3D11_1DDIARG_SIGNATURE_ENTRY2> CompleteOutputSignature(
+    const EpiVkShaderSource& src, const EpiVkShaderSource* so)
+{
+    std::vector<D3D11_1DDIARG_SIGNATURE_ENTRY2> sig = src.out;
+    if (!so) return sig;
+    uint8_t covered[4][32] = {};
+    for (const auto& s : sig) {
+        if (s.Stream < 4u && s.Register < 32u) covered[s.Stream][s.Register] |= (uint8_t)(s.Mask & 0xFu);
+    }
+    for (const auto& e : so->so) {
+        if (e.stream >= 4u || e.reg >= 32u || e.slot >= 4u) continue;
+        const uint8_t mask = (uint8_t)((e.mask & 0xFu) ? (e.mask & 0xFu) : ((e.mask >> 4u) & 0xFu));
+        uint8_t missing = mask & (uint8_t)~covered[e.stream][e.reg];
+        while (missing) {
+            const uint32_t first = util::tzcnt((uint32_t)missing);
+            uint8_t run = 0;
+            for (uint32_t c = first; c < 4u && (missing & (1u << c)); ++c) run |= (uint8_t)(1u << c);
+            D3D11_1DDIARG_SIGNATURE_ENTRY2 entry = {};
+            entry.SystemValue = D3D10_SB_NAME_UNDEFINED;
+            entry.Register = e.reg;
+            entry.Mask = run;
+            entry.Stream = (BYTE)e.stream;
+            entry.RegisterComponentType = D3D10_SB_REGISTER_COMPONENT_FLOAT32;
+            sig.push_back(entry);
+            covered[e.stream][e.reg] |= run;
+            missing &= (uint8_t)~run;
+        }
+    }
+    return sig;
+}
+
+static std::optional<ir::Builder> BuildIr(const EpiVkShaderSource& src,
+                                          const std::vector<D3D11_1DDIARG_SIGNATURE_ENTRY2>& outSig)
 {
     std::vector<uint8_t> container;
-    if (!BuildContainer(src, container)) {
+    if (!BuildContainer(src, outSig, container)) {
         util::Logger::err("no valid container");
         return std::nullopt;
     }
@@ -288,14 +324,15 @@ static void AddStreamOperands(ir::Builder& builder)
 static bool CompileToSpirv(const EpiVkShaderSource& src, const EpiVkShaderVariant& var, const EpiVkShaderCaps& caps,
                            EpiVkCompiledShader* out)
 {
-    auto irOpt = BuildIr(src);
+    const EpiVkShaderSource* so = (src.stage == EpiVkStage::Gs && src.hasSo) ? &src : var.so;
+    const auto outSig = CompleteOutputSignature(src, so);
+    auto irOpt = BuildIr(src, outSig);
     if (!irOpt) return false;
     ir::Builder& builder = *irOpt;
 
-    const EpiVkShaderSource* so = (src.stage == EpiVkStage::Gs && src.hasSo) ? &src : var.so;
     if (so) {
         if (src.stage != EpiVkStage::Gs) AddStreamOperands(builder);
-        const auto entries = XfbEntries(*so, src.out);
+        const auto entries = XfbEntries(*so, outSig);
         ir::LowerIoPass pass(builder);
         if (!pass.resolveXfbOutputs(entries.size(), entries.data(), so->rasterStream)) return false;
         out->hasXfb = !entries.empty();
@@ -324,7 +361,7 @@ static bool CompileToSpirv(const EpiVkShaderSource& src, const EpiVkShaderVarian
             // Vulkan has one set of locations for control points and patch constants, D3D has two.
             if (!pass.resolvePatchConstantLocations(ir::IoMap::forOutputs(builder, 0u))) return false;
         } else if (src.stage == EpiVkStage::Ds && var.hull) {
-            auto hull = BuildIr(*var.hull);
+            auto hull = BuildIr(*var.hull, var.hull->out);
             if (!hull) return false;
             ir::legalizeIr(*hull, options);
             if (!pass.resolvePatchConstantLocations(ir::IoMap::forOutputs(*hull, 0u))) return false;

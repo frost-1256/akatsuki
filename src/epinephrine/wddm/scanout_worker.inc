@@ -181,6 +181,7 @@ static VOID EpiWddmWriteTrace(_Inout_ EPI_WDDM* W)
     EpiSetDword(hDiag,L"WddmPagingAmbiguous",W->PagingAmbiguous);
     EpiSetDword(hDiag,L"WddmPagingRejected",W->PagingRejected);
     EpiSetDword(hDiag, L"WddmResetState", (ULONG)W->ResetState);
+    EpiSetDword(hDiag, L"WddmApertureMb", (ULONG)(W->ApertureSize >> 20));
     const EPI_W4A_WORKER_TRACE w4aCopy = W->W4a;
     EpiSetValue(hDiag, L"WddmScanoutGpu", REG_BINARY, &w4aCopy, sizeof(w4aCopy));
     const EPI_W4B_TRACE w4bCopy = W->W4b.Trace;

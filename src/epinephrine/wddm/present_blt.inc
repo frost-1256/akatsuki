@@ -128,7 +128,7 @@ static ULONGLONG EpiSegPa(_In_ const EPI_WDDM* W, ULONG Seg, LONGLONG Addr)
     if (Seg == EPI_WDDM_SEG_APERTURE)
     {
         const ULONGLONG page = (ULONGLONG)Addr / PAGE_SIZE;
-        if (page >= EPI_WDDM_APERTURE_PAGES || W->Aperture[page] == 0) { return 0; }
+        if (W->Aperture == NULL || page >= W->AperturePages || W->Aperture[page] == 0) { return 0; }
         return ((ULONGLONG)W->Aperture[page] * PAGE_SIZE) | ((ULONGLONG)Addr & (PAGE_SIZE - 1));
     }
     return 0;

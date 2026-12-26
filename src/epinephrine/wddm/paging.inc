@@ -49,10 +49,11 @@ static PUCHAR EpiMapAperture(_In_ EPI_WDDM* W, LONGLONG Offset, SIZE_T Size, _Ou
 {
     *pMdl = NULL;
     *pBase = NULL;
-    const ULONGLONG total = (ULONGLONG)EPI_WDDM_APERTURE_PAGES * PAGE_SIZE;
-    if (Offset < 0 || Size == 0 || (ULONGLONG)Offset > total || Size > total - (ULONGLONG)Offset) { return NULL; }
+    const ULONGLONG total = W->ApertureSize;
+    if (W->Aperture == NULL || Offset < 0 || Size == 0 || (ULONGLONG)Offset > total || Size > total - (ULONGLONG)Offset) { return NULL; }
     const SIZE_T first = (SIZE_T)Offset / PAGE_SIZE;
     const SIZE_T inPage = (SIZE_T)Offset % PAGE_SIZE;
+    if (Size > (SIZE_T)MAXULONG - inPage) { return NULL; }
     PMDL mdl = IoAllocateMdl(NULL, (ULONG)(inPage + Size), FALSE, FALSE, NULL);
     if (mdl == NULL) { return NULL; }
     const SIZE_T pages = ADDRESS_AND_SIZE_TO_SPAN_PAGES(0, inPage + Size);
@@ -118,7 +119,7 @@ static PUCHAR EpiMapPage(_Inout_ EPI_WDDM* W, ULONG Slot, UINT Segment, ULONGLON
     if (Segment == EPI_WDDM_SEG_APERTURE)
     {
         const ULONGLONG idx = page / PAGE_SIZE;
-        if (idx >= EPI_WDDM_APERTURE_PAGES) { return NULL; }
+        if (W->Aperture == NULL || idx >= W->AperturePages) { return NULL; }
         pfn = W->Aperture[idx];
     }
     else if (Segment == 0)
@@ -164,7 +165,7 @@ static ULONGLONG EpiPtePa(_Inout_ EPI_WDDM* W, UINT Segment, ULONGLONG Address)
     if (Segment == EPI_WDDM_SEG_APERTURE)
     {
         const ULONGLONG idx = Address / PAGE_SIZE;
-        if (idx >= EPI_WDDM_APERTURE_PAGES || W->Aperture[idx] == 0) { return 0; }
+        if (W->Aperture == NULL || idx >= W->AperturePages || W->Aperture[idx] == 0) { return 0; }
         EPI_COUNT(W, PtAperture);
         return ((ULONGLONG)W->Aperture[idx] << PAGE_SHIFT) | (Address & (PAGE_SIZE - 1));
     }

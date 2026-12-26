@@ -102,7 +102,31 @@ NTSTATUS APIENTRY EpiWddmCreateAllocation(IN_CONST_HANDLE hAdapter, INOUT_PDXGKA
             break;
         }
         const EPI_ALLOC_DESC desc = *static_cast<const EPI_ALLOC_DESC*>(info->pPrivateDriverData);
-        if (desc.Magic != EPI_ALLOC_MAGIC || desc.SizeBytes == 0 || desc.SizeBytes > W->VidMemSize)
+        if (desc.Magic != EPI_ALLOC_MAGIC || desc.SizeBytes == 0)
+        {
+            st = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        // ROS: shared allocations (including the primary) are not CPU visible unless they live only in an
+        // aperture segment; allocations that are flipped are not cached.
+        // Section 9.21.91: the CPU-emulated UMD writes its presented surfaces with Lock2 and asks for EPI_ALLOC_CPUVIS;
+        // those stay uncached. EPI_ALLOC_CACHED surfaces are only ever used by the CPU (WARP, GDI, the present blt), so
+        // nothing reads past the cache. Not for primaries: dxgkrnl refuses them (v155 ETW "Cached ... and Primary flags
+        // can't be specified", 0xC000000D) and DWM ends with 0xC00001AD.
+        const BOOLEAN sharedOrPrimary = (desc.Flags & (EPI_ALLOC_SHARED | EPI_ALLOC_PRIMARY)) ? TRUE : FALSE;
+        const BOOLEAN cpuVisible = (!sharedOrPrimary || (desc.Flags & EPI_ALLOC_CPUVIS)) ? TRUE : FALSE;
+        // Section 9.21.93 (v112 ETW): "Cached CPUVisible allocations must have an aperture segment in their supported
+        // segment set to be locked" -> uncached; "Shareable can only be used in combination with CpuVisible if the
+        // supported segment set contains exclusively aperture segment" -> shared CPU-visible allocations live only in
+        // the aperture. That includes the shadow surface: v113 ETW shows CDD's CreateDeviceBitmap failing the same
+        // check for it, then DWM's flip is denied (0xC01E0005) and the device is removed.
+        const BOOLEAN cached = (cpuVisible && (desc.Flags & (EPI_ALLOC_CACHED | EPI_ALLOC_PRIMARY)) == EPI_ALLOC_CACHED)
+                                   ? TRUE : FALSE;
+        const BOOLEAN inAperture = (cached ||
+            (cpuVisible && (desc.Flags & (EPI_ALLOC_SHARED | EPI_ALLOC_APERTURE)) && !(desc.Flags & EPI_ALLOC_PRIMARY)))
+            ? TRUE : FALSE;
+        const ULONGLONG maxBytes = inAperture ? W->ApertureSize : W->VidMemSize;
+        if ((ULONGLONG)desc.SizeBytes > maxBytes)
         {
             st = STATUS_INVALID_PARAMETER;
             break;
@@ -117,25 +141,8 @@ NTSTATUS APIENTRY EpiWddmCreateAllocation(IN_CONST_HANDLE hAdapter, INOUT_PDXGKA
         info->AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
         info->EvictionSegmentSet = 0;                       // do not evict into the aperture
         info->Flags.Value = 0;
-        // ROS: shared allocations (including the primary) are not CPU visible unless they live only in an
-        // aperture segment; allocations that are flipped are not cached.
-        // Section 9.21.91: the CPU-emulated UMD writes its presented surfaces with Lock2 and asks for EPI_ALLOC_CPUVIS;
-        // those stay uncached. EPI_ALLOC_CACHED surfaces are only ever used by the CPU (WARP, GDI, the present blt), so
-        // nothing reads past the cache. Not for primaries: dxgkrnl refuses them (v155 ETW "Cached ... and Primary flags
-        // can't be specified", 0xC000000D) and DWM ends with 0xC00001AD.
-        const BOOLEAN sharedOrPrimary = (desc.Flags & (EPI_ALLOC_SHARED | EPI_ALLOC_PRIMARY)) ? TRUE : FALSE;
-        info->Flags.CpuVisible = (!sharedOrPrimary || (desc.Flags & EPI_ALLOC_CPUVIS)) ? 1 : 0;
-        // Section 9.21.93 (v112 ETW): "Cached CPUVisible allocations must have an aperture segment in their supported
-        // segment set to be locked" -> uncached; "Shareable can only be used in combination with CpuVisible if the
-        // supported segment set contains exclusively aperture segment" -> shared CPU-visible allocations live only in
-        // the aperture. That includes the shadow surface: v113 ETW shows CDD's CreateDeviceBitmap failing the same
-        // check for it, then DWM's flip is denied (0xC01E0005) and the device is removed.
-        const BOOLEAN cached = (info->Flags.CpuVisible && (desc.Flags & (EPI_ALLOC_CACHED | EPI_ALLOC_PRIMARY)) == EPI_ALLOC_CACHED)
-                                   ? TRUE : FALSE;
+        info->Flags.CpuVisible = cpuVisible ? 1 : 0;
         info->Flags.Cached = cached ? 1 : 0;
-        const BOOLEAN inAperture = (cached ||
-            (info->Flags.CpuVisible && (desc.Flags & (EPI_ALLOC_SHARED | EPI_ALLOC_APERTURE)) && !(desc.Flags & EPI_ALLOC_PRIMARY)))
-            ? TRUE : FALSE;
         const UINT segment = inAperture ? EPI_WDDM_SEG_APERTURE : EPI_WDDM_SEG_VIDMEM;
         info->HintedBank.Value = 0;
         info->MaximumRenamingListLength = 0;

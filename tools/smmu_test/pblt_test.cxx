@@ -71,6 +71,7 @@ struct EPI_WDDM
 {
     PHYSICAL_ADDRESS VidMemPa; SIZE_T VidMemSize;
     PFN_NUMBER Aperture[EPI_WDDM_APERTURE_PAGES];
+    SIZE_T AperturePages;
     ULONG PbltRow[PAGE_SIZE / 4];
     struct { PFN_NUMBER Pfns[2][EPI_BATCH_PAGES]; EPI_BATCH_ITEM Dst[EPI_BATCH_PAGES], Src[EPI_BATCH_PAGES]; } Batch;
 };
@@ -136,6 +137,7 @@ int main()
 {
     W.VidMemPa.QuadPart = 0x90000000LL;
     W.VidMemSize = 0x8000000;
+    W.AperturePages = EPI_WDDM_APERTURE_PAGES;
 
     // Segment addresses.
     W.Aperture[3] = 0x1234;

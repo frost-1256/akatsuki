@@ -149,7 +149,9 @@ struct _EPI_WDDM
     PHYSICAL_ADDRESS VidMemPa;
     SIZE_T           VidMemSize;
     ULONGLONG        ZeroPagePa;                          // section 9.21.95: target of Zero PTEs (read only)
-    PFN_NUMBER       Aperture[EPI_WDDM_APERTURE_PAGES];   // DMA buffers are used by CPU address; GpuMmu PTEs use it
+    PFN_NUMBER*      Aperture;                            // PFN table for the aperture segment (AperturePages entries)
+    SIZE_T           AperturePages;                       // 524288 (2 GB) -> 262144 (1 GB) -> 65536 (256 MB)
+    ULONGLONG        ApertureSize;                        // AperturePages * PAGE_SIZE
     ULONG            Profile;                             // EPI_WDDM_PROFILE_*
     DXGK_WDDMVERSION WddmVersion;
     // MDLs to map system memory pages by PFN (worker only):

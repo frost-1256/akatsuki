@@ -39,7 +39,7 @@ SM7325 / Qualcomm Adreno 642L + MDP VIG0 + コマンドモード OLED パネル
 1. **WDDM 2.2 報告**：`SetVidPnSourceAddressWithMultiPlaneOverlay3` を未実装のまま WDDM 2.3 を名乗ると DWM 再起動時の `DisableMPOPlanes` で NULL 呼び出し（BugCheck `0x3B`）が起きるため、KMD は WDDM 2.2 を報告する。
 2. **メモリセグメント分離**：
    - **Segment 2（128 MiB 連続 VidMem・`MmWriteCombined`・4 GiB 未満優先）**：MDP `VIG0` が物理バイパス（Apps SMMU CB4）で直接スキャンアウトするプライマリサーフェス用。
-   - **Aperture セグメント（256 MiB 非キャッシュ WC）**：Mesa Turnip の一般 BO（テクスチャ・バッファ・コマンドストリーム）用。プライマリ用の連続 VidMem 枯渇を防ぐ。
+   - **Aperture セグメント（最大 2 GiB 動的 PFN テーブル・非キャッシュ WC、1 GiB / 256 MiB フォールバック）**：Mesa Turnip の一般 BO（テクスチャ・バッファ・コマンドストリーム、単一 BO も最大 2 GiB まで許可）用。プライマリ用の連続 VidMem 枯渇を防ぐ。
 3. **非同期 VSync-ISR W-4b Flip**：コマンドモード OLED の VSync 割り込みに同期して `VIG0_SSPP_SRC0_ADDR` + `CTL_0_FLUSH` を非ブロッキングで発行し、次フレーム完了割り込みでフリップ完了を通知することで 57〜59 Hz を維持する。
 4. **4320B 非整列スキャンアウトピッチ対応**：1080×2400×4B の `pitch = 4320` は Adreno の 64B 整列に合わないため、Turnip のインターリーブ整列コピー（16-bit MRT 境界内）＋ 64 KiB `CP_INDIRECT_BUFFER_CHAIN` 分割と、`epiumd_vk` の 64B 整列ステージングリングで対応する。
 5. **安全設計とフェイルセーフ**：

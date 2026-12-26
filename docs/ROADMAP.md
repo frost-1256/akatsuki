@@ -1,6 +1,6 @@
 # Akatsuki / Epinephrine ロードマップ & マイルストーン正本
 
-最終更新：2026-12-27（基準：Phase 3 完了 `v20.0.2.185`・Phase 4-1 高速化 `v20.0.2.187`・`W-7a` `v20.0.2.190`・`W-7b-1` OLED 消灯/復帰 `v20.0.2.191` 実機検証済み）
+最終更新：2026-12-27（基準：Phase 3 完了 `v20.0.2.185`・Phase 4-1 高速化 `v20.0.2.187`・`W-7a` `v20.0.2.190`・`W-7b-1` OLED 消灯/復帰 `v20.0.2.191`・GPU 2 GB アパーチャ＋`epid3dtest` 38/38 FULL PASS `v20.0.2.192` 実機検証済み）
 
 これまで文書ごとに散らばっていた **3 系統の呼び名**（`M0〜M5` 構想マイルストーン、`W-1〜W-7` WDDM/KMD 立ち上げラダー、`Phase 1〜5` 現行開発フェーズ）を、この 1 ファイルに統合して管理します。
 
@@ -66,8 +66,8 @@
      - **`W-7b-1`：OLED パネル完全消灯・復帰 & アダプタ D3/D0 温間 GPU 復帰（`v20.0.2.191` ✅ 完了・実機検証済み）**：`epi_dsi.cxx` の DSI0 CMD DMA に DCS ショートライト（`0x05`）を追加し、Monitor D3 で Visionox RM692E5 `<DSITermSequence>`（`0x28 DISPLAY_OFF` → `0x10 SLEEP_IN`）による真の 0 nit OLED 消灯、Monitor D0 で `0x11 SLEEP_OUT` → 輝度復元（`0x51`）→ `0x29 DISPLAY_ON` を実装（`Device Parameters\EpiPanelPower` 既定 `1`）。Adapter D3/D0 には `EpiSuspendLiveGpu` / `EpiResumeLiveGpu`（W-7a オフスクリーン温間再起動）を接続し、実機で 3 回連続の画面消灯→物理電源ボタン復帰（`PanelPowerOffs=3 / PanelPowerOns=3 / PanelPowerFails=0`、`DsiCtrlOnWake=0x1F5`、輝度復元・60 Hz VSync・復帰後 `epid3dtest` 37/38 PASS・FT3680 222〜227 ms 復帰）を確認。
      - **`W-7b-2`：PEP0 / PoFx F1（`disp_cc_mdss_core_gdsc` 完全遮断）→ フル再初期化（高難易度・次段階）**：`\_SB.PEP0` の表示コンポーネント（`G0MD` / `G4MD` / `G5MD`）と Windows PoFx を連携させ、MDSS GDSC OFF 後の DSI PHY/PLL＋MDP/DSC＋RM692E5 `<DSIInitSequence>` 完全コールド再初期化による深い待機省電力（DRIPS）を実現する。
 5. **GPU メモリ拡張 & D3D11 FL 11_0 / 11_1 フル対応**
-   - GPU Aperture を `256 MB` → `1〜2 GB` へ拡張（＋ Sparse VMA）。
-   - Compute Shader（CS）/ UAV / Geometry Shader / Tessellation / MSAA / Indirect Draw の完成度向上（残件：`epid3dtest` `stream_output` 1 件）。
+   - **GPU Aperture 2 GB 拡張 & 単一アロケーション上限撤廃（`v20.0.2.192` ✅ 完了・実機検証済み）**：`EPI_WDDM::Aperture` を動的プール確保（2 GB / 524,288 ページ → 1 GB → 256 MB フォールバック、`BaseAddress=0x80000000`）へ移行し、`EpiWddmCreateAllocation` で Aperture ターゲット確保の上限を `W->VidMemSize`（128 MB）から `W->ApertureSize`（2 GB）へ解放。実機 Adreno 642L で **単一 512 MB GPU バッファの全面 GPU 書き込み/読み戻し**と **同時 1152 MB（> 1 GB）ライブ確保＋3×256 MB `CopyResource` チェーン**をビット完全一致（`WddmApertureMb=2048` / `WddmPagingErrorMask=0`）で検証済み（残件：Sparse VMA）。
+   - **D3D11 FL 11_0 フル準拠（`epid3dtest` 38/38 FULL PASS ✅ 完了・実機検証済み）**：`D3D11_SO_NO_RASTERIZED_STREAM` 指定時の GS で D3D11 ランタイムが `pOutputSignature` を空で渡す問題に対し、`epiumd_vk_dxbc.cpp` に `CompleteOutputSignature`（SO 宣言から不足出力シグネチャを補完）を実装。`stream_output` を含む **`epid3dtest` 全 38/38 件 PASS（0 failed）** を実機達成（残件：FL 11_1 拡張）。
 
 ---
 
