@@ -823,22 +823,23 @@ static VkDescriptorPool NewDescriptorPool(EpiVkDevice* d)
     VkDescriptorPool p = VK_NULL_HANDLE;
     const VkResult vr = d->vk.CreateDescriptorPool(d->dev, &ci, nullptr, &p);
     if (vr != VK_SUCCESS) { EpiVkLog("vkCreateDescriptorPool -> %d", (int)vr); return VK_NULL_HANDLE; }
-    d->descPools.push_back(p);
+    d->slots[d->curSlot].descPools.push_back(p);
     return p;
 }
 
-// VK_NULL_HANDLE when all pools are used up; a submit empties them.
+// VK_NULL_HANDLE when all pools in the current slot are used up; submitting switches to a fresh slot.
 static VkDescriptorSet AllocateSet(EpiVkDevice* d, VkDescriptorSetLayout dsl)
 {
+    EpiVkFrameSlot& slot = d->slots[d->curSlot];
     for (;;) {
-        if (d->descPool >= d->descPools.size() && (d->descPools.size() >= EPI_VK_DESC_POOLS || !NewDescriptorPool(d))) return VK_NULL_HANDLE;
+        if (slot.descPool >= slot.descPools.size() && (slot.descPools.size() >= EPI_VK_DESC_POOLS || !NewDescriptorPool(d))) return VK_NULL_HANDLE;
         VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-        ai.descriptorPool = d->descPools[d->descPool];
+        ai.descriptorPool = slot.descPools[slot.descPool];
         ai.descriptorSetCount = 1;
         ai.pSetLayouts = &dsl;
         VkDescriptorSet s = VK_NULL_HANDLE;
         if (d->vk.AllocateDescriptorSets(d->dev, &ai, &s) == VK_SUCCESS) return s;
-        ++d->descPool;
+        ++slot.descPool;
     }
 }
 
@@ -1080,7 +1081,7 @@ static bool PrepareDraw(EpiVkDevice* d, EpiVkResource* indirect = nullptr, bool 
     if (d->deviceLost || PredicateSkips(d)) return false;
     EpiVkPrepared p = TryPrepareDraw(d, indirect, readsCounter);
     if (p == EpiVkPrepared::Retry) {
-        SubmitAndWait(d, "descriptors");
+        SubmitAsync(d, "descriptors");
         p = d->deviceLost ? EpiVkPrepared::Nothing : TryPrepareDraw(d, indirect, readsCounter);
     }
     if (p != EpiVkPrepared::Ready) return false;
@@ -1195,7 +1196,7 @@ static bool PrepareDispatch(EpiVkDevice* d, EpiVkResource* indirect)
     if (d->deviceLost || PredicateSkips(d)) return false;
     EpiVkPrepared p = TryPrepareDispatch(d, indirect);
     if (p == EpiVkPrepared::Retry) {
-        SubmitAndWait(d, "descriptors");
+        SubmitAsync(d, "descriptors");
         p = d->deviceLost ? EpiVkPrepared::Nothing : TryPrepareDispatch(d, indirect);
     }
     if (p != EpiVkPrepared::Ready) return false;

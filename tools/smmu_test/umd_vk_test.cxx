@@ -133,6 +133,17 @@ static void TestRenaming()
     const uint32_t cur = s.cur;
     CHECK(EpiVkNextSlice(s, serial) == cur && EpiVkNextSlice(s, serial) == cur);
 
+    // Multi-frame async slice tracking: slices used by in-flight serials (> completed) are never reused.
+    uint64_t uses[4] = { 10, 11, 12, 0 };
+    CHECK(EpiVkFindFreeSlice(uses, 4, 0, 9) == 3u);
+    CHECK(EpiVkOldestBusySlice(uses, 4, 9) == 10u);
+    uses[3] = 12;
+    CHECK(EpiVkFindFreeSlice(uses, 4, 2, 9) == EPI_VK_NO_SLICE);
+    CHECK(EpiVkFindFreeSlice(uses, 4, 2, 10) == 0u);   // serial 10 finished -> slice 0 free
+    CHECK(EpiVkFindFreeSlice(uses, 4, 1, 11) == 1u);   // cur itself is free
+    CHECK(EpiVkOldestBusySlice(uses, 4, 11) == 12u);
+    CHECK(EpiVkOldestBusySlice(uses, 4, 12) == 0u);    // all idle
+
     CHECK(EpiVkSliceGrowth(1, 1024) == 3u && EpiVkSliceGrowth(4, 1024) == 12u);
     CHECK(EpiVkSliceGrowth(1, 3u << 20) == 1u && EpiVkSliceGrowth(6, 3u << 20) == 0u);
     CHECK(EpiVkSliceGrowth(1, 64u << 20) == 0u);

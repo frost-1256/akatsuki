@@ -44,7 +44,7 @@ static void ReleaseResource(EpiVkDevice* d, EpiVkResource* r)
     StoreDiscard(d, b.store);
     Discard(d, VK_OBJECT_TYPE_IMAGE, b.img);
     Discard(d, VK_OBJECT_TYPE_DEVICE_MEMORY, b.imgMem, b.imgBytes);
-    if (d->trashBytes > EPI_VK_TRASH_BYTES) SubmitAndWait(d, "trash");
+    if (d->slots[d->curSlot].trashBytes > EPI_VK_TRASH_BYTES) SubmitAsync(d, "trash");
 }
 
 // ---- Creation ----
@@ -120,10 +120,12 @@ static HRESULT CreateSurface(EpiVkDevice* d, EpiVkResource* r, const D3D11DDIARG
     const bool usable = AttachSurface(d, b, ad.SizeBytes, !primary, !primary);
 
     static volatile LONG s_Logged;
-    if (InterlockedIncrement(&s_Logged) <= 16 || !b.kmdBuf) {
-        EpiVkLog("CreateKmdRes %ux%u fmt=%u pitch=%u prim=%d sh=%d hAlloc=0x%X va=0x%llX imp=%d stamp=%d", r->width, r->height,
-                 (UINT)r->format, pitch, (int)primary, (int)shared, b.hAlloc, (unsigned long long)b.kmdGpuVa,
-                 (int)(b.kmdBuf != VK_NULL_HANDLE), (int)HasStamp(b));
+    if (!b.kmdBuf) {
+        EpiVkLog("CreateKmdRes %ux%u fmt=%u pitch=%u prim=%d sh=%d hAlloc=0x%X va=0x%llX imp=0 stamp=%d", r->width, r->height,
+                 (UINT)r->format, pitch, (int)primary, (int)shared, b.hAlloc, (unsigned long long)b.kmdGpuVa, (int)HasStamp(b));
+    } else if (InterlockedIncrement(&s_Logged) <= 16) {
+        EpiVkLogVerbose("CreateKmdRes %ux%u fmt=%u pitch=%u prim=%d sh=%d hAlloc=0x%X va=0x%llX imp=1 stamp=%d", r->width, r->height,
+                 (UINT)r->format, pitch, (int)primary, (int)shared, b.hAlloc, (unsigned long long)b.kmdGpuVa, (int)HasStamp(b));
     }
     return usable ? S_OK : E_OUTOFMEMORY;
 }
@@ -253,8 +255,12 @@ static void APIENTRY VkOpenResource(D3D10DDI_HDEVICE hDev, const D3D10DDIARG_OPE
     const bool ok = CreateImage(d, r) && AttachSurface(d, b, allocBytes, trailer, ad && (ad->Flags & EPI_VK_ALLOC_CPUVIS));
 
     static volatile LONG s_Logged;
-    if (InterlockedIncrement(&s_Logged) <= 16 || !ok) {
-        EpiVkLog("OpenKmdRes %ux%u fmt=%u pitch=%u cached=%d hAlloc=0x%X va=0x%llX imp=%d map=%d trailer=%d", r->width, r->height,
+    if (!ok) {
+        EpiVkLog("OpenKmdRes FAILED %ux%u fmt=%u pitch=%u cached=%d hAlloc=0x%X va=0x%llX imp=%d map=%d trailer=%d", r->width, r->height,
+                 (UINT)r->format, b.kmdPitch, (int)b.kmdCached, b.hAlloc, (unsigned long long)b.kmdGpuVa,
+                 (int)(b.kmdBuf != VK_NULL_HANDLE), (int)(b.kmdMap != nullptr), (int)trailer);
+    } else if (InterlockedIncrement(&s_Logged) <= 16) {
+        EpiVkLogVerbose("OpenKmdRes %ux%u fmt=%u pitch=%u cached=%d hAlloc=0x%X va=0x%llX imp=%d map=%d trailer=%d", r->width, r->height,
                  (UINT)r->format, b.kmdPitch, (int)b.kmdCached, b.hAlloc, (unsigned long long)b.kmdGpuVa,
                  (int)(b.kmdBuf != VK_NULL_HANDLE), (int)(b.kmdMap != nullptr), (int)trailer);
     }
@@ -293,9 +299,8 @@ static bool ReadBack(EpiVkDevice* d, EpiVkResource* r, UINT sub, const EpiVkLine
 }
 
 static void APIENTRY VkResourceMap(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hRes, UINT sub, D3D10_DDI_MAP mapType,
-                                   UINT /*flags*/, D3D10DDI_MAPPED_SUBRESOURCE* pMap)
+                                   UINT flags, D3D10DDI_MAPPED_SUBRESOURCE* pMap)
 {
-    // D3D10_DDI_MAP_FLAG_DONOTWAIT: submits are synchronous, so waiting is how the work gets done at all.
     EpiVkDevice* d = Dev(hDev);
     EpiVkResource* r = Res(hRes);
     if (!r || !pMap) return;
@@ -306,9 +311,25 @@ static void APIENTRY VkResourceMap(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hRe
     if (r->isBuffer || r->isStaging) {
         if (mapType == D3D10_DDI_MAP_WRITE_DISCARD) {
             ok = RenameBuffer(d, r);
-        } else if (mapType == D3D10_DDI_MAP_READ ? r->b.lastWrite == d->serial
-                   : mapType != D3D10_DDI_MAP_WRITE_NOOVERWRITE && st.s.lastUse == d->serial) {
-            SubmitAndWait(d, "map");
+        } else {
+            const uint64_t waitSerial = mapType == D3D10_DDI_MAP_READ ? r->b.lastWrite
+                                      : (mapType != D3D10_DDI_MAP_WRITE_NOOVERWRITE ? StoreCurUse(st) : 0ULL);
+            if (waitSerial > d->completed) {
+                ReapCompletedSlots(d);
+                if (waitSerial > d->completed) {
+                    if (flags & D3D10_DDI_MAP_FLAG_DONOTWAIT) {
+                        if (waitSerial >= d->serial && d->cmdRecording) (void)SubmitAsync(d, "map donotwait");
+                        ReapCompletedSlots(d);
+                        if (d->deviceLost) { SetError(d, D3DDDIERR_DEVICEREMOVED); return; }
+                        if (waitSerial > d->completed) {
+                            SetError(d, DXGI_DDI_ERR_WASSTILLDRAWING);
+                            return;
+                        }
+                    } else {
+                        EnsureSerialDone(d, waitSerial, "map");
+                    }
+                }
+            }
         }
         if (r->isBuffer) {
             pMap->pData = st.map;
@@ -356,14 +377,17 @@ static void APIENTRY VkResourceUnmap(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE h
     reg.imageSubresource = { BufferAspect(r->fmtInfo), mip, layer, 1 };
     reg.imageExtent = { EpiVkMipDim(r->width, mip), EpiVkMipDim(r->height, mip), l.slices };
     d->vk.CmdCopyBufferToImage(d->cmd, r->b.store.buf, r->b.img, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
-    r->b.store.s.lastUse = d->serial;
+    StoreMarkUse(r->b.store, d->serial);
     ImageWritten(r);
 }
 
 static BOOL APIENTRY VkResourceIsStagingBusy(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hRes)
 {
+    EpiVkDevice* d = Dev(hDev);
     const EpiVkResource* r = Res(hRes);
-    return r && r->b.lastUse == Dev(hDev)->serial;
+    if (!r) return FALSE;
+    ReapCompletedSlots(d);
+    return r->b.lastUse > d->completed;
 }
 
 // ---- Updates and copies ----
@@ -450,7 +474,7 @@ static bool CopyThroughBuffer(EpiVkDevice* d, EpiVkResource* dst, const EpiVkReg
     reg.imageSubresource = { BufferAspect(dst->fmtInfo), t.mip, t.layer, 1 };
     reg.imageOffset = { (int32_t)t.x, (int32_t)t.y, (int32_t)t.z };
     d->vk.CmdCopyBufferToImage(d->cmd, st.buf, dst->b.img, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
-    st.s.lastUse = d->serial;
+    StoreMarkUse(st, d->serial);
     return true;
 }
 

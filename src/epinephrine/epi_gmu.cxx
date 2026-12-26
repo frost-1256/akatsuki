@@ -215,6 +215,13 @@ struct GMU_TEST {
     PVOID IrqMaps[3]; // quarantined on failed synchronized disarm
     EPI_GPU_IRQ_TRACE Irq;
     GMU_W3_TRACE* W3; // borrowed from the pooled boot traces; NULL without opt-in
+    // Runtime GX DVFS (HFI GX_BW_PERF_VOTE id=30, levels 1=315 / 2=450 / 3=550 MHz)
+    ULONG HfiSeq;
+    ULONG PerfLevel;
+    ULONG PerfTarget;
+    ULONG PerfSwitches;
+    ULONG PerfFails;
+    BOOLEAN PerfFailed;
 };
 static GMU_TEST* g_KeptGmu = NULL; // debugger-visible ownership of quarantined allocations
 static const ULONG GmuG1Iova[]={0x70000000,0x70010000,0x70020000};

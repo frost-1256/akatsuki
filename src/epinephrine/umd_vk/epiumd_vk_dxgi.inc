@@ -5,7 +5,16 @@
 static BOOL APIENTRY VkFlush(D3D10DDI_HDEVICE hDev, UINT /*contextType*/, UINT /*flags*/)
 {
     EpiVkDevice* d = Dev(hDev);
-    (void)PublishAndSubmit(d, "flush");
+    bool needsSync = false;
+    for (EpiVkResource* r : d->kmdResources) {
+        const bool shared = r->b.kmdOpened || (r->miscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0;
+        if (r->b.imgDirtyToKmd && (shared || !r->b.kmdBuf)) { needsSync = true; break; }
+        // Shared surfaces read by GPU work or lacking a trailer stamp require completion + invalidation at Flush so
+        // external processes (DWM/GDI/WARP) cannot race GPU reads or leave stale unstamped copies.
+        if (shared && (r->b.lastUse > d->completed || !HasStamp(r->b))) { needsSync = true; break; }
+    }
+    if (needsSync) (void)PublishAndSubmit(d, "flush");
+    else (void)SubmitAsync(d, "flush");
     return !d->deviceLost;
 }
 
@@ -167,7 +176,7 @@ static bool RecordPresentCopy(EpiVkDevice* d, EpiVkResource* dst, EpiVkResource*
     reg.imageExtent = { p.width, p.height, 1 };
     d->vk.CmdCopyImageToBuffer(d->cmd, img, VK_IMAGE_LAYOUT_GENERAL, t.kmdBuf ? t.kmdBuf : d->bltStore.buf, 1, &reg);
     if (t.kmdBuf) { StampSurface(d, t); return false; }
-    d->bltStore.s.lastUse = d->serial;
+    StoreMarkUse(d->bltStore, d->serial);
     return true;
 }
 
@@ -203,8 +212,12 @@ static HRESULT PresentOne(EpiVkDevice* d, EpiVkResource* src, EpiVkResource* dst
     p.hContext = d->hContext;
     const HRESULT hr = d->dxgi->pfnPresentCb(d->hRtDevice.handle, &p);
     const LONG n = ++d->cntPresents;
-    if (n <= 8 || (n % 300) == 0 || FAILED(hr)) {
+    if (FAILED(hr)) {
         EpiVkLog("Present #%ld src=0x%X dst=0x%X fl=0x%X dr=%u pub=%u cpu=%d draws=%ld disp=%ld clears=%ld copies=%ld passes=%ld submits=%ld -> 0x%08X",
+                 n, src->b.hAlloc, p.hDstAllocation, flags, dirtyRects, published, (int)byCpu, d->cntDraws, d->cntDispatches, d->cntClears,
+                 d->cntCopies, d->cntPasses, d->cntSubmits, (UINT)hr);
+    } else if (n <= 8 || (n % 300) == 0) {
+        EpiVkLogVerbose("Present #%ld src=0x%X dst=0x%X fl=0x%X dr=%u pub=%u cpu=%d draws=%ld disp=%ld clears=%ld copies=%ld passes=%ld submits=%ld -> 0x%08X",
                  n, src->b.hAlloc, p.hDstAllocation, flags, dirtyRects, published, (int)byCpu, d->cntDraws, d->cntDispatches, d->cntClears,
                  d->cntCopies, d->cntPasses, d->cntSubmits, (UINT)hr);
     }
@@ -234,7 +247,8 @@ static HRESULT APIENTRY VkDxgiSetDisplayMode(DXGI_DDI_ARG_SETDISPLAYMODE* p)
     D3DDDICB_SETDISPLAYMODE a = {};
     a.hPrimaryAllocation = r->b.hAlloc;
     const HRESULT hr = d->kt->pfnSetDisplayModeCb(d->hRtDevice.handle, &a);
-    EpiVkLog("SetDisplayMode hAlloc=0x%X -> 0x%08X", a.hPrimaryAllocation, (UINT)hr);
+    if (FAILED(hr)) EpiVkLog("SetDisplayMode hAlloc=0x%X -> 0x%08X", a.hPrimaryAllocation, (UINT)hr);
+    else EpiVkLogVerbose("SetDisplayMode hAlloc=0x%X -> 0x%08X", a.hPrimaryAllocation, (UINT)hr);
     return hr;
 }
 

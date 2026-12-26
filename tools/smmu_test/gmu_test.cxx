@@ -4099,5 +4099,37 @@ int main(int argc,char** argv) {
         assert(!EpiGmuProbe2Valid(0xBFFFFE80UL, 0x400000));
         std::puts("W-4a owner tests passed: VidMem RO region plan, boot-root R32 blit PM4, probe flags");
     }
+    // Runtime GX DVFS (GmuHfiSetGxLevel) unit tests: OPP transitions 1->3->2->1, seq skipping 0 & 6, error handling.
+    {
+        Reset();
+        std::vector<ULONG> hfiBuf(EPI_GMU_HFI_SIZE / 4, 0);
+        hfiMemory = hfiBuf.data();
+        // Set up HFI command queue 0 and response queue 1 headers matching GmuHfiTables layout.
+        hfiBuf[6 + 1] = EPI_GMU_HFI_IOVA + 0x1000; hfiBuf[6 + 3] = 0x400;
+        hfiBuf[18 + 1] = EPI_GMU_HFI_IOVA + 0x2000; hfiBuf[18 + 3] = 0x400;
+        GMU_TEST s = {};
+        s.Count = 1;
+        s.Regions[0].Iova = EPI_GMU_HFI_IOVA; s.Regions[0].Size = EPI_GMU_HFI_SIZE;
+        s.Regions[0].Va = hfiBuf.data(); s.Regions[0].Mapped = TRUE;
+        s.Maps[1] = gPages[1]; // Page A (R_HOST2GMU_INTR_SET / R_GMU2HOST_INTR_INFO / CLR)
+        s.PerfLevel = 1; s.HfiSeq = 7;
+
+        assert(GmuHfiSetGxLevel(&s, 0) == STATUS_INVALID_PARAMETER);
+        assert(GmuHfiSetGxLevel(&s, 4) == STATUS_INVALID_PARAMETER);
+        assert(GmuHfiSetGxLevel(&s, 1) == STATUS_SUCCESS && s.PerfSwitches == 0); // no-op at current level
+        assert(GmuHfiSetGxLevel(&s, 3) == STATUS_SUCCESS && s.PerfLevel == 3 && s.PerfSwitches == 1);
+        assert(GmuHfiSetGxLevel(&s, 2) == STATUS_SUCCESS && s.PerfLevel == 2 && s.PerfSwitches == 2);
+        assert(GmuHfiSetGxLevel(&s, 1) == STATUS_SUCCESS && s.PerfLevel == 1 && s.PerfSwitches == 3);
+        // Wrap around seq past 0xFFF -> skips 0 and 6 (reserved for GmuGxSlumber).
+        s.HfiSeq = 0xFFF;
+        assert(GmuHfiSetGxLevel(&s, 3) == STATUS_SUCCESS && s.HfiSeq == 7);
+        s.HfiSeq = 5;
+        assert(GmuHfiSetGxLevel(&s, 1) == STATUS_SUCCESS && s.HfiSeq == 7);
+        // Clamp helper
+        assert(GmuClampPerfTarget(0) == 1 && GmuClampPerfTarget(1) == 1 && GmuClampPerfTarget(2) == 2 &&
+               GmuClampPerfTarget(3) == 3 && GmuClampPerfTarget(99) == 3);
+        hfiMemory = nullptr;
+        std::puts("GMU DVFS tests passed: GX OPP 1/2/3 votes, seq wrap skipping 0 & 6, target clamp");
+    }
     std::puts("GMU tests passed: firmware regions, synthetic/real image load, allocation failures, boot timeout, reset and SMMU teardown quarantine.");
 }

@@ -10,6 +10,7 @@
 #include <vector>
 
 void EpiVkLog(const char* fmt, ...);
+void EpiVkLogVerbose(const char* fmt, ...);
 
 // ---- Vulkan functions, loaded directly from vulkan_freedreno.dll (no vulkan-1.dll needed) ----
 
@@ -74,11 +75,12 @@ struct EpiVkSlab {
 };
 
 // Linear memory that the CPU and the GPU see: the contents of a buffer or a staging texture, or the area through which
-// a texture is written or read. It holds several copies ("slices"). MAP_WRITE_DISCARD moves on to one that the command
-// buffer under construction does not use, so the CPU never has to wait for draws that were recorded before.
+// a texture is written or read. It holds several copies ("slices"). MAP_WRITE_DISCARD moves on to one whose last GPU
+// serial has completed, so the CPU never has to wait for draws that are still in flight.
 struct EpiVkStore {
     std::vector<EpiVkSlab> slabs;
-    uint64_t bytes = 0;           // size of the contents
+    std::vector<uint64_t> sliceUse;   // last command buffer serial that used each slice
+    uint64_t bytes = 0;               // size of the contents
     uint64_t sliceBytes = 0;
     EpiVkSlices s;
 
@@ -336,6 +338,25 @@ struct EpiVkTrash {
     uint64_t handle;
 };
 
+static const uint32_t EPI_VK_SLOTS = 3u;
+
+// One frame-in-flight slot: command pool/buffer, fence, descriptor pools, transient ring slice, and deferred trash.
+struct EpiVkFrameSlot {
+    VkCommandPool cmdPool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    std::vector<VkDescriptorPool> descPools;
+    uint32_t descPool = 0;
+    uint64_t ringBase = 0;
+    uint64_t ringSize = 0;
+    uint64_t ringPos = 0;
+    std::vector<EpiVkTrash> trash;
+    uint64_t trashBytes = 0;
+    uint64_t serial = 0;
+    uint64_t submitUs = 0;
+    bool inFlight = false;
+};
+
 struct EpiVkDevice {
     ULONG magic = 0x564B5645u; // 'EVKV'
     EpiVkAdapter* adapter = nullptr;
@@ -363,9 +384,10 @@ struct EpiVkDevice {
     uint32_t queueFamily = 0;
     VkDevice dev = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;
-    VkCommandPool cmdPool = VK_NULL_HANDLE;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    VkFence fence = VK_NULL_HANDLE;
+    EpiVkFrameSlot slots[EPI_VK_SLOTS];
+    uint32_t slotCount = 0;
+    uint32_t curSlot = 0;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;   // always equals slots[curSlot].cmd
     VkPipelineCache pipelineCache = VK_NULL_HANDLE;
     VkSampler defaultSampler = VK_NULL_HANDLE;
     std::unordered_map<uint32_t, VkFormatProperties> formatProps;
@@ -375,15 +397,16 @@ struct EpiVkDevice {
     bool deviceLost = false;
     bool ready = false;        // CreateDevice has succeeded; before that, errors only make it fail
     LONG probeWord = 0;        // probe result this device relies on
-    // The device was lost while the GPU could still be running the last command buffer. vk then has stubs in place of
-    // the functions that destroy or free something (vkLive has the real ones), so everything in use is leaked.
+    // The device was lost while the GPU could still be running an in-flight command buffer. vk then has stubs in place
+    // of the functions that destroy or free something (vkLive has the real ones), so everything in use is leaked.
     bool gpuPending = false;
     EpiVkFuncs vkLive;
 
-    uint64_t serial = 1;       // of the command buffer that is recorded now or next
-    uint64_t completed = 0;    // all command buffers up to this one have finished
-    uint64_t epoch = 1;        // starts again at every memory barrier
-    uint64_t passId = 0;       // counts render passes
+    uint64_t serial = 1;        // of the command buffer that is recorded now or next
+    uint64_t lastSubmitted = 0; // highest serial submitted to the GPU
+    uint64_t completed = 0;     // all command buffers up to this one have finished
+    uint64_t epoch = 1;         // starts again at every memory barrier
+    uint64_t passId = 0;        // counts render passes
     UINT passWidth = 0, passHeight = 0, passLayers = 0;
     EpiVkLatency latency;
     ULONGLONG latencyLogged = GetTickCount64();
@@ -395,10 +418,9 @@ struct EpiVkDevice {
     UINT bltImgW = 0, bltImgH = 0;
     EpiVkUse bltImgUse;
 
-    // Transient uploads. Starts again at every submit.
+    // Transient uploads backing slab (partitioned equally across slots[0..slotCount-1]).
     EpiVkSlab ring;
     uint64_t ringSize = 0;
-    uint64_t ringPos = 0;
 
     // Append/consume counters and filled sizes of stream output targets: one dword every 16 bytes. Slot 0 is unused.
     EpiVkSlab counters;
@@ -416,13 +438,6 @@ struct EpiVkDevice {
     std::vector<VkDescriptorBufferInfo> writeBufs;
     std::vector<VkDescriptorImageInfo> writeImgs;
     std::vector<VkBufferView> writeViews;
-
-    std::vector<VkDescriptorPool> descPools;
-    uint32_t descPool = 0;     // the one in use
-
-    // Objects that the command buffer may still use, freed after the next submit
-    std::vector<EpiVkTrash> trash;
-    uint64_t trashBytes = 0;
 
     // Resources with a KMD allocation
     std::vector<EpiVkResource*> kmdResources;

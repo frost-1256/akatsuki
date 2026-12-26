@@ -49,25 +49,16 @@ struct EPI_UMD_ADAPTER
     D3D10_2DDI_ADAPTERFUNCS VkFuncs;
 };
 
-static void EpiLog(_In_z_ _Printf_format_string_ const char* Fmt, ...)
+static void EpiLogV(_In_z_ _Printf_format_string_ const char* Fmt, va_list a)
 {
     char line[512];
     SYSTEMTIME t;
     GetLocalTime(&t);
-    WCHAR exeW[MAX_PATH] = L"?";
-    GetModuleFileNameW(NULL, exeW, MAX_PATH);
-    const WCHAR* base = exeW;
-    for (const WCHAR* p = exeW; *p; ++p) { if (*p == L'\\') { base = p + 1; } }
-    char exe[64];
-    WideCharToMultiByte(CP_UTF8, 0, base, -1, exe, sizeof(exe), NULL, NULL);
     size_t used = 0;
     StringCchPrintfA(line, ARRAYSIZE(line), "%02u:%02u:%02u.%03u %lu %s ", t.wHour, t.wMinute, t.wSecond,
-                     t.wMilliseconds, GetCurrentProcessId(), exe);
+                     t.wMilliseconds, GetCurrentProcessId(), EpiCachedExeName());
     StringCchLengthA(line, ARRAYSIZE(line), &used);
-    va_list a;
-    va_start(a, Fmt);
     StringCchVPrintfA(line + used, ARRAYSIZE(line) - used, Fmt, a);
-    va_end(a);
     StringCchCatA(line, ARRAYSIZE(line), "\r\n");
     StringCchLengthA(line, ARRAYSIZE(line), &used);
     HANDLE h = EpiOpenLog(EPI_UMD_DIR L"umd.log", EPI_UMD_DIR L"umd.log.1", EPI_LOG_MAX_BYTES);
@@ -75,6 +66,25 @@ static void EpiLog(_In_z_ _Printf_format_string_ const char* Fmt, ...)
     DWORD n = 0;
     WriteFile(h, line, (DWORD)used, &n, NULL);
     CloseHandle(h);
+}
+
+static void EpiLog(_In_z_ _Printf_format_string_ const char* Fmt, ...)
+{
+    va_list a;
+    va_start(a, Fmt);
+    EpiLogV(Fmt, a);
+    va_end(a);
+}
+
+static volatile LONG g_LogLevel = EPI_LOG_LEVEL_DEFAULT;
+
+static void EpiLogVerbose(_In_z_ _Printf_format_string_ const char* Fmt, ...)
+{
+    if (InterlockedCompareExchange(&g_LogLevel, 0, 0) == 0) { return; }
+    va_list a;
+    va_start(a, Fmt);
+    EpiLogV(Fmt, a);
+    va_end(a);
 }
 
 // Section 9.21.88: test knobs, read from C:\ProgramData\Epinephrine\umd.cfg ([umd], values in C notation) at
@@ -94,11 +104,11 @@ static void EpiLog(_In_z_ _Printf_format_string_ const char* Fmt, ...)
 // (D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X); W-1c-2 starts on the WDDM 1.3 DDI.
 struct EPI_UMD_CFG
 {
-    UINT Shader, Threading, Pipeline, Versions, Options, GpuRender, Gpu3d, ProfileDdi, ForceWarp;
+    UINT Shader, Threading, Pipeline, Versions, Options, GpuRender, Gpu3d, ProfileDdi, ForceWarp, LogLevel;
     WCHAR VkApps[256];
 };
 static const UINT EPI_UMD_VERSIONS_WARP = 4;
-static EPI_UMD_CFG g_Cfg = { 0x7, 0, 0x7F, EPI_UMD_VERSIONS_WARP, 0x3, 0, 0, 0, 0, EPI_VK_APPS_DEFAULT };
+static EPI_UMD_CFG g_Cfg = { 0x7, 0, 0x7F, EPI_UMD_VERSIONS_WARP, 0x3, 0, 0, 0, 0, EPI_LOG_LEVEL_DEFAULT, EPI_VK_APPS_DEFAULT };
 
 static UINT EpiCfgValue(const WCHAR* Key, UINT Default)
 {
@@ -123,8 +133,10 @@ static void EpiCfgRead()
     c.Gpu3d = EpiCfgValue(L"Gpu3d", 0);
     c.ProfileDdi = EpiCfgValue(L"ProfileDdi", 0);
     c.ForceWarp = EpiCfgValue(L"ForceWarp", 0);
+    c.LogLevel = EpiCfgValue(L"LogLevel", EPI_LOG_LEVEL_DEFAULT);
     GetPrivateProfileStringW(L"umd", L"VkApps", EPI_VK_APPS_DEFAULT, c.VkApps, ARRAYSIZE(c.VkApps), EPI_UMD_DIR L"umd.cfg");
     if (c.Versions == EPI_UMD_VERSIONS_WARP) { c.GpuRender = c.Gpu3d = 0; }
+    InterlockedExchange(&g_LogLevel, (LONG)c.LogLevel);
     AcquireSRWLockExclusive(&g_CfgLock);
     g_Cfg = c;
     ReleaseSRWLockExclusive(&g_CfgLock);
@@ -300,7 +312,8 @@ static HRESULT APIENTRY EpiCreateDevice(D3D10DDI_HADAPTER hAdapter, D3D10DDIARG_
         // opens the adapter again, which then is WARP if the GPU does not work (EpiVkOpen).
         const EPI_UMD_ADAPTER* a = EpiAdapter(hAdapter);
         const HRESULT hr = a->VkFuncs.pfnCreateDevice(a->hVk, p);
-        EpiLog("CreateDevice epiumd_vk.dll -> 0x%08X", (UINT)hr);
+        if (FAILED(hr)) { EpiLog("CreateDevice epiumd_vk.dll -> 0x%08X", (UINT)hr); }
+        else { EpiLogVerbose("CreateDevice epiumd_vk.dll -> 0x%08X", (UINT)hr); }
         return hr;
     }
     if (EpiAdapter(hAdapter)->WarpOpen) { return wddm20 ? EpiWarpCreateDevice(EpiAdapter(hAdapter), p) : E_NOTIMPL; }
@@ -354,7 +367,7 @@ static HRESULT APIENTRY EpiCloseAdapter(D3D10DDI_HADAPTER hAdapter)
     EPI_UMD_ADAPTER* a = EpiAdapter(hAdapter);
     if (a->VkOpen) { (void)a->VkFuncs.pfnCloseAdapter(a->hVk); }
     if (a->WarpOpen) { EpiWarpClose(a); }
-    else { EpiLog("CloseAdapter"); }
+    else { EpiLogVerbose("CloseAdapter"); }
     HeapFree(GetProcessHeap(), 0, a);
     return S_OK;
 }
@@ -445,7 +458,7 @@ static HRESULT APIENTRY EpiGetCaps(D3D10DDI_HADAPTER hAdapter, const D3D10_2DDIA
         hr = S_OK;
         break;
     }
-    EpiLog("GetCaps Type=%u DataSize=%u -> 0x%08X", (UINT)p->Type, p->DataSize, (UINT)hr);
+    EpiLogVerbose("GetCaps Type=%u DataSize=%u -> 0x%08X", (UINT)p->Type, p->DataSize, (UINT)hr);
     return hr;
 }
 
@@ -484,8 +497,8 @@ static void EpiVkOpen(EPI_UMD_ADAPTER* a, const D3D10DDIARG_OPENADAPTER* p)
     q.pAdapterFuncs_2 = &a->VkFuncs;
     q.hAdapter.pDrvPrivate = NULL;
     const HRESULT hr = fn(&q);
-    EpiLog("OpenAdapter10_2 epiumd_vk.dll -> 0x%08X", (UINT)hr);
-    if (FAILED(hr)) { return; }
+    if (FAILED(hr)) { EpiLog("OpenAdapter10_2 epiumd_vk.dll -> 0x%08X (falling back to WARP)", (UINT)hr); return; }
+    EpiLogVerbose("OpenAdapter10_2 epiumd_vk.dll -> 0x%08X", (UINT)hr);
     a->hVk = q.hAdapter;
     a->VkOpen = TRUE;
 }
@@ -503,7 +516,7 @@ extern "C" HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER* p)
     q.pPrivateDriverData = &a->Info;
     q.PrivateDriverDataSize = sizeof(a->Info);
     a->InfoHr = a->Cb->pfnQueryAdapterInfoCb(a->hRtAdapter.handle, &q);
-    EpiLog("OpenAdapter10_2 Interface=0x%08X Version=0x%08X QueryAdapterInfo=0x%08X Magic=0x%08X Ver=%u Wddm=0x%X "
+    EpiLogVerbose("OpenAdapter10_2 Interface=0x%08X Version=0x%08X QueryAdapterInfo=0x%08X Magic=0x%08X Ver=%u Wddm=0x%X "
            "VidMem=%u cfg Shader=0x%X Threading=0x%X Pipeline=0x%X Versions=%u Options=0x%X GpuRender=%u Gpu3d=%u",
            p->Interface, p->Version, (UINT)a->InfoHr, a->Info.Magic, a->Info.Version,
            a->Info.WddmVersion, a->Info.VidMemBytes, g_Cfg.Shader, g_Cfg.Threading, g_Cfg.Pipeline, g_Cfg.Versions,
@@ -534,7 +547,6 @@ BOOL WINAPI DllMain(HINSTANCE hInst, DWORD Reason, LPVOID Reserved)
     if (Reason == DLL_PROCESS_ATTACH)
     {
         DisableThreadLibraryCalls(hInst);
-        EpiLog("DllMain attach");
     }
     return TRUE;
 }

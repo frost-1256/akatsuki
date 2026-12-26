@@ -110,7 +110,7 @@ static void APIENTRY VkQueryEnd(D3D10DDI_HDEVICE hDev, D3D10DDI_HQUERY h)
             d->timestamps.push_back(q);
         }
     }
-    q->endSerial = d->cmdRecording ? d->serial : d->completed;
+    q->endSerial = d->cmdRecording ? d->serial : d->lastSubmitted;
     if (d->predicate == q) d->predicateKnown = false;
 }
 
@@ -127,12 +127,13 @@ static void APIENTRY VkQueryGetData(D3D10DDI_HDEVICE hDev, D3D10DDI_HQUERY h, VO
     EpiVkDevice* d = Dev(hDev);
     EpiVkQuery* q = static_cast<EpiVkQuery*>(h.pDrvPrivate);
     if (!q) return;
+    ReapCompletedSlots(d);
     if (q->endSerial > d->completed && !d->deviceLost) {
         if (flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH) {
             SetError(d, DXGI_DDI_ERR_WASSTILLDRAWING);
             return;
         }
-        SubmitAndWait(d, "query");
+        EnsureSerialDone(d, q->endSerial, "query");
     }
     if (!pData || dataSize == 0) return;
 
@@ -188,7 +189,8 @@ static bool PredicateSkips(EpiVkDevice* d)
 {
     if (d->predicateKnown) return d->predicateSkips;
     const EpiVkQuery* q = d->predicate;
-    if (q->endSerial > d->completed) SubmitAndWait(d, "predicate");
+    ReapCompletedSlots(d);
+    if (q->endSerial > d->completed) EnsureSerialDone(d, q->endSerial, "predicate");
     const bool result = q->type == D3D10DDI_QUERY_OCCLUSIONPREDICATE ? q->data[0] != 0 : StreamOverflowed(q);
     d->predicateSkips = result == (d->predicateValue != FALSE);
     d->predicateKnown = true;

@@ -109,14 +109,25 @@ static NTSTATUS GmuW5Packet(GMU_P2_CTX* X, volatile ULONG* Done, ULONG Expected)
         if (cpHwFault != 0) { st = STATUS_IO_DEVICE_ERROR; break; }
         KeMemoryBarrier();
         const ULONG seen = *Done;
-        const bool expired = (GmuW3Now() - w->Begin) >= GMU_W5_TIMEOUT_100NS;
-        if (expired) { c->Reason = 16; st = STATUS_IO_TIMEOUT; break; }
+        const ULONGLONG elapsed = GmuW3Now() - w->Begin;
+        if (elapsed >= GMU_W5_TIMEOUT_100NS) { c->Reason = 16; st = STATUS_IO_TIMEOUT; break; }
         if (seen == Expected && c->Rptr == target && c->WptrAfter == target && c->ShadowAfter == target &&
             ibRem == 0 && !(READ_REGISTER_ULONG(X->Gpu + 0x210) & ~1UL))
         {
             break;
         }
-        KeStallExecutionProcessor(20);
+        // Tight spin for sub-millisecond jobs (first 400 us), then yield the CPU core so long
+        // frames (5-30 ms) do not pin a core at 100% or starve DWM / app threads.
+        if (elapsed < 4000ULL)
+        {
+            KeStallExecutionProcessor(10);
+        }
+        else
+        {
+            LARGE_INTEGER delay;
+            delay.QuadPart = -2500LL; // 250 us relative
+            KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        }
     }
     w->Job.GpuUs = GmuA1Us(GmuW3Now() - w->Begin);
     return st;

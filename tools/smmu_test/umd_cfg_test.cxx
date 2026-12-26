@@ -40,6 +40,19 @@ static void TestAppList()
     CHECK(wcscmp(EpiBaseName(L"C:\\Windows\\System32\\dwm.exe"), L"dwm.exe") == 0);
     CHECK(wcscmp(EpiBaseName(L"dwm.exe"), L"dwm.exe") == 0);
     CHECK(wcscmp(EpiBaseName(L"\\\\?\\C:/a/b.exe"), L"b.exe") == 0);
+
+    // LogLevel defaults to 0 (quiet) when absent or unreadable, and reads explicit values when present.
+    WCHAR dir[MAX_PATH] = {}, cfg[MAX_PATH] = {};
+    GetTempPathW(ARRAYSIZE(dir), dir);
+    swprintf_s(cfg, L"%sepi_umd_cfg_test_%lu.cfg", dir, GetCurrentProcessId());
+    DeleteFileW(cfg);
+    CHECK(EpiReadLogLevel(cfg) == 0u);
+    WritePrivateProfileStringW(L"umd", L"LogLevel", L"1", cfg);
+    CHECK(EpiReadLogLevel(cfg) == 1u);
+    WritePrivateProfileStringW(L"umd", L"LogLevel", L"0", cfg);
+    CHECK(EpiReadLogLevel(cfg) == 0u);
+    DeleteFileW(cfg);
+    CHECK(EpiCachedExeName()[0] != '\0');
 }
 
 static LONGLONG FileBytes(const WCHAR* path)

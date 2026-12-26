@@ -1334,6 +1334,20 @@ inline void GmuFree(void* p,SIZE_T,int) { assert(allocations.erase(p)==1); _alig
 #define MmAllocateContiguousMemorySpecifyCache GmuAlloc
 #define MmFreeContiguousMemorySpecifyCache GmuFree
 
+static ULONG gmuPerfLevelOverride = 0xFFFFFFFFUL;
+inline ULONG EpiQueryDword(HANDLE, const wchar_t* name, ULONG def) {
+    if (std::wcscmp(name, L"EpiGpuPerfLevel") == 0 && gmuPerfLevelOverride != 0xFFFFFFFFUL) return gmuPerfLevelOverride;
+    return def;
+}
+#ifndef KernelMode
+#define KernelMode 0
+#endif
+using LARGE_INTEGER = PHYSICAL_ADDRESS;
+inline NTSTATUS KeDelayExecutionThread(int, BOOLEAN, LARGE_INTEGER* interval) {
+    if (interval && interval->QuadPart < 0) testInterruptTime += static_cast<ULONGLONG>(-interval->QuadPart);
+    return 0;
+}
+
 #ifndef STATUS_DEVICE_NOT_READY
 #define STATUS_DEVICE_NOT_READY (-11)
 #endif

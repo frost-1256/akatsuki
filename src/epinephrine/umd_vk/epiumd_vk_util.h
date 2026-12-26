@@ -157,6 +157,31 @@ struct EpiVkSlices {
 
 static const uint32_t EPI_VK_NO_SLICE = 0xFFFFFFFFu;
 
+// Finds a slice whose last GPU serial has completed (<= completed), starting from `cur`.
+// Returns EPI_VK_NO_SLICE when every slice is still referenced by in-flight or recording work.
+static inline uint32_t EpiVkFindFreeSlice(const uint64_t* uses, uint32_t count, uint32_t cur, uint64_t completed)
+{
+    if (!uses || count == 0u) return EPI_VK_NO_SLICE;
+    cur %= count;
+    if (uses[cur] <= completed) return cur;
+    for (uint32_t step = 1u; step < count; ++step) {
+        const uint32_t idx = (cur + step) % count;
+        if (uses[idx] <= completed) return idx;
+    }
+    return EPI_VK_NO_SLICE;
+}
+
+// Smallest in-flight serial (> completed) across all slices, or 0 if none are busy.
+static inline uint64_t EpiVkOldestBusySlice(const uint64_t* uses, uint32_t count, uint64_t completed)
+{
+    uint64_t oldest = 0;
+    if (!uses) return 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (uses[i] > completed && (oldest == 0 || uses[i] < oldest)) oldest = uses[i];
+    }
+    return oldest;
+}
+
 // Slice for new contents, or EPI_VK_NO_SLICE when this command buffer uses all of them.
 static inline uint32_t EpiVkNextSlice(EpiVkSlices& s, uint64_t serial)
 {

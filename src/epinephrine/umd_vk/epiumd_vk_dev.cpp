@@ -266,20 +266,38 @@ bool CreateVulkanDevice(EpiVkDevice* d, char (&name)[VK_MAX_PHYSICAL_DEVICE_NAME
     return true;
 }
 
-// Objects that every device needs
-bool CreateDeviceObjects(EpiVkDevice* d)
+// Objects that every device needs. `probeOnly` allocates a single minimal slot + 4 KiB ring for EpiVkGpuUsable.
+bool CreateDeviceObjects(EpiVkDevice* d, bool probeOnly)
 {
+    const uint32_t numSlots = probeOnly ? 1u : EPI_VK_SLOTS;
+    const uint64_t slotRing = probeOnly ? EPI_VK_PROBE_RING_SIZE : EPI_VK_SLOT_RING_SIZE;
+    const uint64_t totalRing = slotRing * numSlots;
+
     VkCommandPoolCreateInfo cp = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
     cp.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
     cp.queueFamilyIndex = d->queueFamily;
-    if (d->vk.CreateCommandPool(d->dev, &cp, nullptr, &d->cmdPool) != VK_SUCCESS) return false;
-    VkCommandBufferAllocateInfo ca = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
-    ca.commandPool = d->cmdPool;
-    ca.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    ca.commandBufferCount = 1;
-    if (d->vk.AllocateCommandBuffers(d->dev, &ca, &d->cmd) != VK_SUCCESS) return false;
     const VkFenceCreateInfo fc = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    if (d->vk.CreateFence(d->dev, &fc, nullptr, &d->fence) != VK_SUCCESS) return false;
+    for (uint32_t i = 0; i < numSlots; ++i) {
+        EpiVkFrameSlot& s = d->slots[i];
+        if (d->vk.CreateCommandPool(d->dev, &cp, nullptr, &s.cmdPool) != VK_SUCCESS) return false;
+        d->slotCount = i + 1u;   // track immediately so VkDestroyDevice cleans up on partial failure
+        VkCommandBufferAllocateInfo ca = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+        ca.commandPool = s.cmdPool;
+        ca.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ca.commandBufferCount = 1;
+        if (d->vk.AllocateCommandBuffers(d->dev, &ca, &s.cmd) != VK_SUCCESS) return false;
+        if (d->vk.CreateFence(d->dev, &fc, nullptr, &s.fence) != VK_SUCCESS) return false;
+        s.ringBase = (uint64_t)i * slotRing;
+        s.ringSize = slotRing;
+        s.ringPos = 0;
+    }
+    d->curSlot = 0;
+    d->cmd = d->slots[0].cmd;
+
+    if (!CreateSlab(d, &d->ring, totalRing, 1)) return false;
+    d->ringSize = totalRing;
+    if (probeOnly) return true;
+
     const VkPipelineCacheCreateInfo pc = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
     if (d->vk.CreatePipelineCache(d->dev, &pc, nullptr, &d->pipelineCache) != VK_SUCCESS) return false;
 
@@ -297,8 +315,6 @@ bool CreateDeviceObjects(EpiVkDevice* d)
     sc.maxLod = VK_LOD_CLAMP_NONE;
     if (d->vk.CreateSampler(d->dev, &sc, nullptr, &d->defaultSampler) != VK_SUCCESS) return false;
 
-    if (!CreateSlab(d, &d->ring, EPI_VK_RING_SIZE, 1)) return false;
-    d->ringSize = EPI_VK_RING_SIZE;
     const uint64_t counterBytes = (uint64_t)EPI_VK_COUNTERS * EPI_VK_COUNTER_STRIDE;
     if (!CreateSlab(d, &d->counters, counterBytes, 1)) return false;
     memset(d->counters.map, 0, (size_t)counterBytes);
@@ -326,12 +342,12 @@ bool TestGpu(EpiVkDevice* d)
     return true;
 }
 
-bool InitVulkanDevice(EpiVkDevice* d)
+bool InitVulkanDevice(EpiVkDevice* d, bool probeOnly, bool runSelfTest)
 {
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE] = {};
-    if (!CreateVulkanDevice(d, name) || !CreateDeviceObjects(d) || !TestGpu(d)) return false;
-    EpiVkLog("Vulkan ready: %s xfb=%d divisor=%d border=%d viewports=%d heap=%llu MB", name, (int)d->hasXfb, (int)d->hasDivisor,
-             (int)d->hasCustomBorder, (int)d->feats.multiViewport, (unsigned long long)(d->memProps.memoryHeaps[0].size >> 20));
+    if (!CreateVulkanDevice(d, name) || !CreateDeviceObjects(d, probeOnly) || (runSelfTest && !TestGpu(d))) return false;
+    EpiVkLogVerbose("Vulkan ready: %s xfb=%d divisor=%d border=%d viewports=%d heap=%llu MB slots=%u", name, (int)d->hasXfb, (int)d->hasDivisor,
+             (int)d->hasCustomBorder, (int)d->feats.multiViewport, (unsigned long long)(d->memProps.memoryHeaps[0].size >> 20), d->slotCount);
     return true;
 }
 
@@ -340,17 +356,22 @@ void APIENTRY VkDestroyDevice(D3D10DDI_HDEVICE hDev)
     EpiVkDevice* d = Dev(hDev);
     if (!d) return;
     if (d->ready) {
-        EpiVkLog("DestroyDevice draws=%ld disp=%ld clears=%ld copies=%ld presents=%ld submits=%ld pipes=%ld lost=%d", d->cntDraws, d->cntDispatches,
-                 d->cntClears, d->cntCopies, d->cntPresents, d->cntSubmits, d->cntPipelines, (int)d->deviceLost);
+        if (d->deviceLost) {
+            EpiVkLog("DestroyDevice draws=%ld disp=%ld clears=%ld copies=%ld presents=%ld submits=%ld pipes=%ld lost=1", d->cntDraws, d->cntDispatches,
+                     d->cntClears, d->cntCopies, d->cntPresents, d->cntSubmits, d->cntPipelines);
+        } else {
+            EpiVkLogVerbose("DestroyDevice draws=%ld disp=%ld clears=%ld copies=%ld presents=%ld submits=%ld pipes=%ld lost=0", d->cntDraws, d->cntDispatches,
+                     d->cntClears, d->cntCopies, d->cntPresents, d->cntSubmits, d->cntPipelines);
+        }
         LogLatency(d);
     }
-    if (d->dev && d->cmdPool) {
+    if (d->dev && d->slotCount > 0) {
         if (!GpuIdle(d, EPI_VK_WAIT_NS)) EpiVkLog("DestroyDevice: the GPU did not finish, the Vulkan device is leaked");
         SubmitAndWait(d, "destroy device");
         if (!GpuIdle(d, EPI_VK_WAIT_NS)) EpiVkLog("DestroyDevice: the GPU did not finish, the Vulkan device is leaked");
         // A lost device never submits its last command buffer; nothing refers to these objects any more.
         d->cmdRecording = false;
-        EmptyTrash(d);
+        EmptyAllTrash(d);
         for (auto& kv : d->pipeCache) DiscardPipeline(d, kv.second);
         for (auto& kv : d->computeCache) DiscardPipeline(d, kv.second);
         d->pipeCache.clear();
@@ -360,13 +381,16 @@ void APIENTRY VkDestroyDevice(D3D10DDI_HDEVICE hDev)
         Discard(d, VK_OBJECT_TYPE_DEVICE_MEMORY, d->bltImgMem);
         DiscardSlab(d, d->ring, 0);
         DiscardSlab(d, d->counters, 0);
-        for (VkDescriptorPool p : d->descPools) d->vk.DestroyDescriptorPool(d->dev, p, nullptr);
-        for (EpiVkQueryClassState& q : d->qc) d->vk.DestroyQueryPool(d->dev, q.pool, nullptr);
-        d->vk.DestroyQueryPool(d->dev, d->timestampPool, nullptr);
-        d->vk.DestroySampler(d->dev, d->defaultSampler, nullptr);
-        d->vk.DestroyPipelineCache(d->dev, d->pipelineCache, nullptr);
-        d->vk.DestroyFence(d->dev, d->fence, nullptr);
-        d->vk.DestroyCommandPool(d->dev, d->cmdPool, nullptr);
+        for (EpiVkQueryClassState& q : d->qc) if (q.pool) d->vk.DestroyQueryPool(d->dev, q.pool, nullptr);
+        if (d->timestampPool) d->vk.DestroyQueryPool(d->dev, d->timestampPool, nullptr);
+        if (d->defaultSampler) d->vk.DestroySampler(d->dev, d->defaultSampler, nullptr);
+        if (d->pipelineCache) d->vk.DestroyPipelineCache(d->dev, d->pipelineCache, nullptr);
+        for (uint32_t i = 0; i < d->slotCount; ++i) {
+            EpiVkFrameSlot& s = d->slots[i];
+            for (VkDescriptorPool p : s.descPools) d->vk.DestroyDescriptorPool(d->dev, p, nullptr);
+            if (s.fence) d->vk.DestroyFence(d->dev, s.fence, nullptr);
+            if (s.cmdPool) d->vk.DestroyCommandPool(d->dev, s.cmdPool, nullptr);
+        }
     }
     if (d->dev && d->vk.DestroyDevice) d->vk.DestroyDevice(d->dev, nullptr);
     if (d->instance && d->vk.DestroyInstance) d->vk.DestroyInstance(d->instance, nullptr);
@@ -618,7 +642,7 @@ bool EpiVkGpuUsable(LONG* probeWord)
         bool works = false;
         if (void* mem = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(EpiVkDevice))) {
             EpiVkDevice* d = new (mem) EpiVkDevice();
-            works = InitVulkanDevice(d);
+            works = InitVulkanDevice(d, /*probeOnly=*/true, /*runSelfTest=*/true);
             D3D10DDI_HDEVICE h = {};
             h.pDrvPrivate = d;
             VkDestroyDevice(h);
@@ -627,7 +651,8 @@ bool EpiVkGpuUsable(LONG* probeWord)
         // Only this function replaces an unknown state, under the lock.
         word = EpiVkProbeNext(word, works ? 1 : 2);
         InterlockedExchange(&g_ProbeState, word);
-        EpiVkLog("GPU probe: %s (%llu us)", works ? "works" : "not usable", (unsigned long long)(NowUs() - t0));
+        if (works) EpiVkLogVerbose("GPU probe: works (%llu us)", (unsigned long long)(NowUs() - t0));
+        else EpiVkLog("GPU probe: not usable (%llu us)", (unsigned long long)(NowUs() - t0));
     }
     ReleaseSRWLockExclusive(&g_ProbeLock);
     *probeWord = word;
@@ -666,7 +691,10 @@ HRESULT EpiVkCreateDeviceImpl(EpiVkAdapter* a, D3D10DDIARG_CREATEDEVICE* p)
         d->hPagingFence = pq.hSyncObject;
     }
 
-    if (!d->hContext || !d->hPagingQueue || !InitVulkanDevice(d)) {
+    // Skip the redundant GPU self-test only if the process probe is still live and matches this adapter's probeWord.
+    const LONG curProbe = InterlockedCompareExchange(&g_ProbeState, 0, 0);
+    const bool needSelfTest = (curProbe != d->probeWord) || (EpiVkProbeResult(curProbe) != 1);
+    if (!d->hContext || !d->hPagingQueue || !InitVulkanDevice(d, /*probeOnly=*/false, needSelfTest)) {
         EpiVkLog("CreateDevice init failed (ctxHr=0x%08X pqHr=0x%08X)", (UINT)hrCtx, (UINT)hrPq);
         // The next OpenAdapter in this process falls straight back to WARP, even if a Vulkan-only probe would succeed.
         EpiVkProbeReject(&g_ProbeState, d->probeWord);
@@ -677,6 +705,6 @@ HRESULT EpiVkCreateDeviceImpl(EpiVkAdapter* a, D3D10DDIARG_CREATEDEVICE* p)
     FillDeviceFuncs(p->pWDDM2_0DeviceFuncs);
     FillDxgiFuncs(p->DXGIBaseDDI.pDXGIDDIBaseFunctions5);
     d->ready = true;
-    EpiVkLog("CreateDevice S_OK (Adreno Turnip WDDM 2.0, ctx=%p pq=0x%X)", d->hContext, d->hPagingQueue);
+    EpiVkLogVerbose("CreateDevice S_OK (Adreno Turnip WDDM 2.0, ctx=%p pq=0x%X)", d->hContext, d->hPagingQueue);
     return S_OK;
 }

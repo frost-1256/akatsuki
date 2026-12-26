@@ -9,6 +9,31 @@ static const ULONG GmuFencePollMs = 10UL;
 static const ULONG GmuIdleWaitMs = 100UL;
 static const ULONG GmuSerialRetryMs = 1UL;
 
+static const ULONGLONG GmuPerfIdleTicks = 300 * GmuTicksPerMs;
+
+static ULONG GmuClampPerfTarget(ULONG Val)
+{
+    if (Val<=1) { return 1; }
+    return Val>GmuMaxGxPerfLevel ? GmuMaxGxPerfLevel : Val;
+}
+
+static VOID GmuPerfDiag(GMU_TEST* S, HANDLE Diag)
+{
+    EpiSetDword(Diag,L"GpuPerfLevel",S->PerfLevel);
+    EpiSetDword(Diag,L"GpuPerfTarget",S->PerfTarget);
+    EpiSetDword(Diag,L"GpuPerfSwitches",S->PerfSwitches);
+    EpiSetDword(Diag,L"GpuPerfFails",S->PerfFails);
+}
+
+static VOID GmuPerfBoost(GMU_TEST* S, ULONGLONG* LastWorkTicks)
+{
+    *LastWorkTicks=KeQueryInterruptTime();
+    if (!S->PerfFailed && S->PerfTarget>1 && S->PerfLevel!=S->PerfTarget)
+    {
+        (void)GmuHfiSetGxLevel(S,S->PerfTarget);
+    }
+}
+
 // A request that needs an idle ring and has not been taken. Its wake is already used up (the owner event is an
 // auto-reset event), so the owner must not go back to a long wait while this is TRUE. A request published after this
 // check signals the event again.
@@ -201,6 +226,18 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
 #endif
         const ULONG maxBeats=persistent ? 0xFF0000UL : GmuP1MaxBeats;
         const ULONGLONG hbTicks=persistent ? (1000ULL*GmuTicksPerMs) : GmuHeartbeatTicks;
+        // Persistent WDDM sessions dynamically boost GX to EpiGpuPerfLevel (default 3 = 550 MHz) when active
+        // and step back to 1 (315 MHz) after GmuPerfIdleTicks of idle time.
+        if (persistent)
+        {
+            S->PerfTarget=GmuClampPerfTarget(EpiQueryDword(Params,L"EpiGpuPerfLevel",GmuMaxGxPerfLevel));
+            GmuPerfDiag(S,Diag);
+        }
+        else if (S->PerfTarget==0)
+        {
+            S->PerfTarget=1;
+        }
+        ULONGLONG lastWorkTicks=KeQueryInterruptTime();
         while (NT_SUCCESS(st))
         {
             if (G->BeatsSubmitted>=maxBeats || (!persistent && KeQueryInterruptTime()-g_GmuP1Handover>=GmuSessionLimitTicks)) { EpiGpuSessionSetCause(3); break; }
@@ -288,6 +325,7 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
             }
             if (!pipeBusy && S->W3c.Ops && EpiW3cTake(&S->W3c.Job))
             {
+                GmuPerfBoost(S,&lastWorkTicks);
                 S->W3c.Pending=TRUE; S->W3c.Issued=FALSE;
                 st=GmuW3cRun(&px,&S->W3c.Job); S->W3c.Job.Status=st;
                 GmuW3cRecord(S,st); GmuW3cDiag(S,Diag);
@@ -306,6 +344,7 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
             }
             if (!pipeBusy && S->W4a.Enabled && EpiW4aTake(&S->W4a.Job))
             {
+                GmuPerfBoost(S,&lastWorkTicks);
                 S->W4a.Pending=TRUE; S->W4a.Issued=FALSE;
                 st=GmuW4aRun(&px,&S->W4a.Job); S->W4a.Job.Status=st;
                 GmuW4aRecord(S,st); GmuW4aDiag(S,Diag);
@@ -315,6 +354,7 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
             }
             if (!pipeBusy && S->W5.Enabled && EpiW5Take(&S->W5.Job))
             {
+                GmuPerfBoost(S,&lastWorkTicks);
                 S->W5.Pending=TRUE; S->W5.Issued=FALSE;
                 st=GmuW5Run(&px,&S->W5.Job); S->W5.Job.Status=st;
                 GmuW5Record(S,st); GmuW5Diag(S,Diag);
@@ -338,6 +378,7 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
                 EPI_P2_VIEW view={};
                 while (NT_SUCCESS(st) && Q!=NULL && EpiP2Take(&view))
                 {
+                    GmuPerfBoost(S,&lastWorkTicks);
                     ULONG chunks=0,inFlight=0; ++Q->Requests;
                     GmuStep(Params,0x2310);
                     const NTSTATUS ps=GmuPresentDirtyRects(&px,view.Handle,view.Src,view.SrcPitch,view.NumRects,view.Rects,&chunks,&inFlight);
@@ -370,13 +411,29 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
                 st=GmuW3PipeSubmit(&px);
                 if (!NT_SUCCESS(st)) { EpiGpuSessionSetCause(4); break; }
             }
+            const BOOLEAN ringBusy=(S->W3b2 && GmuW3PipeBusy(&px)) || (!S->W3b2 && S->W3Irq.Pending);
+            if (NT_SUCCESS(st) && !ringBusy && !S->PerfFailed && S->PerfLevel>1 &&
+                (S->PerfTarget<=1 || KeQueryInterruptTime()-lastWorkTicks>=GmuPerfIdleTicks))
+            {
+                (void)GmuHfiSetGxLevel(S,1);
+            }
             if (NT_SUCCESS(st) && KeQueryInterruptTime()-lastDiag>=GmuDiagIntervalTicks)
             {
                 lastDiag=KeQueryInterruptTime(); GmuP1Diag(Diag,G);
+                if (persistent)
+                {
+                    S->PerfTarget=GmuClampPerfTarget(EpiQueryDword(Params,L"EpiGpuPerfLevel",GmuMaxGxPerfLevel));
+                    if (!ringBusy && !S->PerfFailed && S->PerfLevel>S->PerfTarget)
+                    { (void)GmuHfiSetGxLevel(S,S->PerfTarget); }
+                }
+                GmuPerfDiag(S,Diag);
                 if (Q!=NULL) { GmuP2Refresh(Q); EpiSetValue(Diag,L"GpuPresent",REG_BINARY,Q,sizeof(*Q)); }
                 GmuW3Diag(Diag,S->W3); GmuW3bDiag(S,Diag); GmuW3cDiag(S,Diag); GmuW4aDiag(S,Diag); GmuW5Diag(S,Diag);
             }
         }
+        const BOOLEAN teardownBusy=(S->W3b2 && GmuW3PipeBusy(&px)) || (!S->W3b2 && S->W3Irq.Pending);
+        if (NT_SUCCESS(st) && !teardownBusy && !S->PerfFailed && S->PerfLevel>1) { (void)GmuHfiSetGxLevel(S,1); }
+        GmuPerfDiag(S,Diag);
         // A worker released by Complete can immediately request the next
         // page-table operation. Stop admission before any teardown wakeup.
         if (w2b) { EpiW2bStopAccepting(); }

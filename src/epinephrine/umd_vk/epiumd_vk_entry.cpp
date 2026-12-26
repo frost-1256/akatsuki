@@ -9,27 +9,20 @@
 
 static const WCHAR c_LogPath[] = L"C:\\ProgramData\\Epinephrine\\umd_vk.log";
 static const WCHAR c_OldLogPath[] = L"C:\\ProgramData\\Epinephrine\\umd_vk.log.1";
+static const WCHAR c_CfgPath[] = L"C:\\ProgramData\\Epinephrine\\umd.cfg";
+static volatile LONG g_VkLogLevel = EPI_LOG_LEVEL_DEFAULT;
 
-void EpiVkLog(const char* fmt, ...)
+static void EpiVkLogV(const char* fmt, va_list ap)
 {
     char line[512];
     SYSTEMTIME t;
     GetLocalTime(&t);
-    WCHAR exeW[MAX_PATH] = L"?";
-    GetModuleFileNameW(nullptr, exeW, MAX_PATH);
-    const WCHAR* base = exeW;
-    for (const WCHAR* p = exeW; *p; ++p) { if (*p == L'\\') base = p + 1; }
-    char exe[64] = {};
-    WideCharToMultiByte(CP_UTF8, 0, base, -1, exe, sizeof(exe), nullptr, nullptr);
 
     int n = snprintf(line, sizeof(line), "%02u:%02u:%02u.%03u %lu %s [vk] ",
-                     t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, GetCurrentProcessId(), exe);
+                     t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, GetCurrentProcessId(), EpiCachedExeName());
     if (n < 0) n = 0;
     if ((size_t)n < sizeof(line) - 4) {
-        va_list ap;
-        va_start(ap, fmt);
         int m = vsnprintf(line + n, sizeof(line) - (size_t)n - 3, fmt, ap);
-        va_end(ap);
         if (m > 0) n += m;
     }
     if ((size_t)n > sizeof(line) - 3) n = (int)sizeof(line) - 3;
@@ -45,6 +38,23 @@ void EpiVkLog(const char* fmt, ...)
     }
 }
 
+void EpiVkLog(const char* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    EpiVkLogV(fmt, ap);
+    va_end(ap);
+}
+
+void EpiVkLogVerbose(const char* fmt, ...)
+{
+    if (InterlockedCompareExchange(&g_VkLogLevel, 0, 0) == 0) return;
+    va_list ap;
+    va_start(ap, fmt);
+    EpiVkLogV(fmt, ap);
+    va_end(ap);
+}
+
 static SIZE_T APIENTRY EpiVkCalcPrivateDeviceSize(D3D10DDI_HADAPTER, const D3D10DDIARG_CALCPRIVATEDEVICESIZE*)
 {
     return sizeof(EpiVkDevice);
@@ -57,7 +67,7 @@ static HRESULT APIENTRY EpiVkCreateDevice(D3D10DDI_HADAPTER hAdapter, D3D10DDIAR
 
 static HRESULT APIENTRY EpiVkCloseAdapter(D3D10DDI_HADAPTER hAdapter)
 {
-    EpiVkLog("CloseAdapter");
+    EpiVkLogVerbose("CloseAdapter");
     HeapFree(GetProcessHeap(), 0, hAdapter.pDrvPrivate);
     return S_OK;
 }
@@ -124,6 +134,7 @@ static HRESULT APIENTRY EpiVkGetCaps(D3D10DDI_HADAPTER, const D3D10_2DDIARG_GETC
 
 extern "C" HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER* p)
 {
+    InterlockedExchange(&g_VkLogLevel, (LONG)EpiReadLogLevel(c_CfgPath));
     EpiVkAdapter* a = static_cast<EpiVkAdapter*>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*a)));
     if (!a) return E_OUTOFMEMORY;
     a->hRtAdapter = p->hRTAdapter;
@@ -136,7 +147,7 @@ extern "C" HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER* p)
     q.PrivateDriverDataSize = sizeof(a->Info);
     a->InfoHr = a->Cb->pfnQueryAdapterInfoCb(a->hRtAdapter.handle, &q);
 
-    EpiVkLog("OpenAdapter10_2 Interface=0x%08X Version=0x%08X InfoHr=0x%08X Magic=0x%08X VidMem=%u",
+    EpiVkLogVerbose("OpenAdapter10_2 Interface=0x%08X Version=0x%08X InfoHr=0x%08X Magic=0x%08X VidMem=%u",
              p->Interface, p->Version, (UINT)a->InfoHr, a->Info.Magic, a->Info.VidMemBytes);
     if (FAILED(a->InfoHr) || a->Info.Magic != EPI_VK_INFO_MAGIC) {
         EpiVkLog("OpenAdapter10_2 refused: not Epinephrine KMD (magic=0x%08X)", a->Info.Magic);

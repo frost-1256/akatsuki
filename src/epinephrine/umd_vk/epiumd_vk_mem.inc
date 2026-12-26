@@ -2,7 +2,8 @@
 // Epinephrine Vulkan-backed D3D11 UMD - memory, images, and the copies between them and KMD surfaces.
 // Part of epiumd_vk_dev.cpp.
 
-static const uint64_t EPI_VK_RING_SIZE = 8ULL << 20;
+static const uint64_t EPI_VK_SLOT_RING_SIZE = 4ULL << 20;
+static const uint64_t EPI_VK_PROBE_RING_SIZE = 4096ULL;
 static const uint64_t EPI_VK_STRIP_BYTES = 2ULL << 20;    // texture uploads go through the ring in pieces of this size
 static const uint32_t EPI_VK_COUNTERS = 4096u;
 static const uint32_t EPI_VK_COUNTER_STRIDE = 16u;
@@ -81,6 +82,17 @@ static void StoreSelect(EpiVkStore& st, uint32_t index)
     }
 }
 
+static void StoreMarkUse(EpiVkStore& st, uint64_t serial)
+{
+    st.s.lastUse = serial;
+    if (st.s.cur < st.sliceUse.size()) st.sliceUse[st.s.cur] = serial;
+}
+
+static uint64_t StoreCurUse(const EpiVkStore& st)
+{
+    return st.s.cur < st.sliceUse.size() ? st.sliceUse[st.s.cur] : st.s.lastUse;
+}
+
 static bool StoreInit(EpiVkDevice* d, EpiVkStore& st, uint64_t bytes, uint32_t align, uint32_t slices)
 {
     const uint64_t sliceBytes = EpiVkAlignUp(std::max<uint64_t>(bytes, 1u), align);
@@ -90,6 +102,7 @@ static bool StoreInit(EpiVkDevice* d, EpiVkStore& st, uint64_t bytes, uint32_t a
     st.bytes = bytes;
     st.sliceBytes = sliceBytes;
     st.slabs.push_back(s);
+    st.sliceUse.assign(slices, 0);
     st.s.count = slices;
     StoreSelect(st, 0);
     return true;
@@ -104,17 +117,25 @@ static void StoreDiscard(EpiVkDevice* d, EpiVkStore& st)
 // Makes the current slice one that the CPU may overwrite. The previous contents are lost.
 static bool StoreRename(EpiVkDevice* d, EpiVkStore& st)
 {
-    uint32_t next = EpiVkNextSlice(st.s, d->serial);
+    uint32_t next = EpiVkFindFreeSlice(st.sliceUse.data(), (uint32_t)st.sliceUse.size(), st.s.cur, d->completed);
+    if (next == EPI_VK_NO_SLICE) {
+        ReapCompletedSlots(d);
+        if (d->deviceLost) return false;
+        next = EpiVkFindFreeSlice(st.sliceUse.data(), (uint32_t)st.sliceUse.size(), st.s.cur, d->completed);
+    }
     if (next == EPI_VK_NO_SLICE) {
         const uint32_t add = EpiVkSliceGrowth(st.s.count, st.sliceBytes);
         EpiVkSlab s;
         if (add && CreateSlab(d, &s, st.sliceBytes * add, add)) {
             st.slabs.push_back(s);
+            st.sliceUse.insert(st.sliceUse.end(), add, 0);
             next = EpiVkAddSlices(st.s, add);
         } else {
-            SubmitAndWait(d, "rename");
+            const uint64_t oldest = EpiVkOldestBusySlice(st.sliceUse.data(), (uint32_t)st.sliceUse.size(), d->completed);
+            EnsureSerialDone(d, oldest ? oldest : d->serial, "rename");
             if (d->deviceLost) return false;
-            next = st.s.cur;
+            next = EpiVkFindFreeSlice(st.sliceUse.data(), (uint32_t)st.sliceUse.size(), st.s.cur, d->completed);
+            if (next == EPI_VK_NO_SLICE) next = st.s.cur;
         }
     }
     StoreSelect(st, next);
@@ -133,16 +154,22 @@ static bool StoreReserve(EpiVkDevice* d, EpiVkStore& st, uint64_t bytes, uint32_
 // of a draw may be recorded yet when this is called.
 static uint8_t* RingAlloc(EpiVkDevice* d, uint64_t bytes, uint64_t align, uint64_t* offset)
 {
-    if (d->deviceLost || bytes == 0 || bytes > d->ringSize) return nullptr;
-    uint64_t off = EpiVkAlignUp(d->ringPos, align);
-    if (off + bytes > d->ringSize) {
-        SubmitAndWait(d, "ring");
-        if (d->deviceLost) return nullptr;
+    EpiVkFrameSlot& s = d->slots[d->curSlot];
+    if (d->deviceLost || bytes == 0 || bytes > s.ringSize) return nullptr;
+    if (s.inFlight && !WaitSlot(d, d->curSlot, "ring slot")) return nullptr;
+    uint64_t off = EpiVkAlignUp(s.ringPos, align);
+    if (off + bytes > s.ringSize) {
+        if (!SubmitAsync(d, "ring")) return nullptr;
+        EpiVkFrameSlot& ns = d->slots[d->curSlot];
+        if (ns.inFlight && !WaitSlot(d, d->curSlot, "ring slot")) return nullptr;
         off = 0;
+        ns.ringPos = bytes;
+        *offset = ns.ringBase;
+        return d->ring.map + ns.ringBase;
     }
-    d->ringPos = off + bytes;
-    *offset = off;
-    return d->ring.map + off;
+    s.ringPos = off + bytes;
+    *offset = s.ringBase + off;
+    return d->ring.map + s.ringBase + off;
 }
 
 // ---- Counters ----
@@ -159,21 +186,22 @@ static uint32_t AllocCounter(EpiVkDevice* d)
     return 0;
 }
 
+static void TouchCounters(EpiVkDevice* d, bool write)
+{
+    EpiVkMarkUse(d->counterUse, d->epoch, write);
+    d->counterLastUse = d->serial;
+}
+
 static void SetCounter(EpiVkDevice* d, uint32_t counter, uint32_t value)
 {
     const uint64_t off = (uint64_t)counter * EPI_VK_COUNTER_STRIDE;
-    if (d->counterLastUse != d->serial) {
+    if (d->counterLastUse <= d->completed) {
         *reinterpret_cast<volatile uint32_t*>(d->counters.map + off) = value;
         return;
     }
     if (!BeginTransfer(d, &d->counterUse, nullptr)) return;
     d->vk.CmdFillBuffer(d->cmd, d->counters.buf, off, 4, value);
-}
-
-static void TouchCounters(EpiVkDevice* d, bool write)
-{
-    EpiVkMarkUse(d->counterUse, d->epoch, write);
-    d->counterLastUse = d->serial;
+    TouchCounters(d, true);
 }
 
 // ---- Images ----
@@ -489,7 +517,7 @@ static void SyncKmdToImage(EpiVkDevice* d, EpiVkResource* r)
     Touch(d, b, true);
     const VkBufferImageCopy reg = SurfaceRegion(r, b.store.offset, pitch);
     d->vk.CmdCopyBufferToImage(d->cmd, b.store.buf, b.img, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
-    b.store.s.lastUse = d->serial;
+    StoreMarkUse(b.store, d->serial);
     b.kmdDirtyToImg = false;
 }
 
@@ -514,7 +542,7 @@ static void SyncImageToKmd(EpiVkDevice* d, EpiVkResource* r)
     Touch(d, b, false);
     const VkBufferImageCopy reg = SurfaceRegion(r, b.store.offset, pitch);
     d->vk.CmdCopyImageToBuffer(d->cmd, b.img, VK_IMAGE_LAYOUT_GENERAL, b.store.buf, 1, &reg);
-    b.store.s.lastUse = d->serial;
+    StoreMarkUse(b.store, d->serial);
     b.cpuPublish = true;
 }
 
@@ -570,7 +598,7 @@ static bool EnsureImage(EpiVkDevice* d, EpiVkResource* r, bool overwrite)
     EpiVkResBody& b = r->b;
     if (!b.img || d->deviceLost) return false;
     const bool shared = b.kmdOpened || (r->miscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0;
-    if (!b.imgDirtyToKmd && b.stampSerial != d->serial) {
+    if (!b.imgDirtyToKmd && b.stampSerial != d->serial && b.stampSerial <= d->completed) {
         if (HasStamp(b)) {
             if (b.trailer->Stamp != b.stampSeen) b.kmdDirtyToImg = true;
         } else if (shared && b.trailer && b.trailer->Unstamped != 0) {
@@ -617,7 +645,7 @@ static void UpdateBuffer(EpiVkDevice* d, EpiVkResource* r, uint64_t off, uint64_
     if (len == 0) return;
     const bool all = (off == 0 && len == st.bytes) || (copyFlags & D3D11_1DDI_COPY_DISCARD);
     if (all && !RenameBuffer(d, r)) return;
-    if (st.s.lastUse != d->serial || (copyFlags & D3D11_1DDI_COPY_NO_OVERWRITE)) {
+    if (StoreCurUse(st) <= d->completed || (copyFlags & D3D11_1DDI_COPY_NO_OVERWRITE)) {
         memcpy(st.map + off, data, (size_t)len);
         return;
     }
@@ -656,8 +684,8 @@ static void UploadTexture(EpiVkDevice* d, EpiVkResource* r, UINT sub, const D3D1
 
     if (r->isStaging) {
         EpiVkStore& st = r->b.store;
-        if (r->b.lastUse == d->serial) SubmitAndWait(d, "update staging");
-        if (!st.map) return;
+        if (r->b.lastUse > d->completed) EnsureSerialDone(d, r->b.lastUse, "update staging");
+        if (d->deviceLost || !st.map) return;
         const EpiVkLinearSub l = EpiVkLinearSubresource(LinearDesc(r), sub);
         for (UINT z = 0; z < slices; ++z) {
             uint8_t* dst = st.map + l.offset + (uint64_t)((UINT)a.front + z) * l.slicePitch +

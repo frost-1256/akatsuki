@@ -67,7 +67,9 @@ static inline VOID KeReleaseSpinLock(KSPIN_LOCK*, KIRQL) {}
 static inline VOID KeInitializeEvent(KEVENT* e, int, BOOLEAN s) { e->Signaled = s; }
 static inline VOID KeSetEvent(KEVENT* e, int, BOOLEAN) { e->Signaled = TRUE; }
 static inline VOID KeMemoryBarrier(VOID) {}
+static ULONG g_DelayCalls = 0;
 static inline VOID KeStallExecutionProcessor(ULONG) {}
+static inline NTSTATUS KeDelayExecutionThread(int, BOOLEAN, LARGE_INTEGER*) { ++g_DelayCalls; return STATUS_SUCCESS; }
 
 #include "../../src/epinephrine/epi_w5.hxx"
 
@@ -518,6 +520,7 @@ int main(void)
         S.W5.Job = job;
         NTSTATUS st = GmuW5Run(&X, &S.W5.Job);
         CHECK(st == STATUS_IO_TIMEOUT && X.G->Cp.Reason == 16, "hung IB returns STATUS_IO_TIMEOUT");
+        CHECK(g_DelayCalls > 0, "long W5 wait yields via KeDelayExecutionThread after initial spin");
         GmuW5Record(&S, st);
         GmuW5Detached(&S, NULL);
         CHECK(S.W5.Pending == FALSE && S.W5.Trace.State == 2 && g_DiagWrites == 1, "detached clears pending & writes diag");

@@ -39,7 +39,7 @@ static void LogLatency(EpiVkDevice* d)
 {
     const EpiVkLatency& l = d->latency;
     if (l.count == 0) return;
-    EpiVkLog("submit latency n=%u p50<%u p95<%u p99<%u p999<%u max=%u us, >50ms=%u, stale reads=%ld", l.count,
+    EpiVkLogVerbose("submit latency n=%u p50<%u p95<%u p99<%u p999<%u max=%u us, >50ms=%u, stale reads=%ld", l.count,
              LatencyPercentile(l, 500), LatencyPercentile(l, 950), LatencyPercentile(l, 990), LatencyPercentile(l, 999),
              l.maxUs, l.over50Ms, d->cntStale);
 }
@@ -73,10 +73,14 @@ template <typename R, typename... A> struct EpiVkNop<R(VKAPI_PTR*)(A...)> {
 
 static void LoseDevice(EpiVkDevice* d, const char* where, VkResult vr, uint64_t us, bool gpuPending)
 {
+    bool stillBusy = gpuPending;
+    for (uint32_t i = 0; i < d->slotCount; ++i) {
+        if (d->slots[i].inFlight) { stillBusy = true; break; }
+    }
     EpiVkLog("%s failed: %d after %llums, GPU %s -> DEVICE_REMOVED", where, (int)vr, (unsigned long long)(us / 1000u),
-             gpuPending ? "may still be busy (nothing is freed until its fence completes)" : "idle");
+             stillBusy ? "may still be busy (nothing is freed until its fence completes)" : "idle");
     d->deviceLost = true;
-    if (gpuPending) {
+    if (stillBusy && !d->gpuPending) {
         d->gpuPending = true;
         d->vkLive = d->vk;
 #define X(name) d->vk.name = &EpiVkNop<PFN_vk##name>::Call;
@@ -88,12 +92,17 @@ static void LoseDevice(EpiVkDevice* d, const char* where, VkResult vr, uint64_t 
     if (d->ready) SetError(d, D3DDDIERR_DEVICEREMOVED);
 }
 
-// True when no GPU work can refer to the device's objects any more. A fence that completes late makes the rest
+// True when no GPU work can refer to the device's objects any more. Fences that complete late make the rest
 // of the teardown normal again.
 static bool GpuIdle(EpiVkDevice* d, uint64_t timeoutNs)
 {
     if (!d->gpuPending) return true;
-    if (d->vk.WaitForFences(d->dev, 1, &d->fence, VK_TRUE, timeoutNs) != VK_SUCCESS) return false;
+    for (uint32_t i = 0; i < d->slotCount; ++i) {
+        EpiVkFrameSlot& s = d->slots[i];
+        if (!s.inFlight || !s.fence) continue;
+        if (d->vk.WaitForFences(d->dev, 1, &s.fence, VK_TRUE, timeoutNs) != VK_SUCCESS) return false;
+        s.inFlight = false;
+    }
     EpiVkLog("lost device: the GPU has finished, objects are freed again");
     d->vk = d->vkLive;
     d->gpuPending = false;
@@ -119,22 +128,64 @@ static void DestroyObject(EpiVkDevice* d, VkObjectType type, uint64_t h)
     }
 }
 
-// Destroys an object as soon as the command buffer under construction cannot use it any more.
+static uint32_t LatestInFlightSlot(const EpiVkDevice* d)
+{
+    uint32_t best = EPI_VK_NO_SLICE;
+    uint64_t bestSerial = 0;
+    for (uint32_t i = 0; i < d->slotCount; ++i) {
+        if (d->slots[i].inFlight && d->slots[i].serial > bestSerial) {
+            bestSerial = d->slots[i].serial;
+            best = i;
+        }
+    }
+    return best;
+}
+
+static uint32_t OldestInFlightSlot(const EpiVkDevice* d)
+{
+    uint32_t best = EPI_VK_NO_SLICE;
+    uint64_t bestSerial = UINT64_MAX;
+    for (uint32_t i = 0; i < d->slotCount; ++i) {
+        if (d->slots[i].inFlight && d->slots[i].serial < bestSerial) {
+            bestSerial = d->slots[i].serial;
+            best = i;
+        }
+    }
+    return best;
+}
+
+static void EmptySlotTrash(EpiVkDevice* d, EpiVkFrameSlot& s)
+{
+    for (const EpiVkTrash& t : s.trash) DestroyObject(d, t.type, t.handle);
+    s.trash.clear();
+    s.trashBytes = 0;
+}
+
+static void EmptyAllTrash(EpiVkDevice* d)
+{
+    for (uint32_t i = 0; i < d->slotCount; ++i) EmptySlotTrash(d, d->slots[i]);
+}
+
+// Destroys an object as soon as neither the command buffer under construction nor any in-flight GPU work can use it.
 template <typename T> static void Discard(EpiVkDevice* d, VkObjectType type, T& handle, uint64_t bytes = 0)
 {
     if (handle == VK_NULL_HANDLE) return;
     const uint64_t h = reinterpret_cast<uint64_t>(handle);
     handle = VK_NULL_HANDLE;
-    if (!d->cmdRecording) { DestroyObject(d, type, h); return; }
-    d->trash.push_back({ type, h });
-    d->trashBytes += bytes;
-}
-
-static void EmptyTrash(EpiVkDevice* d)
-{
-    for (const EpiVkTrash& t : d->trash) DestroyObject(d, t.type, t.handle);
-    d->trash.clear();
-    d->trashBytes = 0;
+    if (d->cmdRecording) {
+        EpiVkFrameSlot& s = d->slots[d->curSlot];
+        s.trash.push_back({ type, h });
+        s.trashBytes += bytes;
+        return;
+    }
+    const uint32_t latest = LatestInFlightSlot(d);
+    if (latest != EPI_VK_NO_SLICE) {
+        EpiVkFrameSlot& s = d->slots[latest];
+        s.trash.push_back({ type, h });
+        s.trashBytes += bytes;
+        return;
+    }
+    DestroyObject(d, type, h);
 }
 
 // ---- Query segments ----
@@ -203,7 +254,80 @@ static void HarvestQueries(EpiVkDevice* d)
     d->timestamps.clear();
 }
 
-// ---- Command buffer ----
+// ---- Command buffer & multi-slot async submission ----
+
+static void RetireSlot(EpiVkDevice* d, EpiVkFrameSlot& s)
+{
+    s.inFlight = false;
+    if (s.serial > d->completed) d->completed = s.serial;
+    EmptySlotTrash(d, s);
+    d->vk.ResetCommandPool(d->dev, s.cmdPool, 0);
+    for (uint32_t i = 0; i < s.descPools.size() && i <= s.descPool; ++i) d->vk.ResetDescriptorPool(d->dev, s.descPools[i], 0);
+    s.descPool = 0;
+    s.ringPos = 0;
+}
+
+// Non-blocking poll: retires all already-completed slots in FIFO serial order.
+static void ReapCompletedSlots(EpiVkDevice* d)
+{
+    if (d->deviceLost) { (void)GpuIdle(d, 0); return; }
+    for (;;) {
+        const uint32_t idx = OldestInFlightSlot(d);
+        if (idx == EPI_VK_NO_SLICE) break;
+        EpiVkFrameSlot& s = d->slots[idx];
+        const VkResult vr = d->vk.WaitForFences(d->dev, 1, &s.fence, VK_TRUE, 0);
+        if (vr == VK_TIMEOUT) break;
+        if (vr != VK_SUCCESS) { LoseDevice(d, "poll fence", vr, NowUs() - s.submitUs, true); break; }
+        RetireSlot(d, s);
+    }
+}
+
+static bool WaitOneSlot(EpiVkDevice* d, EpiVkFrameSlot& s, const char* where)
+{
+    VkResult vr = d->vk.WaitForFences(d->dev, 1, &s.fence, VK_TRUE, 0);
+    if (vr == VK_TIMEOUT) {
+        const uint64_t waitStart = NowUs();
+        vr = d->vk.WaitForFences(d->dev, 1, &s.fence, VK_TRUE, EPI_VK_WAIT_NS);
+        const uint64_t waitUs = NowUs() - waitStart;
+        if (vr != VK_SUCCESS) {
+            LoseDevice(d, where, vr, waitUs, true);
+            return false;
+        }
+        CountLatency(d, waitUs);
+    } else if (vr != VK_SUCCESS) {
+        LoseDevice(d, where, vr, 0, true);
+        return false;
+    }
+    RetireSlot(d, s);
+    return true;
+}
+
+// Waits for a specific in-flight slot and retires all older slots up through it.
+static bool WaitSlot(EpiVkDevice* d, uint32_t idx, const char* where)
+{
+    if (d->deviceLost) { (void)GpuIdle(d, 0); return false; }
+    EpiVkFrameSlot& target = d->slots[idx];
+    if (!target.inFlight) return true;
+    const uint64_t targetSerial = target.serial;
+    for (;;) {
+        const uint32_t oldest = OldestInFlightSlot(d);
+        if (oldest == EPI_VK_NO_SLICE || d->slots[oldest].serial > targetSerial) break;
+        if (!WaitOneSlot(d, d->slots[oldest], where)) return false;
+    }
+    return true;
+}
+
+static bool WaitForSerial(EpiVkDevice* d, uint64_t targetSerial, const char* where)
+{
+    if (d->deviceLost) { (void)GpuIdle(d, 0); return false; }
+    if (targetSerial == 0 || targetSerial <= d->completed) return true;
+    for (;;) {
+        const uint32_t oldest = OldestInFlightSlot(d);
+        if (oldest == EPI_VK_NO_SLICE || d->slots[oldest].serial > targetSerial) break;
+        if (!WaitOneSlot(d, d->slots[oldest], where)) return false;
+    }
+    return true;
+}
 
 static void EmitBarrier(EpiVkDevice* d, VkPipelineStageFlags dstStage, VkAccessFlags dstAccess)
 {
@@ -218,6 +342,9 @@ static bool EnsureCmd(EpiVkDevice* d)
 {
     if (d->cmdRecording) return true;
     if (d->deviceLost) return false;
+    EpiVkFrameSlot& s = d->slots[d->curSlot];
+    if (s.inFlight && !WaitSlot(d, d->curSlot, "slot reuse")) return false;
+    d->cmd = s.cmd;
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     const VkResult vr = d->vk.BeginCommandBuffer(d->cmd, &bi);
@@ -248,56 +375,78 @@ static void Barrier(EpiVkDevice* d)
     ++d->epoch;
 }
 
-// Ends, submits and waits for the current command buffer.
-static bool SubmitCmd(EpiVkDevice* d, const char* where)
+// Submits the current command buffer without waiting for its fence, unless query pools need immediate harvesting.
+static bool SubmitAsync(EpiVkDevice* d, const char* where)
 {
-    VkResult vr = d->vk.EndCommandBuffer(d->cmd);
-    d->cmdRecording = false;
-    if (vr != VK_SUCCESS) { LoseDevice(d, where, vr, 0, false); return false; }
-    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &d->cmd;
-    d->vk.ResetFences(d->dev, 1, &d->fence);
-    const uint64_t t0 = NowUs();
-    vr = d->vk.QueueSubmit(d->queue, 1, &si, d->fence);
-    // A failed submit may have queued a part of the command buffer, without a fence.
-    if (vr != VK_SUCCESS) { LoseDevice(d, where, vr, NowUs() - t0, true); return false; }
-    vr = d->vk.WaitForFences(d->dev, 1, &d->fence, VK_TRUE, EPI_VK_WAIT_NS);
-    const uint64_t us = NowUs() - t0;
-    if (vr != VK_SUCCESS) {
-        // Any non-VK_SUCCESS wait (including a fast VK_ERROR_DEVICE_LOST before GPU completion) leaves
-        // completion unconfirmed, so retain objects until GpuIdle() confirms the fence or teardown exits.
-        LoseDevice(d, where, vr, us, true);
-        return false;
-    }
-    ++d->cntSubmits;
-    CountLatency(d, us);
-    return true;
-}
-
-// Runs what has been recorded. Afterwards the GPU is idle as far as this device is concerned, and all of its writes are
-// visible to the CPU.
-static void SubmitAndWait(EpiVkDevice* d, const char* where)
-{
-    if (d->deviceLost) {
-        // Every DDI that destroys an object comes here first.
-        (void)GpuIdle(d, 0);
-        return;
-    }
-    if (!d->cmdRecording) return;
+    if (d->deviceLost) { (void)GpuIdle(d, 0); return false; }
+    if (!d->cmdRecording) { ReapCompletedSlots(d); return true; }
     EndRendering(d);
     for (uint32_t c = EpiVkQcPipeline; c < EpiVkQcCount; ++c) CloseSegment(d, c);
     EmitBarrier(d, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT);
-    if (!SubmitCmd(d, where)) return;
 
-    d->completed = d->serial++;
+    const uint32_t idx = d->curSlot;
+    EpiVkFrameSlot& s = d->slots[idx];
+    VkResult vr = d->vk.EndCommandBuffer(s.cmd);
+    d->cmdRecording = false;
+    if (vr != VK_SUCCESS) { LoseDevice(d, where, vr, 0, false); return false; }
+
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &s.cmd;
+    d->vk.ResetFences(d->dev, 1, &s.fence);
+    const uint64_t t0 = NowUs();
+    vr = d->vk.QueueSubmit(d->queue, 1, &si, s.fence);
+    if (vr != VK_SUCCESS) {
+        // A failed submit may still have queued part of the command buffer.
+        s.inFlight = true;
+        LoseDevice(d, where, vr, NowUs() - t0, true);
+        return false;
+    }
+
+    s.serial = d->serial++;
+    s.submitUs = t0;
+    s.inFlight = true;
+    d->lastSubmitted = s.serial;
+    ++d->cntSubmits;
     ++d->epoch;
-    HarvestQueries(d);
-    EmptyTrash(d);
-    d->vk.ResetCommandPool(d->dev, d->cmdPool, 0);
-    for (uint32_t i = 0; i < d->descPools.size() && i <= d->descPool; ++i) d->vk.ResetDescriptorPool(d->dev, d->descPools[i], 0);
-    d->descPool = 0;
-    d->ringPos = 0;
+    d->curSlot = (idx + 1u) % d->slotCount;
+    d->cmd = d->slots[d->curSlot].cmd;
+
+    const bool hasQueries = !d->segments.empty() || !d->timestamps.empty();
+    if (hasQueries) {
+        if (!WaitSlot(d, idx, where)) return false;
+        HarvestQueries(d);
+    } else {
+        ReapCompletedSlots(d);
+    }
+    return true;
+}
+
+// Ensures all GPU work up through `targetSerial` has finished and been retired.
+static void EnsureSerialDone(EpiVkDevice* d, uint64_t targetSerial, const char* where)
+{
+    if (d->deviceLost) { (void)GpuIdle(d, 0); return; }
+    if (targetSerial == 0) return;
+    ReapCompletedSlots(d);
+    if (targetSerial <= d->completed) return;
+    if (d->cmdRecording && targetSerial >= d->serial) {
+        if (!SubmitAsync(d, where)) return;
+    }
+    (void)WaitForSerial(d, targetSerial, where);
+}
+
+// Runs what has been recorded and waits for all in-flight command buffers. Afterwards the GPU is idle as far as this
+// device is concerned, and all of its writes are visible to the CPU.
+static void SubmitAndWait(EpiVkDevice* d, const char* where)
+{
+    if (d->deviceLost) {
+        (void)GpuIdle(d, 0);
+        return;
+    }
+    if (d->cmdRecording) {
+        if (!SubmitAsync(d, where)) return;
+    }
+    (void)WaitForSerial(d, d->lastSubmitted, where);
 }
 
 // ---- Hazards ----
@@ -307,7 +456,10 @@ static void Touch(EpiVkDevice* d, EpiVkResBody& b, bool write)
     EpiVkMarkUse(b.use, d->epoch, write);
     b.lastUse = d->serial;
     if (write) b.lastWrite = d->serial;
-    if (b.img == VK_NULL_HANDLE) b.store.s.lastUse = d->serial;
+    if (b.img == VK_NULL_HANDLE) {
+        b.store.s.lastUse = d->serial;
+        if (b.store.s.cur < b.store.sliceUse.size()) b.store.sliceUse[b.store.s.cur] = d->serial;
+    }
 }
 
 // Prepares a copy, blit, clear or similar command outside a render pass: `dst` is written and `src` read.

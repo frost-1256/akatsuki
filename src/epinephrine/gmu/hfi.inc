@@ -190,10 +190,15 @@ static NTSTATUS GmuHfiTables(GMU_TEST* S, HANDLE Params, volatile ULONG* Cc, GMU
     }
     GmuHfiQueues(S,T,1);
     // 59 dwords: header/counts, sixteen {GX vote, ACD, kHz}, four {CX vote, kHz}.
-    ULONG perf[59]={}; perf[1]=3; perf[2]=2;
+    // Verified SM7325 (kodiak.dtsi + live cmd-db gfx.lvl/mx.lvl, G0_GPU_SURVEY §9.4/9.11):
+    //   GX 1: 315 MHz LOW_SVS (64)  vote 0x00400201  (opp-supported-hw 0x17)
+    //   GX 2: 450 MHz SVS     (128) vote 0x00800302  (opp-supported-hw 0x17)
+    //   GX 3: 550 MHz SVS_L1  (192) vote 0x00C00403  (opp-supported-hw 0x01/0x16, SM7325-AE Adreno 642L max)
+    ULONG perf[59]={}; perf[1]=4; perf[2]=2;
     for (ULONG i=0;i<16;++i) { perf[4+i*3]=0xFFFFFFFF; }
     perf[6]=0x00400201; perf[8]=315000;
     perf[9]=0x00800302; perf[11]=450000;
+    perf[12]=0x00C00403; perf[14]=550000;
     perf[53]=0x00400202; perf[54]=200000;
     st=GmuHfiExchange(S,Params,perf,RTL_NUMBER_OF(perf),4,1,0x710,T,&T->Messages[0]);
     T->Messages[0].Status=st; GmuHfiQueues(S,T,2);
@@ -215,8 +220,83 @@ static NTSTATUS GmuHfiTables(GMU_TEST* S, HANDLE Params, volatile ULONG* Cc, GMU
     T->Messages[3].Status=st; GmuHfiQueues(S,T,5);
     if (!NT_SUCCESS(st) || !VoteGx) { return st; }
     st=GmuHfiExtra(S,Params,T,4); if (!NT_SUCCESS(st)) { return st; }
-    ULONG vote[4]={0,1,1,0}; // ack_type=1, GX level 1 (315 MHz), BW level 0
+    ULONG vote[4]={0,1,1,0}; // ack_type=1, GX level 1 (315 MHz) for bring-up, BW level 0
     st=GmuHfiExchange(S,Params,vote,RTL_NUMBER_OF(vote),30,5,0x760,T,&T->Messages[4]);
     T->Messages[4].Status=st; GmuHfiQueues(S,T,6);
+    if (NT_SUCCESS(st)) { S->PerfLevel=1; S->HfiSeq=7; }
     return st;
+}
+
+static const ULONG GmuMaxGxPerfLevel = 3UL;
+
+// Lightweight runtime GX OPP switch (GX_BW_PERF_VOTE id=30) with no registry writes.
+// Caller must invoke only when the CP ring is idle. Non-fatal on failure: caller keeps current clock.
+static NTSTATUS GmuHfiSetGxLevel(GMU_TEST* S, ULONG Level)
+{
+    if (S==NULL || Level<1 || Level>GmuMaxGxPerfLevel) { return STATUS_INVALID_PARAMETER; }
+    if (S->PerfFailed) { return STATUS_DEVICE_NOT_READY; }
+    if (S->PerfLevel==Level) { return STATUS_SUCCESS; }
+    GMU_REGION* hfi=GmuFind(S,EPI_GMU_HFI_IOVA,EPI_GMU_HFI_SIZE);
+    if (hfi==NULL || hfi->Va==NULL || !hfi->Mapped) { return STATUS_INVALID_DEVICE_STATE; }
+
+    ULONG seq=S->HfiSeq;
+    if (seq==0 || seq==6 || seq>0xFFF) { seq=7; }
+    ULONG nextSeq=(seq+1)&0xFFF;
+    if (nextSeq==0 || nextSeq==6) { nextSeq=7; }
+    S->HfiSeq=nextSeq;
+
+    const ULONG mask=0x3FF;
+    const ULONG words[4]={(seq<<20)|(4UL<<8)|30UL, 1UL, Level, 0UL};
+    volatile ULONG* cmd=GmuHfiHeader(S,0);
+    const ULONG read=cmd[10], write=cmd[11];
+    if (cmd[3]!=0x400 || read>mask || write>mask || ((read|write)&3)!=0 ||
+        cmd[1]!=EPI_GMU_HFI_IOVA+0x1000) { ++S->PerfFails; S->PerfFailed=TRUE; return STATUS_IO_DEVICE_ERROR; }
+    KeMemoryBarrier();
+    if (((read-write-1)&mask)<4) { ++S->PerfFails; return STATUS_DEVICE_BUSY; }
+    volatile ULONG* dst=GmuHfiData(S,0);
+    for (ULONG i=0;i<4;++i) { dst[(write+i)&mask]=words[i]; }
+    KeMemoryBarrier();
+    cmd[11]=(write+4)&mask;
+    KeMemoryBarrier();
+    WRITE_REGISTER_ULONG(GmuReg(S,R_HOST2GMU_INTR_SET),1);
+
+    BOOLEAN notified=FALSE;
+    for (ULONG tick=0;tick<2000;++tick) // up to 20 ms (2000 x 10 us)
+    {
+        if (READ_REGISTER_ULONG(GmuReg(S,R_GMU2HOST_INTR_INFO))&1)
+        {
+            WRITE_REGISTER_ULONG(GmuReg(S,R_GMU2HOST_INTR_CLR),1);
+            notified=TRUE;
+        }
+        volatile ULONG* rsp=GmuHfiHeader(S,1);
+        const ULONG r=rsp[10], w=rsp[11];
+        if (rsp[3]!=0x400 || r>mask || w>mask || ((r|w)&3)!=0 ||
+            rsp[1]!=EPI_GMU_HFI_IOVA+0x2000) { ++S->PerfFails; S->PerfFailed=TRUE; return STATUS_IO_DEVICE_ERROR; }
+        KeMemoryBarrier();
+        if (notified && r!=w)
+        {
+            volatile ULONG* src=GmuHfiData(S,1);
+            const ULONG header=src[r], n=(header>>8)&0xFF, occupied=(w-r)&mask;
+            const ULONG advance=(n+3)&~3UL;
+            if (n==0 || n>19 || advance>occupied) { ++S->PerfFails; S->PerfFailed=TRUE; return STATUS_IO_DEVICE_ERROR; }
+            ULONG packet[19]={};
+            for (ULONG i=0;i<n;++i) { packet[i]=src[(r+i)&mask]; }
+            KeMemoryBarrier(); rsp[10]=(r+advance)&mask; KeMemoryBarrier();
+            if ((header&0xFF)!=100 && n>=3 && ((packet[1]>>20)&0xFFF)==seq)
+            {
+                if (packet[1]==words[0] && packet[2]==0)
+                {
+                    S->PerfLevel=Level;
+                    ++S->PerfSwitches;
+                    return STATUS_SUCCESS;
+                }
+                ++S->PerfFails; S->PerfFailed=TRUE;
+                return STATUS_IO_DEVICE_ERROR;
+            }
+        }
+        else if (r==w) { rsp[8]=1; KeMemoryBarrier(); }
+        KeStallExecutionProcessor(10);
+    }
+    ++S->PerfFails; S->PerfFailed=TRUE;
+    return STATUS_IO_TIMEOUT;
 }

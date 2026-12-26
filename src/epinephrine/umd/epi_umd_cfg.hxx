@@ -70,3 +70,36 @@ static inline HANDLE EpiOpenLog(const WCHAR* Path, const WCHAR* OldPath, LONGLON
 }
 
 #define EPI_LOG_MAX_BYTES (512 * 1024)
+
+// umd.cfg LogLevel: 0 (default) = errors, warnings, fallbacks and slow submits only; 1 = verbose lifecycle trace.
+#define EPI_LOG_LEVEL_DEFAULT 0u
+
+static inline UINT EpiReadLogLevel(const WCHAR* CfgPath)
+{
+    WCHAR s[32] = {};
+    GetPrivateProfileStringW(L"umd", L"LogLevel", L"", s, (DWORD)(sizeof(s) / sizeof(s[0])), CfgPath);
+    if (s[0] == 0) { return EPI_LOG_LEVEL_DEFAULT; }
+    return (UINT)wcstoul(s, NULL, 0);
+}
+
+static inline const char* EpiCachedExeName()
+{
+    static volatile LONG s_Init = 0;
+    static char s_Exe[64] = "?";
+    if (InterlockedCompareExchange(&s_Init, 0, 0) == 2) { return s_Exe; }
+    if (InterlockedCompareExchange(&s_Init, 1, 0) == 0)
+    {
+        WCHAR exeW[MAX_PATH] = L"?";
+        GetModuleFileNameW(NULL, exeW, MAX_PATH);
+        const WCHAR* base = EpiBaseName(exeW);
+        char tmp[64] = {};
+        if (WideCharToMultiByte(CP_UTF8, 0, base, -1, tmp, (int)sizeof(tmp), NULL, NULL) > 0)
+        {
+            memcpy(s_Exe, tmp, sizeof(s_Exe));
+            s_Exe[sizeof(s_Exe) - 1] = '\0';
+        }
+        InterlockedExchange(&s_Init, 2);
+        return s_Exe;
+    }
+    return "?";
+}
