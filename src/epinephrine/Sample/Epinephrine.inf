@@ -63,7 +63,7 @@ HKR,,TypesSupported,%REG_DWORD%,7
 ProviderString   = "Akatsuki Project"
 ManufacturerName = "Akatsuki Project"
 DiskName         = "Epinephrine Install Disk"
-DeviceName       = "Epinephrine Display (Akatsuki)"
+DeviceName       = "Epinephrine Adreno 642L"
 SERVICE_KERNEL_DRIVER = 0x1
 SERVICE_DEMAND_START  = 0x3
 SERVICE_ERROR_IGNORE  = 0x0

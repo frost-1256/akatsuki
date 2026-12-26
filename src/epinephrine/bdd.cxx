@@ -886,11 +886,10 @@ NTSTATUS BASIC_DISPLAY_DRIVER::RegisterHWInfo()
 
     NTSTATUS Status;
 
-    // TODO: Replace these strings with proper information
-    PCSTR StrHWInfoChipType = "Replace with the chip name";
-    PCSTR StrHWInfoDacType = "Replace with the DAC name or identifier (ID)";
-    PCSTR StrHWInfoAdapterString = "Replace with the name of the adapter";
-    PCSTR StrHWInfoBiosString = "Replace with information about the BIOS";
+    PCSTR StrHWInfoChipType = "Qualcomm Adreno 642L";
+    PCSTR StrHWInfoDacType = "Internal";
+    PCSTR StrHWInfoAdapterString = "Epinephrine Adreno 642L (Akatsuki)";
+    PCSTR StrHWInfoBiosString = "SM7325 / Akatsuki";
 
     HANDLE DevInstRegKeyHandle;
     Status = IoOpenDeviceRegistryKey(m_pPhysicalDevice, PLUGPLAY_REGKEY_DRIVER, KEY_SET_VALUE, &DevInstRegKeyHandle);
