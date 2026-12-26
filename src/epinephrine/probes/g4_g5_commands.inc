@@ -370,7 +370,11 @@ static NTSTATUS GmuG5bSubmit(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,
                 for (ULONG i=0;i<6;++i) { if (words[0x6000/4+i]!=GmuG4Ib[i]) { previous=FALSE; } }
                 for (ULONG i=0;i<9;++i) { if (words[39+i]!=GmuG5Packet[i]) { previous=FALSE; } }
                 for (ULONG i=0;i<36;++i) { if (words[0x6100/4+i]!=GmuG5Ib[i]) { previous=FALSE; } }
-                for (ULONG i=0;i<256;++i) { if (pixels[i]!=0xFFFFFFFF) { previous=FALSE; } }
+                for (ULONG i=0;i<256;++i)
+                {
+                    const ULONG px=pixels[i];
+                    if (px!=0xFFFFFFFF && !(S->AllowWarm && px==0x78563412)) { previous=FALSE; }
+                }
                 for (ULONG i=0;i<16;++i) { if (sentinel[i]!=0xFFFFFFFF) { previous=FALSE; } }
                 B->Data12Before=data[12];
                 if (!previous) { C->Reason=12; st=STATUS_INVALID_DEVICE_STATE; }
@@ -400,6 +404,7 @@ static NTSTATUS GmuG5bSubmit(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,
             st=GmuG2Guard(S,Params,Cc,T,C,0x1308);
             if (NT_SUCCESS(st))
             {
+                if (S->AllowWarm) { for (ULONG i=0;i<256;++i) { pixels[i]=0xFFFFFFFF; } }
                 data[12]=0xFFFFFFFF;
                 RtlCopyMemory(static_cast<UCHAR*>(ring->Va)+0x6200,GmuG5bIb,sizeof(GmuG5bIb));
                 RtlCopyMemory(static_cast<ULONG*>(ring->Va)+48,GmuG5bPacket,sizeof(GmuG5bPacket));

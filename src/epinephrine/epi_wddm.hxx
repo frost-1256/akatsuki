@@ -107,6 +107,7 @@ typedef struct _EPI_UMD_ADAPTER_INFO
 // Also defined in Turnip's tu_knl_epinephrine.cc.
 #define EPI_ESCAPE_MAGIC 0x43534550u     // 'PESC'
 #define EPI_ESCAPE_CONTEXT_STATUS 1
+#define EPI_ESCAPE_WARM_RESTART   2      // Admin-only (SE_LOAD_DRIVER_PRIVILEGE): graceful live GPU warm restart
 typedef struct _EPI_ESCAPE
 {
     ULONG    Magic;                      // in

@@ -265,6 +265,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
         EpiTrace(L"WddmStart mode%u st%X", g_EpiWddmMode, (ULONG)wst);
         if (!NT_SUCCESS(wst))
         {
+            EpiGpuWddmClearRestart();
             EpiGpuSessionStop(1);
             EpiWddmFreeVidMem(&preVidMem, &preVidMemSize);
             EpiVsyncStop(&m_Vsync);
@@ -287,7 +288,9 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StopDevice(VOID)
     PAGED_CODE();
 
     // Stop the receiver first, while WDDM's borrowed root/data are still alive.
+    // Clear saved warm-restart context first so no concurrent warm restart can start.
     // Detach completes/cancels any pending W-2b job before the worker is freed.
+    EpiGpuWddmClearRestart();
     EpiGpuSessionStop(1);
     EpiWddmSetIsrInterface(NULL);   // the GPU owner (the only EpiWddmSyncIsr caller) is gone
     EpiWddmStop(&m_Wddm);

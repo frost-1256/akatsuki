@@ -22,13 +22,17 @@ static NTSTATUS GmuZ1Checkpoint(PVOID Context,ULONG Step)
     GMU_Z1_GUARD* g=static_cast<GMU_Z1_GUARD*>(Context);
     return GmuG2Guard(g->S,g->Params,g->Cc,g->T,g->C,Step);
 }
-static BOOLEAN GmuZ1CanFollow(const GMU_G5B_TRACE* B)
+static BOOLEAN GmuZ1CanFollow(const GMU_G5B_TRACE* B, BOOLEAN AllowWarm = FALSE)
 {
-    return B!=NULL && B->Draw.Prepared==1 && B->Draw.Cp.Attempted==1 && B->Draw.Checks==0xB &&
-           B->Draw.Cp.Reason==13 && B->Draw.Cp.Status==STATUS_IO_DEVICE_ERROR;
+    if (B==NULL || B->Draw.Prepared!=1 || B->Draw.Cp.Attempted!=1) { return FALSE; }
+    if (B->Draw.Checks==0xB && B->Draw.Cp.Reason==13 && B->Draw.Cp.Status==STATUS_IO_DEVICE_ERROR)
+    { return TRUE; }
+    return AllowWarm && B->Draw.Checks==0xF && B->Draw.Cp.Reason==0 && NT_SUCCESS(B->Draw.Cp.Status);
 }
 static BOOLEAN GmuZ1PasSucceeded(const EPI_ZAP_TRACE* P)
 {
+    if (P->Step==EPI_ZAP_STEP_WARM_REUSED && P->InitSucceeded==1 && P->Consumed==1 && NT_SUCCESS(P->Status))
+    { return TRUE; }
     for (ULONG i=0;i<4;++i)
     {
         if (P->Call[i].Completed!=1 || P->Call[i].Result[0]!=0 || (i!=0 && P->Call[i].Result[1]!=0))
@@ -89,7 +93,11 @@ static NTSTATUS GmuZ1Submit(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,
                 for (ULONG i=0;i<6;++i) { if (words[0x6000/4+i]!=GmuG4Ib[i]) { previous=FALSE; } }
                 for (ULONG i=0;i<9;++i) { if (words[39+i]!=GmuG5Packet[i]) { previous=FALSE; } }
                 for (ULONG i=0;i<36;++i) { if (words[0x6100/4+i]!=GmuG5Ib[i]) { previous=FALSE; } }
-                for (ULONG i=0;i<256;++i) { if (pixels[i]!=0xFFFFFFFF) { previous=FALSE; } }
+                for (ULONG i=0;i<256;++i)
+                {
+                    const ULONG px=pixels[i];
+                    if (px!=0xFFFFFFFF && !(S->AllowWarm && px==0x78563412)) { previous=FALSE; }
+                }
                 for (ULONG i=0;i<16;++i) { if (sentinel[i]!=0xFFFFFFFF) { previous=FALSE; } }
                 if (data[12]!=0xCAFE000A) { previous=FALSE; }
                 for (ULONG i=0;i<13;++i) { if (words[48+i]!=GmuG5bPacket[i]) { previous=FALSE; } }
@@ -120,7 +128,7 @@ static NTSTATUS GmuZ1Submit(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,
         if (NT_SUCCESS(st))
         {
             GMU_Z1_GUARD guard={S,Params,Cc,T,C};
-            st=EpiZapLoad(Params,Diag,Zap,ZapLen,&Z->Pas,GmuZ1Checkpoint,&guard);
+            st=EpiZapLoad(Params,Diag,Zap,ZapLen,&Z->Pas,GmuZ1Checkpoint,&guard,S->AllowWarm);
             if (!NT_SUCCESS(st) && C->Reason==1) { C->Reason=16; }
         }
         if (NT_SUCCESS(st))
@@ -130,6 +138,7 @@ static NTSTATUS GmuZ1Submit(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,
             { C->Reason=12; st=STATUS_INVALID_DEVICE_STATE; }
             if (NT_SUCCESS(st))
             {
+                if (S->AllowWarm) { for (ULONG i=0;i<256;++i) { pixels[i]=0xFFFFFFFF; } }
                 data[13]=0xFFFFFFFF;
                 RtlCopyMemory(static_cast<ULONG*>(ring->Va)+61,GmuZ1Packet,sizeof(GmuZ1Packet));
                 KeMemoryBarrier();

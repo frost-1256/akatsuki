@@ -429,6 +429,8 @@ static void Reset() {
     if(ZapRetainedMetadata) {GmuFree(ZapRetainedMetadata,0x2000,0); ZapRetainedMetadata=nullptr;}
     ZapOwner=nullptr; // host-only reboot simulation; production never resets a consumed PAS guard
     ZapBootClaim=FALSE;
+    ZapBootAuthenticated=FALSE;
+    rsccWakeFails=false;
     allowZ1Writes=false; z1Completes=true; z1Fill=true; z1Event=true; z1Authorized=false;
     z1Writes.clear(); std::memset(z1Reserved,0xCC,sizeof(z1Reserved));
     smcInputs.clear(); smcInterrupts=0; smcBusy=0; smcFailCmd=0xFFFFFFFF; smcWaitCmd=0xFFFFFFFF;
@@ -4130,6 +4132,104 @@ int main(int argc,char** argv) {
                GmuClampPerfTarget(3) == 3 && GmuClampPerfTarget(99) == 3);
         hfiMemory = nullptr;
         std::puts("GMU DVFS tests passed: GX OPP 1/2/3 votes, seq wrap skipping 0 & 6, target clamp");
+    }
+    // W-7a warm restart unit tests: RSCC wake (a6xx_rpmh_start), masked STATUS0 setup readback,
+    // ZAP warm reuse (no duplicate PAS SMCs, CP_SET_SECURE_MODE(0) still runs), and fail-closed guards.
+    {
+        const auto sqe=SqeImage();
+        const auto zap=ZapImage();
+        const auto checkpoint=[](PVOID,ULONG step)->NTSTATUS {return GmuDword(nullptr,L"EpiGpuProbeStep",step);};
+        Reset(); g5Fill=false; g5bFill=false;
+        // 1. Cold boot through Z-1 leaves RSCC in PDC sleep (STATUS0 bit16=1, SEQ_BUSY=1) and ZAP authenticated.
+        assert(RunG2(f,sqe,&keep,true,true,true,true,true,true,true)==0 && !keep && allocations.empty());
+        assert(ZapBootClaim && ZapBootAuthenticated && smcInputs.size()==4);
+        assert((gPages[5][4]&(1UL<<16))!=0 && gPages[5][0x101]==1);
+        // Simulate real warm hardware live low bits in RSCC STATUS0 + ACK bit0 left from sleep.
+        auto simulateWarmCxCollapse = [&]() {
+            const ULONG rsccStatus0 = gPages[5][4];
+            const ULONG rsccSeqBusy = gPages[5][0x101];
+            const ULONG rsccAck = gPages[2][0x308];
+            std::memset(gPages, 0, sizeof(gPages));
+            std::memset(addrPages, 0, sizeof(addrPages));
+            std::memset(secvidPage, 0, sizeof(secvidPage));
+            std::memset(hwcgIsdbPage, 0, sizeof(hwcgIsdbPage));
+            std::memset(hwcgSpPage, 0, sizeof(hwcgSpPage));
+            gPages[1][0] = 1; gPages[1][0x340/4] = 0xC0; cc[0x100C/4] = 1;
+            gPages[5][4] = rsccStatus0 | 0x00000006UL;
+            gPages[5][0x101] = rsccSeqBusy;
+            gPages[2][0x308] = rsccAck;
+            g2Ring = nullptr; g2Shadow = nullptr; hfiMemory = nullptr;
+            g3cPending = false; g3cPolling = false;
+            GmuSeedGxRegs();
+        };
+        gPages[2][0x308] = 1UL;
+        simulateWarmCxCollapse();
+        // Cold-only (AllowWarm=FALSE) still rejects sleeping RSCC.
+        assert(RunG2(f,sqe,&keep,true,true,true,true,true,true,true)==EPI_GMU_E_PRECOND && !keep);
+        // 2. Warm restart (AllowWarm=TRUE) wakes RSCC via GmuGxRpmhStart, passes masked STATUS0 setup,
+        // reuses TZ-authenticated ZAP with 0 extra PAS SMCs, and still runs CP_SET_SECURE_MODE(0) + fill.
+        WCHAR text[3072]={};
+        const SIZE_T smcBeforeWarm=smcInputs.size();
+        const SIZE_T z1WritesBeforeWarm=z1Writes.size();
+        assert(EpiGmuBootTest(reinterpret_cast<HANDLE>(1),reinterpret_cast<HANDLE>(2),cc,f.data(),static_cast<ULONG>(f.size()),
+                              text,3072,&keep,true,true,true,true,true,true,true,true,true,true,true,true,true,
+                              sqe.data(),static_cast<ULONG>(sqe.size()),true,true,true,true,true,true,true,
+                              true,zap.data(),static_cast<ULONG>(zap.size()),
+                              false,false,false,nullptr,false,false,false,false,false,false,false,false,false,false,
+                              false,false,false,false,false,false,false,false,0,false,0,0,false,true)==0 && !keep && allocations.empty());
+        assert(diagnostics[L"GpuRsccWarmWake"]==1);
+        assert(smcInputs.size()==smcBeforeWarm); // zero duplicate PAS SMCs
+        assert(z1Writes.size()==z1WritesBeforeWarm+1); // CP_SET_SECURE_MODE(0) + fill STILL ran!
+        // 3. Also test warm restart when non-secure mode persisted across warm cycle (G5 & G5b fill pixels).
+        g5Fill=true; g5bFill=true;
+        simulateWarmCxCollapse();
+        assert(EpiGmuBootTest(reinterpret_cast<HANDLE>(1),reinterpret_cast<HANDLE>(2),cc,f.data(),static_cast<ULONG>(f.size()),
+                              text,3072,&keep,true,true,true,true,true,true,true,true,true,true,true,true,true,
+                              sqe.data(),static_cast<ULONG>(sqe.size()),true,true,true,true,true,true,true,
+                              true,zap.data(),static_cast<ULONG>(zap.size()),
+                              false,false,false,nullptr,false,false,false,false,false,false,false,false,false,false,
+                              false,false,false,false,false,false,false,false,0,false,0,0,false,true)==0 && !keep && allocations.empty());
+        assert(diagnostics[L"GpuRsccWarmWake"]==1 && smcInputs.size()==smcBeforeWarm);
+        // 4. Unexpected SEQ_BUSY bits (>1) rejected with EPI_GMU_E_PRECOND even when AllowWarm=TRUE.
+        simulateWarmCxCollapse();
+        gPages[5][0x101]=2;
+        assert(EpiGmuBootTest(reinterpret_cast<HANDLE>(1),reinterpret_cast<HANDLE>(2),cc,f.data(),static_cast<ULONG>(f.size()),
+                              text,3072,&keep,true,true,true,true,true,true,true,true,true,true,true,true,true,
+                              sqe.data(),static_cast<ULONG>(sqe.size()),true,true,true,true,true,true,true,
+                              true,zap.data(),static_cast<ULONG>(zap.size()),
+                              false,false,false,nullptr,false,false,false,false,false,false,false,false,false,false,
+                              false,false,false,false,false,false,false,false,0,false,0,0,false,true)==EPI_GMU_E_PRECOND && !keep && allocations.empty());
+        // 5. Failed RSCC wake fails cleanly with EPI_GMU_E_RSCC and KeepCx=FALSE.
+        gPages[5][0x101]=1;
+        simulateWarmCxCollapse();
+        rsccWakeFails=true;
+        assert(EpiGmuBootTest(reinterpret_cast<HANDLE>(1),reinterpret_cast<HANDLE>(2),cc,f.data(),static_cast<ULONG>(f.size()),
+                              text,3072,&keep,true,true,true,true,true,true,true,true,true,true,true,true,true,
+                              sqe.data(),static_cast<ULONG>(sqe.size()),true,true,true,true,true,true,true,
+                              true,zap.data(),static_cast<ULONG>(zap.size()),
+                              false,false,false,nullptr,false,false,false,false,false,false,false,false,false,false,
+                              false,false,false,false,false,false,false,false,0,false,0,0,false,true)==EPI_GMU_E_RSCC && !keep && allocations.empty());
+        assert(diagnostics[L"GpuRsccWarmWake"]==2);
+        // 5. Fail-closed ZAP guard: if PAS failed mid-auth (ZapBootClaim=TRUE, ZapBootAuthenticated=FALSE),
+        // even AllowWarmReuse=TRUE MUST return STATUS_DEVICE_BUSY and issue zero SMCs.
+        Reset(); allowZ1Writes=true; smcFailCmd=5;
+        EPI_ZAP_TRACE pas={};
+        assert(EpiZapLoad(nullptr,nullptr,zap.data(),static_cast<ULONG>(zap.size()),&pas,checkpoint,nullptr,false)==STATUS_IO_DEVICE_ERROR);
+        assert(ZapBootClaim && !ZapBootAuthenticated);
+        const SIZE_T smcAfterFail=smcInputs.size();
+        assert(EpiZapLoad(nullptr,nullptr,zap.data(),static_cast<ULONG>(zap.size()),&pas,checkpoint,nullptr,true)==STATUS_DEVICE_BUSY);
+        assert(smcInputs.size()==smcAfterFail);
+        // 6. Authenticated ZAP with AllowWarmReuse=TRUE succeeds with EPI_ZAP_STEP_WARM_REUSED and passes GmuZ1PasSucceeded.
+        Reset(); allowZ1Writes=true;
+        assert(EpiZapLoad(nullptr,nullptr,zap.data(),static_cast<ULONG>(zap.size()),&pas,checkpoint,nullptr,false)==0);
+        assert(ZapBootAuthenticated && smcInputs.size()==4);
+        ZapOwner=nullptr; // simulate driver unload/reload in same boot
+        EPI_ZAP_TRACE warmPas={};
+        assert(EpiZapLoad(nullptr,nullptr,zap.data(),static_cast<ULONG>(zap.size()),&warmPas,checkpoint,nullptr,true)==0);
+        assert(warmPas.Step==EPI_ZAP_STEP_WARM_REUSED && GmuZ1PasSucceeded(&warmPas) && smcInputs.size()==4);
+        assert(EpiZapLoad(nullptr,nullptr,zap.data(),static_cast<ULONG>(zap.size()),&warmPas,checkpoint,nullptr,false)==STATUS_DEVICE_BUSY);
+        Reset();
+        std::puts("W-7a warm restart tests passed: RSCC wake, masked STATUS0, ZAP reuse, fail-closed auth guard");
     }
     std::puts("GMU tests passed: firmware regions, synthetic/real image load, allocation failures, boot timeout, reset and SMMU teardown quarantine.");
 }

@@ -13,7 +13,7 @@
 | **Phase 1** | `M0` / `M1` / `M2` | `W-1` 〜 `W-6b-1` | 仕様統合、表示専用 KMD、WDDM 2.x ページング/IRQ/MDP ゼロコピー Flip、PM4 IB1、3D 初描画、Turnip Vulkan 1.3 + Win32 WSI、DXVK 煙試験 | ✅ **完了** |
 | **Phase 2** | `M2+` / `M3` 前半 | `W-4b(非同期)` / `W-5b` | 常時 WDDM 2.2 デスクトップ化、`epiumd_vk.dll`（`dxbc-spirv` → Turnip）、Adreno 642L 直起動の **60 Hz フル GPU DWM 合成**（`v20.0.2.182`） | ✅ **完了** |
 | **Phase 3** | `M3` / `M4` 前半 | — | OS 全体での Adreno デフォルト化（`VkApps=*`）、実アプリ不具合修正（Edge / メモ帳 / Windows Terminal / UWP / SMMU Fault / `0x119`・`0x133` 根治）、ティアリング解消 | ✅ **完了** |
-| **Phase 4** | `M3` 完了 / `M4` | **`W-7`**（PEP0 電源） | **高速化**（GMU 動的 DVFS 315↔550 MHz・`epiumd_vk` 非同期パイプライン・静音ログ/高速起動・W-5 スピン削減）、Vulkan WSI/ICD 本整備、**`vkd3d-proton`（D3D12）**、`W-7` PEP0/PoFx 電源連携、GPU メモリ 1〜2 GB、FL 11_1、adb 風開発環境 | 🔧 **進行中** |
+| **Phase 4** | `M3` 完了 / `M4` | **`W-7a / W-7b`**（電源・温間再起動） | **高速化**（GMU 動的 DVFS 315↔550 MHz・`epiumd_vk` 非同期パイプライン・W-5 GPU IRQ 起床・静音ログ/高速起動）、Vulkan WSI/ICD 本整備、**`vkd3d-proton`（D3D12）**、**`W-7a`（GPU 温間再起動 / TDR 復帰）**、**`W-7b`（PEP0/PoFx D3 表示・スリープ復帰）**、GPU メモリ 1〜2 GB、FL 11_1、adb 風開発環境 | 🔧 **進行中** |
 | **Phase 5** | **`M5`** | — | ネイティブ WDDM D3D12 UMD（`epiumd12_vk.dll` / `OpenAdapter12` + `dxil-spirv`）を Epinephrine 本体に統合 | 🏁 **将来目標** |
 
 ---
@@ -54,8 +54,16 @@
    - フル GPU DWM 環境下での `VK_KHR_win32_surface` / `VK_KHR_swapchain` と標準 `vulkan-1.dll` + `epinephrine_icd.arm64.json` をシステム全体で常設し、ネイティブ Vulkan アプリ・エミュレータ・DXVK・`vkd3d-proton` の共通基盤にする。
 3. **`vkd3d-proton`（Direct3D 12 → Vulkan）導入**
    - Turnip 上で `vkd3d-proton`（`d3d12.dll` + `d3d12core.dll`）を動かし、D3D12 アプリ／ゲームに対応（Prism 上の x64 ゲーム向けに ARM64EC 化も検討）。
-4. **`W-7`：PEP0 / PoFx GPU 電源モデル連携**（[platform/MANIFEST.md](../platform/MANIFEST.md)）
-   - 現在の直接 `GPU_CC` / `RSCC` 制御から Windows 標準の PEP0 / PoFx 電源モデルへ移行し、スリープ復帰・温間 GMU 再起動（1 ブート 1 GMU 制限の解消）・TDR 復旧を実現する。
+4. **`W-7`：電源管理・温間再起動・スリープ復帰**（[platform/MANIFEST.md](../platform/MANIFEST.md)）
+   - **`W-7a`：GPU 温間再起動・TDR 復帰（`v20.0.2.189` ✅ 完了・実機検証済み・PEP0 不要）**
+     - SM7325 の PEP0 は表示系（MDSS/DSI）のみで、GPU コア電源（`GPU_CC` / `RSCC`）はドライバ直接制御。
+     - `p->rscc`（起床マイクロコード `0x180..0x184` + `STATUS0` bit24 マスク付きリードバック）と `p->setup`（`GMU_RPMH_CTRL=0xF11`）適用直後に **`a6xx_rpmh_start`**（`RSCC_CONTROL_REQ=bit1` → `ACK bit1` → `SEQ_BUSY=0` → `REQ=0`）を実行し、実機の PDC sleep 状態（`0x00010006, SEQ_BUSY=1, ACK=1`）から `0x01000000` へクリーン起床することを確認。
+     - TZ 認証済み ZAP（`ZapOnce\ZapAuthenticated=1`）は PAS SMC を重複発行せず `EPI_ZAP_STEP_WARM_REUSED (0x14FF)` で再利用し、毎回 `CP_SET_SECURE_MODE(0)` + 16×16 塗りつぶし検証を実行（未認証クレイムは fail-closed）。
+     - 揮発性 `BootState` に `GpuWarmStarts` / `GpuWarmFails`（上限 2）/ `GpuQuarantined`（ブート単位隔離）を実装し、`EpiResetAdapter` / `EpiWddmRestartFromTimeout`（TDR 復帰）と Admin 限定 `EPI_ESCAPE_WARM_RESTART`（ライブ温間再起動）を実装。実機で **3 回連続ライブ温間 GMU 再起動（各 ~2.7 s、失敗 0）** 後に `epid3dtest` 37/38 PASS・`epiprobe --d3d11-gpu` PASS・DVFS 550 MHz 稼働を確認。
+     - 備考：稼働中 POST ディスプレイドライバへの強制 PnP 置換（`UpdateDriverForPlugAndPlayDevicesW`）は DWM / `dxgmms2` 側の `0x10E (0xB, STATUS_INSUFFICIENT_RESOURCES)` を誘発し得るため、ドライバ置換自体は再起動またはオフスクリーン診断導入後に別途整理。
+     - 次の小ステップ：起動時・温間再起動時の `D-1`〜`B-1` / `P-2` 診断描画の**オフスクリーン化**（画面チラつきゼロ化＋温間再起動 ~2.7 s → <0.3 s 高速化）。
+   - **`W-7b`：表示系 D3 完全消灯→D0 復帰・PEP0 / PoFx 連携（高難易度）**
+     - `\_SB.PEP0` の表示コンポーネント（`G0MD` / `G4MD` / `G5MD`：`disp_cc` / MDSS GDSC / MDP 帯域）と Windows PoFx / `DxgkDdiSetPowerState` を連携させ、コマンドモード OLED パネル＋DSI PLL＋DSC の完全電源 OFF→再初期化シーケンスを実装し、本物のスリープ復帰・画面消灯復帰を実現する。
 5. **GPU メモリ拡張 & D3D11 FL 11_0 / 11_1 フル対応**
    - GPU Aperture を `256 MB` → `1〜2 GB` へ拡張（＋ Sparse VMA）。
    - Compute Shader（CS）/ UAV / Geometry Shader / Tessellation / MSAA / Indirect Draw の完成度向上（残件：`epid3dtest` `stream_output` 1 件）。

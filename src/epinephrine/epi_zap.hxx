@@ -3,6 +3,7 @@
 #include <stddef.h>
 #define EPI_ZAP_FILE_SIZE 14264UL
 #define EPI_ZAP_PROBE_QUERY 0x40000000UL // standalone Z-1b; incompatible with every other probe bit
+#define EPI_ZAP_STEP_WARM_REUSED 0x14FFUL // W-7a: ZAP already authenticated in TZ during this boot; PAS SMCs skipped
 struct EPI_SMC_REGS { ULONGLONG X[8]; };
 static_assert(sizeof(EPI_SMC_REGS)==64,"SMC register ABI");
 extern "C" VOID EpiSmcInvoke(EPI_SMC_REGS* Registers);
@@ -29,7 +30,7 @@ static_assert(offsetof(EPI_ZAP_TRACE,SupportX1Ignored)==156 && offsetof(EPI_ZAP_
 typedef NTSTATUS (*EPI_ZAP_CHECKPOINT)(PVOID Context,ULONG Step);
 BOOLEAN EpiZapValidate(const UCHAR* Image,ULONG Length);
 NTSTATUS EpiZapLoad(HANDLE Params,HANDLE Diag,const UCHAR* Image,ULONG Length,EPI_ZAP_TRACE* Trace,
-                    EPI_ZAP_CHECKPOINT Checkpoint,PVOID Context);
+                    EPI_ZAP_CHECKPOINT Checkpoint,PVOID Context,BOOLEAN AllowWarmReuse = FALSE);
 struct EPI_ZAP_QUERY_ROW {
     ULONGLONG Function,Arg,X0,X1,X2,X3,X6;
     ULONG Calls,Flags; // bit0 interrupted, bit1 busy, bit2 retry limit reached

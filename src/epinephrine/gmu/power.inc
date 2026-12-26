@@ -115,7 +115,7 @@ static NTSTATUS GmuGxOob(GMU_TEST* S, HANDLE Params, volatile ULONG* Cc, GMU_GX_
     }
     if (Z1!=NULL)
     {
-        if (GmuZ1CanFollow(G5b)) { Z1->Gpu.Draw.Cp.Status=GmuZ1Submit(S,Params,Cc,T,Z1,Diag,Zap,ZapLen); }
+        if (GmuZ1CanFollow(G5b, S->AllowWarm)) { Z1->Gpu.Draw.Cp.Status=GmuZ1Submit(S,Params,Cc,T,Z1,Diag,Zap,ZapLen); }
         else { Z1->Gpu.Draw.Cp.Reason=8; Z1->Gpu.Draw.Cp.Status=STATUS_INVALID_DEVICE_STATE; }
     }
     if (S1!=NULL)
@@ -261,4 +261,33 @@ static BOOLEAN GmuGxRpmhStop(GMU_TEST* S, HANDLE Params, GMU_GX_TRACE* T)
     T->RpmhStopStatus=st;
     GmuGxStep(Params,0x7F6,T); WRITE_REGISTER_ULONG(GmuReg(S,0x23B07),0);
     return issued;
+}
+// W-7a (a6xx_rpmh_start): wake an RSCC left in PDC sleep by an earlier GmuGxRpmhStop in the same boot.
+// Must run AFTER p->rscc (microcode 0x180..0x184 + STATUS0 bit24) and p->setup (GMU_RPMH_CTRL=0xF11).
+static NTSTATUS GmuGxRpmhStart(GMU_TEST* S, HANDLE Params, HANDLE Diag)
+{
+    NTSTATUS st=GmuStep(Params,0x681);
+    if (!NT_SUCCESS(st)) { return st; }
+    WRITE_REGISTER_ULONG(GmuReg(S,0x23B07),1UL<<1); // RSCC_CONTROL_REQ bit1 = WAKE
+    ULONG polls=0, last=0, stage=2;
+    st=GmuGxWait(GmuReg(S,0x23B08),1UL<<1,1UL<<1,100,100,&polls,&last);
+    if (NT_SUCCESS(st))
+    {
+        stage=3;
+        st=GmuGxWait(static_cast<volatile ULONG*>(S->Maps[5])+0x101,0xFFFFFFFFUL,0,100,100,&polls,&last);
+    }
+    WRITE_REGISTER_ULONG(GmuReg(S,0x23B07),0);
+    if (NT_SUCCESS(st))
+    {
+        ULONG ackPolls=0, ackLast=0;
+        (void)GmuGxWait(GmuReg(S,0x23B08),1UL<<1,0,100,20,&ackPolls,&ackLast);
+        EpiSetDword(Diag,L"GpuRsccWarmWake",1);
+        EpiSetDword(Diag,L"GpuRsccWarmWakeLast",READ_REGISTER_ULONG(static_cast<volatile ULONG*>(S->Maps[5])+0x004));
+    }
+    else
+    {
+        EpiSetDword(Diag,L"GpuRsccWarmWake",stage);
+        EpiSetDword(Diag,L"GpuRsccWarmWakeLast",last);
+    }
+    return st;
 }

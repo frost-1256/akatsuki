@@ -30,6 +30,7 @@ template<class... T> inline void RtlStringCchPrintfW(wchar_t* p,SIZE_T n,const w
     _snwprintf_s(p,n,_TRUNCATE,f,args...);
 }
 inline void RtlStringCchCatW(wchar_t* p,SIZE_T n,const wchar_t* a) { wcsncat_s(p,n,a,_TRUNCATE); }
+static bool rsccWakeFails=false;
 static ULONG gPages[9][4096];
 static ULONG secvidPage[PAGE_SIZE/sizeof(ULONG)];
 static ULONG hwcgIsdbPage[PAGE_SIZE/sizeof(ULONG)], hwcgSpPage[PAGE_SIZE/sizeof(ULONG)];
@@ -1231,6 +1232,7 @@ inline void GmuMmioWrite(volatile ULONG* p,ULONG v) {
     }
     if(p==gPages[1] && v==1 && resetFails) return;
     if(v==0 && ((p==gPages[6]+0x45 && failCxHaltClear) || (p==gPages[8]+0x16 && failRbbmHaltClear))) return;
+    if(p==gPages[5]+4) { *p=(v&~0x0001FFFFUL)|(*p&0x0001FFFFUL); return; } // STATUS0 bits 0..16 are RO status/sleep bits
     *p=v;
     if ((p==cc+0x1120/4 || p==cc+0x117C/4) && (v&1)) { *p=v&~1UL; } // RCG UPDATE self-clears
     if(p==gPages[1] && v==0 && bootCompletes) {
@@ -1248,6 +1250,18 @@ inline void GmuMmioWrite(volatile ULONG* p,ULONG v) {
     if(p==gPages[8]+0x16) gPages[8][0x17]=v;
     if(p==gPages[2]+0x307 && v==1) {
         gPages[5][4]|=1UL<<16; gPages[5][0x101]=1; // sleeping RSCC remains busy after REQ clears
+    }
+    if(p==gPages[2]+0x307 && v==(1UL<<1)) {
+        // Real SM7325 hardware requires RSCC microcode, PDC_ENABLE (STATUS0 bit24), and GMU_RPMH_CTRL=0xF11 before wake.
+        assert((gPages[5][4]&0x01000000UL)!=0 && gPages[5][0x180]==0xEAAAE5A0UL && gPages[1][0xE8]==0xF11UL);
+        if(!rsccWakeFails) {
+            gPages[2][0x308]|=(1UL<<1);
+            gPages[5][4]&=~(1UL<<16);
+            gPages[5][0x101]=0;
+        }
+    }
+    if(p==gPages[2]+0x307 && v==0) {
+        gPages[2][0x308]&=~(1UL<<1);
     }
     if(p==gPages[1]+0x194 && v==1 && hfiMemory) {
         ULONG* cmd=hfiMemory+6; ULONG* rsp=hfiMemory+18;

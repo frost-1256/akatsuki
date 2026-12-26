@@ -105,6 +105,7 @@ static BOOLEAN EpiW3RetireSync(PVOID Context)   // DIRQL inside EPI_W3_SYNC
         // Stop: no ISR runs while this executes, so the window and the adapter pointer change together.
         x->Retired=EpiW3Retire(0,EPI_W3_BY_ABORT,x->Now,0);
         g_W3W=NULL; InterlockedExchange(&g_W3Head,1); InterlockedExchange(&g_W3Tail,1);
+        InterlockedExchange(&g_W3b.LastRetired,0);
         return TRUE;
     }
     // Expect != 0: a timeout drain, only if the oldest job is still the one that was found too old.
@@ -308,7 +309,8 @@ static VOID EpiW3ForgetAfterStop()
     {
         // Nothing was published (or the reset above ran): no ISR can retire, Seq restarts at 1.
         InterlockedExchange(&g_W3Head,1); InterlockedExchange(&g_W3Tail,1);
+        InterlockedExchange(&g_W3b.LastRetired,0);
+        g_W3TakeSeq=1;
     }
-    g_W3TakeSeq=1;
     KeReleaseSpinLock(&g_W3Lock,irql);
 }

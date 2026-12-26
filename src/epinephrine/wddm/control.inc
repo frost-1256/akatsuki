@@ -55,7 +55,7 @@ NTSTATUS APIENTRY EpiWddmRestartFromTimeout(IN_CONST_HANDLE hAdapter)
     EPI_WDDM* W = EpiW(hAdapter);
     if (W == NULL) { return STATUS_DEVICE_NOT_READY; }
     EpiDdi(W, EpiDdiRestartFromTimeout);
-    return EpiResumeCpu(W);
+    return EpiRestartAdapter(W, TRUE);
 }
 
 NTSTATUS APIENTRY EpiWddmEscape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_ESCAPE p)
@@ -65,7 +65,21 @@ NTSTATUS APIENTRY EpiWddmEscape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_ESCA
     EpiDdi(W, EpiDdiEscape);
     EPI_ESCAPE* e = static_cast<EPI_ESCAPE*>(p->pPrivateDriverData);
     if (e == NULL || p->PrivateDriverDataSize != sizeof(*e)) { return STATUS_NOT_SUPPORTED; }
-    if (e->Magic != EPI_ESCAPE_MAGIC || e->Op != EPI_ESCAPE_CONTEXT_STATUS) { return STATUS_NOT_SUPPORTED; }
+    if (e->Magic != EPI_ESCAPE_MAGIC) { return STATUS_NOT_SUPPORTED; }
+    if (e->Op == EPI_ESCAPE_WARM_RESTART)
+    {
+        if (ExGetPreviousMode() == UserMode &&
+            !SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_LOAD_DRIVER_PRIVILEGE), UserMode))
+        {
+            return STATUS_ACCESS_DENIED;
+        }
+        NTSTATUS warm = STATUS_NOT_FOUND;
+        const NTSTATUS st = EpiWarmRestartLiveGpu(W, &warm);
+        e->LastStatus = NT_SUCCESS(st) ? warm : st;
+        e->Dropped = (NT_SUCCESS(st) && NT_SUCCESS(warm)) ? 1UL : 0UL;
+        return st;
+    }
+    if (e->Op != EPI_ESCAPE_CONTEXT_STATUS) { return STATUS_NOT_SUPPORTED; }
     // dxgkrnl keeps the context alive during the call.
     EPI_WDDM_CONTEXT* c = EpiCtx(p->hContext);
     if (c == NULL || c->Dev->W != W) { return STATUS_INVALID_PARAMETER; }

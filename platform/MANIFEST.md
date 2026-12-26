@@ -29,8 +29,9 @@ DSDT 差分ファイルは [platform/dsdt/](dsdt/) に格納。UEFI は `fastboo
 - Epinephrine 自身の設定値は自ドライバキー配下と `C:\ProgramData\Epinephrine\umd.cfg` に閉じ、他ドライバ（`HKLM\SOFTWARE\QCOM\Drivers\DxKMD` 等）に依存しない。
 - `EpiWddmMode=3` は **2 ストライク自動降格**（15 秒連続正常稼働でクリア、2 回失敗で次回から表示専用 `WddmMode=0`）、試験フラグ（`EpiWddmMode=2` / `EpiGpuProbe` 等）は **ワンショット**（ハードウェアアクセス前に 0 へ書き戻し＋`ZwFlushKey`）。
 
-## 4. PEP（Platform Extension Plug-in）— 将来課題 `W-7`
+## 4. 電源管理・温間再起動 — 将来課題 `W-7a` / `W-7b`
 
 | 項目 | 内容 | 状態 |
 |---|---|---|
-| PEP0 `Device Parameters\Resources` | Epinephrine 自身の GPU 電源モデル連携（`W-7` / Phase 4） | 未着手（現段階は `GPU_CC` / `RSCC` を直接制御するため 1 ブート 1 GMU 起動ルール） |
+| `W-7a` GPU 温間再起動（PEP0 不要） | `a6xx_rpmh_start` による RSCC sleep 復帰＋TZ ZAP 温間再利用（`0x14FF`）＋ブート隔離ゲート＋TDR 自動復帰・Admin ライブ温間再起動 Escape | **完了・実機検証済み**（`v20.0.2.189`、3 回連続ライブ温間再起動＋`epid3dtest` 37/38・`epiprobe` PASS） |
+| `W-7b` 表示系 D3/D0・PEP0/PoFx 連携 | `\_SB.PEP0`（`G0MD`/`G4MD`/`G5MD`：表示系のみ）と PoFx / `DxgkDdiSetPowerState`＋DSI/DSC/OLED パネル再初期化による完全スリープ復帰 | 未着手 |

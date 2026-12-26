@@ -203,7 +203,7 @@ struct GMU_TEST {
     ULONG SmmuCbar[5][3]; // GX snapshot stages: {stage, query NTSTATUS, CBAR0}
     BOOLEAN W2Pending;
     EPI_W2B_JOB W2Job;
-    BOOLEAN W3b0,W3b1,W3b2,IrqKeep;
+    BOOLEAN W3b0,W3b1,W3b2,IrqKeep,AllowWarm;
     GMU_W3_PIPE Pipe;
     GMU_A1_TIMING A1Timing;
     GMU_W3C_WORK W3c;
@@ -352,7 +352,7 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
                      BOOLEAN GxOn, BOOLEAN GxReg, BOOLEAN ClearHalt, BOOLEAN Secvid, BOOLEAN AddrMode, BOOLEAN Hwcg,
                      BOOLEAN GxCfg, BOOLEAN StageE, BOOLEAN StageF, BOOLEAN G1, const UCHAR* Sqe, ULONG SqeLen,
                      BOOLEAN G2, BOOLEAN G3, BOOLEAN G3b, BOOLEAN G3c, BOOLEAN G4, BOOLEAN G5, BOOLEAN G5b,
-                     BOOLEAN Z1,const UCHAR* Zap,ULONG ZapLen,BOOLEAN S1,BOOLEAN R1,BOOLEAN D1,const ULONG* Disp,BOOLEAN V1,BOOLEAN A1,BOOLEAN T1,BOOLEAN W1,BOOLEAN M1,BOOLEAN Q1,BOOLEAN H1,BOOLEAN B1,BOOLEAN P1,BOOLEAN P2,BOOLEAN W2b,BOOLEAN W3a,BOOLEAN W3b0,BOOLEAN W3b1,BOOLEAN W3b2,BOOLEAN W3cFill,BOOLEAN W3cCopy,BOOLEAN Endpoints,ULONG HandoffAfter,BOOLEAN W4a,ULONGLONG VidMemPa,SIZE_T VidMemSize,BOOLEAN W5Ib)
+                     BOOLEAN Z1,const UCHAR* Zap,ULONG ZapLen,BOOLEAN S1,BOOLEAN R1,BOOLEAN D1,const ULONG* Disp,BOOLEAN V1,BOOLEAN A1,BOOLEAN T1,BOOLEAN W1,BOOLEAN M1,BOOLEAN Q1,BOOLEAN H1,BOOLEAN B1,BOOLEAN P1,BOOLEAN P2,BOOLEAN W2b,BOOLEAN W3a,BOOLEAN W3b0,BOOLEAN W3b1,BOOLEAN W3b2,BOOLEAN W3cFill,BOOLEAN W3cCopy,BOOLEAN Endpoints,ULONG HandoffAfter,BOOLEAN W4a,ULONGLONG VidMemPa,SIZE_T VidMemSize,BOOLEAN W5Ib,BOOLEAN AllowWarm)
 {
     PAGED_CODE();
     if (KeepCx == NULL) { return EPI_GMU_E_PRECOND; }
@@ -400,7 +400,9 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
     if (Cc == NULL || Text == NULL || TextCch==0) { return EPI_GMU_E_PRECOND; }
     GMU_BOOT_TRACES* p=static_cast<GMU_BOOT_TRACES*>(ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(GMU_BOOT_TRACES),EPI_GMU_TAG));
     if (p==NULL) { return EPI_GMU_E_NOMEM; }
+    g_GmuStepName=L"EpiGpuProbeStep";
     GmuBootTracesInit(p,VoteGx,Disp,W1,W2b);
+    EpiSetDword(Diag,L"GpuRsccWarmWake",0);
     EpiSetDword(Diag,L"GpuGmuKeepCx",0);
     EpiSetDword(Diag,L"GpuGmuFaultStatus",static_cast<ULONG>(STATUS_NOT_FOUND));
     EpiSetDword(Diag,L"GpuGmuDisableStatus",static_cast<ULONG>(STATUS_NOT_FOUND));
@@ -473,6 +475,7 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
     EpiSetValue(Diag,L"GpuSmmuGpuStreams",REG_BINARY,NULL,0);
     GMU_TEST* s=static_cast<GMU_TEST*>(ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(GMU_TEST),EPI_GMU_TAG));
     if (s==NULL) { ExFreePoolWithTag(p,EPI_GMU_TAG); return EPI_GMU_E_NOMEM; }
+    s->AllowWarm=AllowWarm;
     s->W3c.Ops=(W3cFill ? EPI_W3C_OP_FILL : 0UL)|(W3cCopy ? EPI_W3C_OP_COPY : 0UL) |
                (Endpoints ? EPI_W3C_ENDPOINTS : 0UL);
     s->W3c.HandoffAfter=HandoffAfter;
@@ -495,7 +498,7 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
     }
     ULONG result=EPI_GMU_OK, configured=0, rsccConfigured=0;
     NTSTATUS st=STATUS_SUCCESS;
-    BOOLEAN smmuAttempted=FALSE, released=FALSE, rsccSaved=FALSE, rpmhStopIssued=FALSE;
+    BOOLEAN smmuAttempted=FALSE, released=FALSE, rsccSaved=FALSE, rpmhStopIssued=FALSE, needRsccWake=FALSE;
     const ULONGLONG bases[]={EPI_GMU_PAGE_C_PHYS,EPI_GMU_PAGE_A_PHYS,EPI_GMU_PAGE_B_PHYS,
                              EPI_GMU_ITCM_PHYS_,EPI_GMU_DTCM_PHYS_,EPI_GMU_RSCC_PHYS};
     if (!GmuPlan(s,Fw,FwLen)) { result=EPI_GMU_E_FW; goto cleanup; }
@@ -572,13 +575,22 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
     st=GmuStep(Params,0x680);
     if (!NT_SUCCESS(st)) { result=EPI_GMU_E_RSCC; goto cleanup; }
     {
-        // Cold-start probes only: do not assume CX collapse erased RSCC sleep state, and do not wake it here.
         const ULONG entry[]={READ_REGISTER_ULONG(static_cast<volatile ULONG*>(s->Maps[5])+0x004),
                              READ_REGISTER_ULONG(static_cast<volatile ULONG*>(s->Maps[5])+0x101),
                              READ_REGISTER_ULONG(GmuReg(s,0x23B07)),READ_REGISTER_ULONG(GmuReg(s,0x23B08))};
         EpiSetValue(Diag,L"GpuGmuRsccEntry",REG_BINARY,entry,sizeof(entry));
         if ((entry[0]&(1UL<<16)) || entry[1]!=0 || entry[2]!=0 || entry[3]!=0)
-        { st=STATUS_INVALID_DEVICE_STATE; result=EPI_GMU_E_PRECOND; goto cleanup; }
+        {
+            // W-7a: an earlier GmuGxRpmhStop in the same boot leaves RSCC in PDC sleep
+            // (STATUS0 bit16=1, SEQ_BUSY=0 or 1, REQ=0, ACK=0 or bit0).
+            // Defer a6xx_rpmh_start until after p->rscc (microcode + PDC_ENABLE) and p->setup (RPMH_CTRL=0xF11).
+            if (AllowWarm && (entry[0]&(1UL<<16))!=0 && entry[1]<=1 && entry[2]==0 && (entry[3]&~1UL)==0)
+            {
+                needRsccWake=TRUE;
+            }
+            else
+            { st=STATUS_INVALID_DEVICE_STATE; result=EPI_GMU_E_PRECOND; goto cleanup; }
+        }
     }
     for (ULONG i=0;i<RTL_NUMBER_OF(p->rscc);++i)
     { p->rscc[i].Original=READ_REGISTER_ULONG(static_cast<volatile ULONG*>(s->Maps[5])+p->rscc[i].Dword); }
@@ -591,7 +603,8 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
             rsccConfigured=i+1;
             WRITE_REGISTER_ULONG(static_cast<volatile ULONG*>(s->Maps[5])+p->rscc[i].Dword,p->rscc[i].Value);
             p->rscc[i].Readback=READ_REGISTER_ULONG(static_cast<volatile ULONG*>(s->Maps[5])+p->rscc[i].Dword);
-            if (p->rscc[i].Readback!=p->rscc[i].Value) { st=STATUS_IO_DEVICE_ERROR; }
+            const ULONG cmpMask=p->rscc[i].Dword==0x004 ? 0x01000000UL : 0xFFFFFFFFUL;
+            if ((p->rscc[i].Readback&cmpMask)!=(p->rscc[i].Value&cmpMask)) { st=STATUS_IO_DEVICE_ERROR; }
         }
         if (!NT_SUCCESS(st))
         { EpiSetDword(Diag,L"GpuGmuRsccBadIndex",i); result=EPI_GMU_E_RSCC; goto cleanup; }
@@ -620,6 +633,11 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
         }
     }
     EpiSetValue(Diag,L"GpuGmuSetup",REG_BINARY,p->setup,sizeof(p->setup));
+    if (needRsccWake)
+    {
+        st=GmuGxRpmhStart(s,Params,Diag);
+        if (!NT_SUCCESS(st)) { result=EPI_GMU_E_RSCC; goto cleanup; }
+    }
     if (!GmuCopy(s,Params,Fw,FwLen))
     {
         EpiSetDword(Diag,L"GpuGmuBadIndex",0xFF);

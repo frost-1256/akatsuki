@@ -13,8 +13,36 @@ static PVOID volatile ZapOwner=NULL;
 static PVOID ZapRetainedMetadata=NULL;
 #ifdef EPI_GMU_HOST_TEST
 static BOOLEAN ZapBootClaim=FALSE;
+static BOOLEAN ZapBootAuthenticated=FALSE;
 #endif
 // EpiDiag is volatile. Its child survives driver reload, but disappears at the next full boot.
+static BOOLEAN ZapIsBootAuthenticated(HANDLE Diag)
+{
+#ifdef EPI_GMU_HOST_TEST
+    (void)Diag;
+    return ZapBootAuthenticated;
+#else
+    UNICODE_STRING name; RtlInitUnicodeString(&name,L"ZapOnce"); OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa,&name,OBJ_CASE_INSENSITIVE|OBJ_KERNEL_HANDLE,Diag,NULL);
+    HANDLE h=NULL;
+    if (!NT_SUCCESS(ZwOpenKey(&h,KEY_READ,&oa))) { return FALSE; }
+    const BOOLEAN ok=EpiQueryDword(h,L"ZapAuthenticated",0)!=0 ? TRUE : FALSE;
+    ZwClose(h);
+    return ok;
+#endif
+}
+static NTSTATUS ZapMarkBootAuthenticated(HANDLE Claim)
+{
+#ifdef EPI_GMU_HOST_TEST
+    (void)Claim;
+    ZapBootAuthenticated=TRUE;
+    return STATUS_SUCCESS;
+#else
+    if (Claim==NULL) { return STATUS_INVALID_HANDLE; }
+    NTSTATUS st=EpiSetDword(Claim,L"ZapAuthenticated",1);
+    return NT_SUCCESS(st) ? ZwFlushKey(Claim) : st;
+#endif
+}
 static NTSTATUS ZapClaimBoot(HANDLE Diag,HANDLE* Claim)
 {
 #ifdef EPI_GMU_HOST_TEST
@@ -204,7 +232,7 @@ static NTSTATUS ZapCall(HANDLE Diag,EPI_ZAP_TRACE* T,EPI_ZAP_CHECKPOINT Checkpoi
     }
 }
 NTSTATUS EpiZapLoad(HANDLE Params,HANDLE Diag,const UCHAR* Image,ULONG Length,EPI_ZAP_TRACE* T,
-                    EPI_ZAP_CHECKPOINT Checkpoint,PVOID Context)
+                    EPI_ZAP_CHECKPOINT Checkpoint,PVOID Context,BOOLEAN AllowWarmReuse)
 {
     PAGED_CODE(); (void)Params;
     if (T==NULL || Checkpoint==NULL) { return STATUS_INVALID_PARAMETER; }
@@ -221,6 +249,17 @@ NTSTATUS EpiZapLoad(HANDLE Params,HANDLE Diag,const UCHAR* Image,ULONG Length,EP
         T->Header[i]=(i<2 || i>=7) ? static_cast<ULONG>(Image[o])|(static_cast<ULONG>(Image[o+1])<<8) : ZapWord(Image+o);
     }
     RtlCopyMemory(T->Phdr,Image+52,sizeof(T->Phdr));
+    // W-7a: once TZ authenticated a660_zap.elf in this boot, it stays resident in secure RAM until cold reboot.
+    // Reuse without repeating PAS SMCs; caller still executes CP_SET_SECURE_MODE(0) to prove ZAP is alive.
+    if (AllowWarmReuse && ZapIsBootAuthenticated(Diag))
+    {
+        T->InitSucceeded=1; T->Consumed=1; T->Status=STATUS_SUCCESS;
+        NTSTATUS st=ZapPoint(Diag,T,Checkpoint,Context,EPI_ZAP_STEP_WARM_REUSED);
+        T->Status=st;
+        const NTSTATUS saved=ZapPersist(Diag,T);
+        if (NT_SUCCESS(st) && !NT_SUCCESS(saved)) { T->Status=saved; }
+        return T->Status;
+    }
     if (InterlockedCompareExchangePointer(&ZapOwner,reinterpret_cast<PVOID>(1),NULL)!=NULL)
     { T->Consumed=1; T->Status=STATUS_DEVICE_BUSY; ZapPersist(Diag,T); return T->Status; }
     PVOID metadata=NULL, target=NULL; HANDLE claim=NULL;
@@ -288,6 +327,7 @@ NTSTATUS EpiZapLoad(HANDLE Params,HANDLE Diag,const UCHAR* Image,ULONG Length,EP
         if (NT_SUCCESS(st)) { st=ZapPoint(Diag,T,Checkpoint,Context,0x1404); }
     }
     if (NT_SUCCESS(st)) { st=ZapCall(Diag,T,Checkpoint,Context,3,5,1,0,0,0); }
+    if (NT_SUCCESS(st)) { (void)ZapMarkBootAuthenticated(claim); }
     // A positive monitor status may leave a session referring to metadata. Quarantine rather than free it.
     for (ULONG i=0;i<4;++i) if (T->Call[i].Calls!=0xFFFFFFFF && T->Call[i].Calls!=0 && T->Call[i].Completed==0)
     {

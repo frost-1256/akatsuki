@@ -53,6 +53,12 @@ VOID EpiGpuProbe(_In_ const EPI_HW_RESOURCES* pRes, _In_ PDEVICE_OBJECT Pdo);
 // NOT_FOUND = not requested; otherwise require success before starting WDDM.
 NTSTATUS EpiGpuWddmProbe(const EPI_HW_RESOURCES* Res,PDEVICE_OBJECT Pdo,const ULONG* Display,
                          ULONGLONG VidMemPa=0,SIZE_T VidMemSize=0);
+// W-7a: warm-restart the WDDM GPU session after a quiesced stop (TDR / Escape), using the parameters
+// captured by the last successful EpiGpuWddmProbe. Call EpiGpuWddmClearRestart in StopDevice first.
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS EpiGpuWddmWarmRestart(VOID);
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID EpiGpuWddmClearRestart(VOID);
 
 // GPU P-1 (epi_gpu.cxx): stop the worker session that keeps the GPU running after StartDevice and wait up to 5 s
 // for it to tear the GPU down. Cause: 1 StopDevice/unload, 2 non-D0 power state. No-op without a session.
