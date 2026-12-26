@@ -2,7 +2,10 @@
 // W-3d / W-7a. Reset, restart and live warm-restart DDIs run at PASSIVE_LEVEL. Never wait under QueueLock.
 // W-7a: when the GPU stops cleanly and is not quarantined, restart attempts a warm GMU/RSCC restart
 // (reusing TZ-authenticated ZAP). On warm failure the adapter resumes cleanly on CPU/WARP.
-enum { EpiRunning=0, EpiStopping, EpiAwaitRestart, EpiResetFailed, EpiRestarting };
+#ifndef EPI_RESET_STATES_DEFINED
+#define EPI_RESET_STATES_DEFINED
+enum { EpiRunning=0, EpiStopping, EpiAwaitRestart, EpiResetFailed, EpiRestarting, EpiSuspended };
+#endif
 
 #ifndef EPI_W3_RESET_AFTER_STOP
 #define EPI_W3_RESET_AFTER_STOP() EpiW3ForgetAfterStop()
@@ -184,6 +187,86 @@ static NTSTATUS EpiWarmRestartLiveGpu(EPI_WDDM* W, NTSTATUS* OutWarmStatus)
     }
 
     EPI_W3_RESET_AFTER_STOP();
+    const NTSTATUS warm = EPI_GPU_WARM_RESTART(W);
+    if (OutWarmStatus != NULL) { *OutWarmStatus = warm; }
+    if (NT_SUCCESS(warm))
+    {
+        EPI_CLEAR_GPU_DISABLED(W);
+    }
+    else if (!EpiGpuSessionQuiesced())
+    {
+        InterlockedExchange(&W->ResetState, EpiResetFailed);
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    KeAcquireSpinLock(&W->QueueLock, &irql);
+    InterlockedExchange(&W->ResetState, EpiRunning);
+    KeReleaseSpinLock(&W->QueueLock, irql);
+    KeSetEvent(&W->WorkEvent, 0, FALSE);
+    return STATUS_SUCCESS;
+}
+
+// W-7b-1: Graceful adapter D3 suspend. Pauses the WDDM worker, stops the GPU session (cause 2 = D3),
+// drains any in-flight W-3 fences on CPU, resets the W-3 sequence window, and parks the worker in EpiSuspended.
+static NTSTATUS EpiSuspendLiveGpu(EPI_WDDM* W)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&W->QueueLock, &irql);
+    if (W->ResetState == EpiSuspended)
+    {
+        KeReleaseSpinLock(&W->QueueLock, irql);
+        return STATUS_SUCCESS;
+    }
+    if (W->ResetState != EpiRunning)
+    {
+        KeReleaseSpinLock(&W->QueueLock, irql);
+        return STATUS_DEVICE_BUSY;
+    }
+    InterlockedExchange(&W->ResetState, EpiStopping);
+    KeReleaseSpinLock(&W->QueueLock, irql);
+
+    EpiGpuSessionRequestStop(2);
+    LARGE_INTEGER limit; limit.QuadPart = -5000LL * 10000;
+    const NTSTATUS wait = KeWaitForSingleObject(&W->WorkerIdle, Executive, KernelMode, FALSE, &limit);
+    if (wait != STATUS_SUCCESS)
+    {
+        InterlockedExchange(&W->ResetState, EpiResetFailed);
+        return STATUS_IO_TIMEOUT;
+    }
+
+    EpiGpuSessionStop(2);
+    if (!EpiGpuSessionQuiesced())
+    {
+        InterlockedExchange(&W->ResetState, EpiResetFailed);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    EPI_W3_DRAIN(W);
+    if (EpiW3InFlight())
+    {
+        InterlockedExchange(&W->ResetState, EpiResetFailed);
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    EPI_W3_RESET_AFTER_STOP();
+    InterlockedExchange(&W->ResetState, EpiSuspended);
+    return STATUS_SUCCESS;
+}
+
+// W-7b-1: Adapter D3->D0 resume. Warm-restarts the GPU offscreen via W-7a (reusing TZ ZAP), clears
+// GPU disabled flags on success, or falls back cleanly to CPU/WARP if warm restart fails while quiesced.
+static NTSTATUS EpiResumeLiveGpu(EPI_WDDM* W, NTSTATUS* OutWarmStatus)
+{
+    if (OutWarmStatus != NULL) { *OutWarmStatus = STATUS_NOT_FOUND; }
+    KIRQL irql;
+    KeAcquireSpinLock(&W->QueueLock, &irql);
+    if (W->ResetState != EpiSuspended)
+    {
+        KeReleaseSpinLock(&W->QueueLock, irql);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    InterlockedExchange(&W->ResetState, EpiRestarting);
+    KeReleaseSpinLock(&W->QueueLock, irql);
+
     const NTSTATUS warm = EPI_GPU_WARM_RESTART(W);
     if (OutWarmStatus != NULL) { *OutWarmStatus = warm; }
     if (NT_SUCCESS(warm))

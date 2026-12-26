@@ -210,21 +210,25 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
         HANDLE hDiag = NULL;
         ULONG mode = 0;
         ULONG level = 0;
+        ULONG panelPwr = 1;
         if (NT_SUCCESS(EpiOpenDiag(m_DeviceInfo.PhysicalDeviceObject, &hParams, &hDiag)))
         {
             mode = EpiQueryDword(hParams, L"EpiBrightness", 0);
             level = EpiQueryDword(hParams, L"EpiBrightTest", 0);
+            panelPwr = EpiQueryDword(hParams, L"EpiPanelPower", 1);
             if (mode == 2) { EpiSetDword(hParams, L"EpiBrightness", 0); }
             if (level != 0) { EpiSetDword(hParams, L"EpiBrightTest", 0); }
             if (mode == 2 || level != 0) { ZwFlushKey(hParams); }
             ZwClose(hDiag);
             ZwClose(hParams);
         }
-        if (mode == 1 || mode == 2 || (level != 0 && level <= EPI_BL_MAX_LEVEL))
+        if (mode == 1 || mode == 2 || panelPwr != 0 || (level != 0 && level <= EPI_BL_MAX_LEVEL))
         {
             NTSTATUS dst = EpiDsiStart(&m_Dsi, &m_EpiRes);
             m_Dsi.Enabled = (m_Dsi.Ready && (mode == 1 || mode == 2)) ? TRUE : FALSE;
-            EpiTrace(L"DsiStart st%X ready%u bl%u", (ULONG)dst, (ULONG)m_Dsi.Ready, (ULONG)m_Dsi.Enabled);
+            m_Dsi.PanelPowerEnabled = (m_Dsi.Ready && panelPwr != 0) ? TRUE : FALSE;
+            EpiTrace(L"DsiStart st%X ready%u bl%u pp%u", (ULONG)dst, (ULONG)m_Dsi.Ready,
+                     (ULONG)m_Dsi.Enabled, (ULONG)m_Dsi.PanelPowerEnabled);
             if (m_Dsi.Ready && level != 0 && level <= EPI_BL_MAX_LEVEL)
             {
                 NTSTATUS bst = EpiDsiSendBrightness(&m_Dsi, level);
@@ -343,6 +347,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetPowerState(_In_  ULONG              HardwareUi
 
     if (HardwareUid == DISPLAY_ADAPTER_HW_ID)
     {
+        const DEVICE_POWER_STATE prev = m_AdapterPowerState;
         if (DevicePowerState != PowerDeviceD0) { EpiGpuSessionStop(2); } // P-1: no GPU session across D3
         if (DevicePowerState != PowerDeviceD0) { EpiVsyncPowerDown(&m_Vsync); }   // section 9.21.94
         if (DevicePowerState == PowerDeviceD0)
@@ -360,14 +365,21 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetPowerState(_In_  ULONG              HardwareUi
 
         // Store new adapter power state
         m_AdapterPowerState = DevicePowerState;
-
-        // There is nothing to do to specifically power up/down the display adapter
+        EpiTrace(L"PwrAdp D%u->D%u act%u", (ULONG)prev - 1, (ULONG)DevicePowerState - 1, (ULONG)ActionType);
         return STATUS_SUCCESS;
     }
     else
     {
-        // TODO: This is where the specified monitor should be powered up/down
-        NOTHING;
+        const DEVICE_POWER_STATE prev = m_MonitorPowerState;
+        m_MonitorPowerState = DevicePowerState;
+        NTSTATUS pst = STATUS_SUCCESS;
+        if (m_Dsi.PanelPowerEnabled)
+        {
+            pst = EpiDsiSetPanelPower(&m_Dsi, DevicePowerState == PowerDeviceD0);
+        }
+        EpiTrace(L"PwrMon u%u D%u->D%u st%X ctrl%X off%u on%u",
+                 HardwareUid, (ULONG)prev - 1, (ULONG)DevicePowerState - 1, (ULONG)pst,
+                 m_Dsi.LastCtrlOnWake, m_Dsi.PowerOffs, m_Dsi.PowerOns);
         return STATUS_SUCCESS;
     }
 }

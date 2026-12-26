@@ -31,10 +31,10 @@ static void KeAcquireSpinLock(int*,int* i){assert(!locked);locked=true;*i=2;}
 static void KeReleaseSpinLock(int*,int i){assert(locked && i==2);locked=false;}
 static void InterlockedExchange(LONG* v,LONG x){*v=x;}
 static void KeSetEvent(int* v,int,int){++*v;}
-static void EpiGpuSessionRequestStop(int cause){assert(!locked && cause==4);requested=true;}
+static void EpiGpuSessionRequestStop(int cause){assert(!locked && (cause==2 || cause==4));requested=true;}
 static void EpiW3bCancel(){assert(!locked && requested);++canceled;}
 static bool EpiW3InFlight(){return late;}
-static void EpiGpuSessionStop(int cause){assert(!locked && cause==4 && requested && idle);stuck=kept;}
+static void EpiGpuSessionStop(int cause){assert(!locked && (cause==2 || cause==4) && requested && idle);stuck=kept;}
 static bool EpiGpuSessionQuiesced(){return !stuck;}
 static void TestW3ResetAfterStop(){assert(!locked && requested && idle && !stuck && !late); ++w3ResetCalls;}
 static void TestW3Drain(EPI_WDDM*){assert(!locked && requested && idle && !stuck); ++w3DrainCalls;}
@@ -220,5 +220,36 @@ int main()
         assert(w.ResetState==EpiResetFailed && w.WorkEvent==0 && clearDisabledCalls==0);
         warmRestartSticks=false;
     }
-    puts("W-3d/W-7a reset: 16 engine/adapter, timeout, retained owner, scoped ResetNodeMask, mixed-node, TDR warm recovery and live warm restart cases passed");
+    // W-7b-1: Adapter D3 suspend (EpiSuspendLiveGpu) + D0 warm resume (EpiResumeLiveGpu)
+    {
+        EPI_WDDM w={}; w.PagingStore=1; w.Queue[0]=2; w.Queue[1]=1;
+        w.W2Disabled=w.W3Disabled=w.W3cDisabled=w.W4aDisabled=w.W5Disabled=1;
+        idle=true; kept=late=false; requested=stuck=false;
+        canceled=w3ResetCalls=w3DrainCalls=warmRestartCalls=clearDisabledCalls=0;
+        warmRestartRc=STATUS_SUCCESS; seenMaskAtWait=-1; seenStateAtWarm=-1; waitTarget=&w;
+        assert(EpiSuspendLiveGpu(&w)==STATUS_SUCCESS);
+        assert(w.ResetState==EpiSuspended && w3DrainCalls==1 && w3ResetCalls==1 && w.WorkEvent==0);
+        // Double suspend is an idempotent no-op.
+        assert(EpiSuspendLiveGpu(&w)==STATUS_SUCCESS && w.ResetState==EpiSuspended);
+        NTSTATUS warm=STATUS_NOT_FOUND;
+        assert(EpiResumeLiveGpu(&w,&warm)==STATUS_SUCCESS && warm==STATUS_SUCCESS);
+        assert(w.ResetState==EpiRunning && w.WorkEvent==1 && warmRestartCalls==1 && clearDisabledCalls==1);
+        assert(w.W2Disabled==0 && w.W5Disabled==0);
+
+        // Resume when warm restart fails (but GPU stays quiesced) falls back cleanly to CPU/WARP.
+        w.W5Disabled=1; w.WorkEvent=0; requested=stuck=false;
+        w3DrainCalls=w3ResetCalls=warmRestartCalls=clearDisabledCalls=0;
+        warmRestartRc=STATUS_DEVICE_NOT_READY;
+        assert(EpiSuspendLiveGpu(&w)==STATUS_SUCCESS && w.ResetState==EpiSuspended);
+        assert(EpiResumeLiveGpu(&w,&warm)==STATUS_SUCCESS && warm==STATUS_DEVICE_NOT_READY);
+        assert(w.ResetState==EpiRunning && w.WorkEvent==1 && clearDisabledCalls==0 && w.W5Disabled==1);
+
+        // Resume fails closed if warm restart leaves GPU unquiesced.
+        w.WorkEvent=0; requested=stuck=false; warmRestartSticks=true;
+        assert(EpiSuspendLiveGpu(&w)==STATUS_SUCCESS && w.ResetState==EpiSuspended);
+        assert(EpiResumeLiveGpu(&w,&warm)==STATUS_DEVICE_NOT_READY);
+        assert(w.ResetState==EpiResetFailed && w.WorkEvent==0);
+        warmRestartSticks=false;
+    }
+    puts("W-3d/W-7a/W-7b reset: all engine/adapter, timeout, retained owner, scoped ResetNodeMask, mixed-node, TDR warm recovery, live warm restart and D3 suspend/resume cases passed");
 }

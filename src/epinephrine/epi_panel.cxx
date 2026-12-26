@@ -188,6 +188,12 @@ VOID BASIC_DISPLAY_DRIVER::EpiTrace(_In_z_ _Printf_format_string_ PCWSTR Format,
     EpiSetDword(hDiag, L"BrightLevel", m_Dsi.Level);
     EpiSetDword(hDiag, L"BrightSends", m_Dsi.Sends);
     EpiSetDword(hDiag, L"BrightFails", m_Dsi.Fails);
+    EpiSetDword(hDiag, L"PanelPowerEnabled", (ULONG)m_Dsi.PanelPowerEnabled);
+    EpiSetDword(hDiag, L"PanelOff", (ULONG)m_Dsi.PanelOff);
+    EpiSetDword(hDiag, L"PanelPowerOffs", m_Dsi.PowerOffs);
+    EpiSetDword(hDiag, L"PanelPowerOns", m_Dsi.PowerOns);
+    EpiSetDword(hDiag, L"PanelPowerFails", m_Dsi.PowerFails);
+    EpiSetDword(hDiag, L"DsiCtrlOnWake", m_Dsi.LastCtrlOnWake);
     EpiSetDword(hDiag, L"TraceTimeMs", (ULONG)(KeQueryInterruptTime() / 10000));
     ZwClose(hDiag);
     ZwClose(hParams);

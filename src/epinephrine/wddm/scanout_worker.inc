@@ -260,6 +260,7 @@ static VOID EpiWddmWatch(_In_ PVOID Context)
         delay.QuadPart = -10000000LL;   // 1 s
         KeDelayExecutionThread(KernelMode, FALSE, &delay);
         if (W->Exit || W->WatchExit) { break; }
+        if (InterlockedCompareExchange(&W->ResetState, 0, 0) == EpiSuspended) { continue; }
         W->T.WatchWrites++;
         EpiWddmProbeFrame(W, thumb, EPI_FRAME_THUMB_MAX);
         EpiWddmWriteTrace(W);

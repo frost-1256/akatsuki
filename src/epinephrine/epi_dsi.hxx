@@ -18,10 +18,16 @@ typedef struct _EPI_DSI
     FAST_MUTEX      Lock;
     BOOLEAN         Ready;             // controller in the expected state and no DMA timeout so far
     BOOLEAN         Enabled;           // brightness interface offered this start (Device Parameters\EpiBrightness)
+    BOOLEAN         PanelPowerEnabled; // W-7b-1: DCS DISPLAY_OFF/SLEEP_IN on Monitor D3 (Device Parameters\EpiPanelPower, default 1)
+    BOOLEAN         PanelOff;          // TRUE while panel is in DISPLAY_OFF / SLEEP_IN
     UCHAR           Percent;           // last value set through the interface
-    ULONG           Level;             // last level sent
+    ULONG           Level;             // last level sent (or cached while PanelOff)
     ULONG           Sends;
     ULONG           Fails;
+    ULONG           PowerOffs;
+    ULONG           PowerOns;
+    ULONG           PowerFails;
+    ULONG           LastCtrlOnWake;    // DSI_CTRL snapshot on Monitor/Adapter D0 wake
     ULONG           LastIdleUs;
     ULONG           LastDoneUs;
     NTSTATUS        LastStatus;
@@ -30,8 +36,12 @@ typedef struct _EPI_DSI
 // StartDevice: maps DSI0 and allocates the DMA page; checks the controller state (Ready). StopDevice: EpiDsiStop.
 _IRQL_requires_(PASSIVE_LEVEL) NTSTATUS EpiDsiStart(_Out_ EPI_DSI* pDsi, _In_ const EPI_HW_RESOURCES* pRes);
 _IRQL_requires_(PASSIVE_LEVEL) VOID EpiDsiStop(_Inout_ EPI_DSI* pDsi);
-// Sends one brightness command (serialized). After a DMA timeout Ready drops and nothing more is sent this start.
+// Sends one brightness command (serialized). Cached if PanelOff and replayed on wake.
 _IRQL_requires_(PASSIVE_LEVEL) NTSTATUS EpiDsiSendBrightness(_Inout_ EPI_DSI* pDsi, ULONG Level);
+// W-7b-1: Visionox RM692E5 panel power control via DSI0 DCS short writes (0x28/0x10 off, 0x11/0x51/0x29 on).
+_IRQL_requires_(PASSIVE_LEVEL) NTSTATUS EpiDsiSetPanelPower(_Inout_ EPI_DSI* pDsi, BOOLEAN On);
+// Diagnostic snapshot of DSI_CTRL (0 if unmapped).
+_IRQL_requires_(PASSIVE_LEVEL) ULONG EpiDsiReadCtrl(_In_ const EPI_DSI* pDsi);
 // 0..100 % -> EPI_BL_MIN_LEVEL..EPI_BL_MAX_LEVEL
 ULONG EpiDsiPercentToLevel(UCHAR Percent);
 

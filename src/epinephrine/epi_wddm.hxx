@@ -294,4 +294,9 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW,
                       _In_opt_ const EPI_HW_RESOURCES* Res = NULL, BOOLEAN W4bFlip = FALSE);
 // StopDevice: stops the worker, writes the last WddmTrace, frees everything. Idempotent.
 _IRQL_requires_(PASSIVE_LEVEL)
+#ifndef EPI_RESET_STATES_DEFINED
+#define EPI_RESET_STATES_DEFINED
+enum { EpiRunning=0, EpiStopping, EpiAwaitRestart, EpiResetFailed, EpiRestarting, EpiSuspended };
+#endif
+
 VOID EpiWddmStop(_Inout_ EPI_WDDM** ppW);

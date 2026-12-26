@@ -146,8 +146,15 @@ static NTSTATUS APIENTRY EpiWddmSetPowerState(
 {
     EPI_WDDM* W = EpiW(const_cast<HANDLE>(pDeviceContext));
     if (W != NULL) { EpiDdi(W, EpiDdiSetPowerState); }
-    if (W != NULL && HardwareUid == DISPLAY_ADAPTER_HW_ID && DevicePowerState != PowerDeviceD0)
+    const BOOLEAN adapterCall = (W != NULL && HardwareUid == DISPLAY_ADAPTER_HW_ID) ? TRUE : FALSE;
+    const BOOLEAN wasSuspended = (adapterCall && DevicePowerState == PowerDeviceD0 &&
+                                  InterlockedCompareExchange(&W->ResetState, 0, 0) == EpiSuspended) ? TRUE : FALSE;
+
+    if (adapterCall && DevicePowerState != PowerDeviceD0)
     {
+        // W-7b-1: pause WDDM worker, drain W-3, stop GPU session cleanly before restoring boot FB.
+        (void)EpiSuspendLiveGpu(W);
+
         // Restore MDP VIG0 back to 0xE1000000 before D3/shutdown/restart (StopDevice is not always called on reboot).
         KeWaitForSingleObject(&W->ScanLock, Executive, KernelMode, FALSE, NULL);
         PUCHAR fbVa = NULL;
@@ -161,10 +168,43 @@ static NTSTATUS APIENTRY EpiWddmSetPowerState(
         EpiW4bRestoreBootFb(W, fbVa, 2);
         KeSetEvent(&W->ScanLock, 0, FALSE);
     }
+
     const NTSTATUS st = BddDdiSetPowerState(pDeviceContext, HardwareUid, DevicePowerState, ActionType);
     if (W != NULL && !NT_SUCCESS(st)) { EpiFail(W, EpiDdiSetPowerState, st); }
-    if (W != NULL && NT_SUCCESS(st) && HardwareUid == DISPLAY_ADAPTER_HW_ID && DevicePowerState == PowerDeviceD0)
+
+    if (adapterCall && NT_SUCCESS(st) && DevicePowerState == PowerDeviceD0)
     {
+        // W-7b-1: verify whether MDSS/DSI survived D3 intact (PEP0 has no DSTATE for GPU0),
+        // re-enable W-4b only if MDP VIG0 preconditions still hold, and warm-restart the GPU.
+        ULONG w4bPre = 0xFFFFFFFFUL;
+        if (W->W4b.Active && W->W4b.Vig0 != NULL && W->W4b.Ctl0 != NULL && W->W4b.Intf1 != NULL)
+        {
+            KeWaitForSingleObject(&W->ScanLock, Executive, KernelMode, FALSE, NULL);
+            w4bPre = EpiW4bCheckHwPrecond(W->W4b.Vig0, W->W4b.Ctl0, W->W4b.Intf1, W->W4b.BootFbPa);
+            W->W4b.Disabled = (w4bPre == 0) ? FALSE : TRUE;
+            KeSetEvent(&W->ScanLock, 0, FALSE);
+        }
+        const ULONG dsiCtrl = (W->Bdd != NULL) ? EpiDsiReadCtrl(W->Bdd->EpiDsiMut()) : 0;
+        NTSTATUS resSt = STATUS_SUCCESS;
+        NTSTATUS warmSt = STATUS_NOT_FOUND;
+        if (wasSuspended)
+        {
+            resSt = EpiResumeLiveGpu(W, &warmSt);
+        }
+        HANDLE hParams = NULL, hDiag = NULL;
+        if (NT_SUCCESS(EpiOpenDiag(W->Pdo, &hParams, &hDiag)))
+        {
+            EpiSetDword(hDiag, L"D3WakeW4bPrecond", w4bPre);
+            EpiSetDword(hDiag, L"D3WakeDsiCtrl", dsiCtrl);
+            if (wasSuspended)
+            {
+                EpiSetDword(hDiag, L"D3ResumeStatus", static_cast<ULONG>(resSt));
+                EpiSetDword(hDiag, L"D3ResumeWarmStatus", static_cast<ULONG>(warmSt));
+            }
+            ZwFlushKey(hDiag);
+            ZwClose(hDiag);
+            ZwClose(hParams);
+        }
         EpiWddmRescan(W);
     }
     return st;

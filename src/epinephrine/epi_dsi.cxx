@@ -106,39 +106,32 @@ VOID EpiDsiStop(_Inout_ EPI_DSI* pDsi)
     ExReleaseFastMutex(&pDsi->Lock);
 }
 
-NTSTATUS EpiDsiSendBrightness(_Inout_ EPI_DSI* pDsi, ULONG Level)
+static VOID EpiDsiDelayMs(ULONG Ms)
 {
     PAGED_CODE();
-    if (Level > EPI_BL_MAX_LEVEL) { Level = EPI_BL_MAX_LEVEL; }
-    NTSTATUS st;
-    volatile ULONG* r = NULL;
-    ExAcquireFastMutex(&pDsi->Lock);
-    if (!pDsi->Ready || pDsi->Regs == NULL || pDsi->Buf == NULL)
-    {
-        st = STATUS_DEVICE_NOT_READY;
-        goto out;
-    }
-    r = pDsi->Regs;
-    if ((Rd(r, DSI_STATUS0) & DSI_STATUS0_DMA_BUSY) != 0)
-    {
-        st = STATUS_DEVICE_BUSY;
-        goto out;
-    }
+    LARGE_INTEGER interval;
+    interval.QuadPart = -10000LL * (LONGLONG)Ms;
+    KeDelayExecutionThread(KernelMode, FALSE, &interval);
+}
 
-    // DCS long write (0x39, VC0), payload {0x51, level[11:8], level[7:0]} (set_display_brightness_large).
-    // MSM format: {wc lo, wc hi, data id, 0x80 last | 0x40 long}, payload, 0xFF padding to 4 bytes.
+// Commits Len bytes already prepared in pDsi->Buf over DSI0 CMD DMA. Caller holds pDsi->Lock.
+static NTSTATUS EpiDsiCommitDmaLocked(_Inout_ EPI_DSI* pDsi, ULONG Len)
+{
+    PAGED_CODE();
+    volatile ULONG* const r = pDsi->Regs;
+    if (!pDsi->Ready || r == NULL || pDsi->Buf == NULL) { return STATUS_DEVICE_NOT_READY; }
+    if ((Rd(r, DSI_CTRL) & (DSI_CTRL_ENABLE | DSI_CTRL_CMD_MODE_EN)) != (DSI_CTRL_ENABLE | DSI_CTRL_CMD_MODE_EN))
     {
-        UCHAR* b = pDsi->Buf;
-        b[0] = 3; b[1] = 0; b[2] = 0x39; b[3] = 0xC0;
-        b[4] = 0x51; b[5] = (UCHAR)(Level >> 8); b[6] = (UCHAR)(Level & 0xFF); b[7] = 0xFF;
-        KeMemoryBarrier();
+        return STATUS_DEVICE_NOT_READY;
     }
+    if ((Rd(r, DSI_STATUS0) & DSI_STATUS0_DMA_BUSY) != 0) { return STATUS_DEVICE_BUSY; }
 
+    KeMemoryBarrier();
     // Clear a stale DMA_DONE (keep the mask bits), let the MDP frame transfer finish, then trigger.
     Wr(r, DSI_INTR_CTRL, (Rd(r, DSI_INTR_CTRL) & DSI_IRQ_MASK_BITS) | DSI_IRQ_CMD_DMA_DONE);
     pDsi->LastIdleUs = WaitBits(r, DSI_STATUS0, DSI_STATUS0_MDP_BUSY, 0, 40000);
     Wr(r, DSI_DMA_BASE, pDsi->BufPa);
-    Wr(r, DSI_DMA_LEN, 8);
+    Wr(r, DSI_DMA_LEN, Len);
     KeMemoryBarrier();
     Wr(r, DSI_TRIG_DMA, 1);
     KeMemoryBarrier();
@@ -146,18 +139,119 @@ NTSTATUS EpiDsiSendBrightness(_Inout_ EPI_DSI* pDsi, ULONG Level)
     if (pDsi->LastDoneUs != MAXULONG)
     {
         Wr(r, DSI_INTR_CTRL, (Rd(r, DSI_INTR_CTRL) & DSI_IRQ_MASK_BITS) | DSI_IRQ_CMD_DMA_DONE);
+        return STATUS_SUCCESS;
+    }
+    pDsi->Ready = FALSE;
+    return STATUS_IO_TIMEOUT;
+}
+
+// DCS short write, 0 parameters (DT=0x05, VC0, flags=0x80 last short packet). Caller holds pDsi->Lock.
+static NTSTATUS EpiDsiSendDcsShortLocked(_Inout_ EPI_DSI* pDsi, UCHAR Cmd)
+{
+    PAGED_CODE();
+    if (!pDsi->Ready || pDsi->Regs == NULL || pDsi->Buf == NULL) { return STATUS_DEVICE_NOT_READY; }
+    UCHAR* b = pDsi->Buf;
+    b[0] = Cmd;
+    b[1] = 0x00;
+    b[2] = 0x05;
+    b[3] = 0x80;
+    return EpiDsiCommitDmaLocked(pDsi, 4);
+}
+
+// DCS long write (0x39, VC0), payload {0x51, level[11:8], level[7:0]}. Caller holds pDsi->Lock.
+static NTSTATUS EpiDsiSendBrightnessLocked(_Inout_ EPI_DSI* pDsi, ULONG Level)
+{
+    PAGED_CODE();
+    if (!pDsi->Ready || pDsi->Regs == NULL || pDsi->Buf == NULL) { return STATUS_DEVICE_NOT_READY; }
+    UCHAR* b = pDsi->Buf;
+    b[0] = 3; b[1] = 0; b[2] = 0x39; b[3] = 0xC0;
+    b[4] = 0x51; b[5] = (UCHAR)(Level >> 8); b[6] = (UCHAR)(Level & 0xFF); b[7] = 0xFF;
+    const NTSTATUS st = EpiDsiCommitDmaLocked(pDsi, 8);
+    if (NT_SUCCESS(st))
+    {
         pDsi->Level = Level;
         pDsi->Sends++;
-        st = STATUS_SUCCESS;
     }
-    else
+    return st;
+}
+
+NTSTATUS EpiDsiSendBrightness(_Inout_ EPI_DSI* pDsi, ULONG Level)
+{
+    PAGED_CODE();
+    if (Level > EPI_BL_MAX_LEVEL) { Level = EPI_BL_MAX_LEVEL; }
+    NTSTATUS st;
+    ExAcquireFastMutex(&pDsi->Lock);
+    pDsi->Level = Level;
+    if (pDsi->PanelOff)
     {
-        pDsi->Ready = FALSE;
-        st = STATUS_IO_TIMEOUT;
+        // Panel is sleeping; level is cached and replayed on D0 wake before DISPLAY_ON.
+        st = STATUS_SUCCESS;
+        goto out;
     }
+    st = EpiDsiSendBrightnessLocked(pDsi, Level);
 
 out:
     if (!NT_SUCCESS(st)) { pDsi->Fails++; }
+    pDsi->LastStatus = st;
+    ExReleaseFastMutex(&pDsi->Lock);
+    return st;
+}
+
+ULONG EpiDsiReadCtrl(_In_ const EPI_DSI* pDsi)
+{
+    PAGED_CODE();
+    if (pDsi == NULL || pDsi->Regs == NULL) { return 0; }
+    return Rd(pDsi->Regs, DSI_CTRL);
+}
+
+NTSTATUS EpiDsiSetPanelPower(_Inout_ EPI_DSI* pDsi, BOOLEAN On)
+{
+    PAGED_CODE();
+    NTSTATUS st = STATUS_SUCCESS;
+    ExAcquireFastMutex(&pDsi->Lock);
+    if (pDsi->Regs != NULL && On)
+    {
+        pDsi->LastCtrlOnWake = Rd(pDsi->Regs, DSI_CTRL);
+    }
+    if (!pDsi->PanelPowerEnabled)
+    {
+        goto out;
+    }
+    if (!pDsi->Ready || pDsi->Regs == NULL || pDsi->Buf == NULL)
+    {
+        st = STATUS_DEVICE_NOT_READY;
+        goto out;
+    }
+    if (!On)
+    {
+        if (pDsi->PanelOff) { goto out; }
+        // RM692E5 DSITermSequence: DCS 0x28 DISPLAY_OFF -> 20 ms -> DCS 0x10 SLEEP_IN -> 120 ms.
+        st = EpiDsiSendDcsShortLocked(pDsi, 0x28);
+        if (!NT_SUCCESS(st)) { goto out; }
+        EpiDsiDelayMs(20);
+        st = EpiDsiSendDcsShortLocked(pDsi, 0x10);
+        if (!NT_SUCCESS(st)) { goto out; }
+        EpiDsiDelayMs(120);
+        pDsi->PanelOff = TRUE;
+        pDsi->PowerOffs++;
+    }
+    else
+    {
+        if (!pDsi->PanelOff) { goto out; }
+        // RM692E5 wake: DCS 0x11 SLEEP_OUT -> 60 ms (PCFG 0x32=50ms + margin) -> restore brightness -> DCS 0x29 DISPLAY_ON.
+        st = EpiDsiSendDcsShortLocked(pDsi, 0x11);
+        if (!NT_SUCCESS(st)) { goto out; }
+        EpiDsiDelayMs(60);
+        (void)EpiDsiSendBrightnessLocked(pDsi, pDsi->Level);
+        st = EpiDsiSendDcsShortLocked(pDsi, 0x29);
+        if (!NT_SUCCESS(st)) { goto out; }
+        EpiDsiDelayMs(20);
+        pDsi->PanelOff = FALSE;
+        pDsi->PowerOns++;
+    }
+
+out:
+    if (!NT_SUCCESS(st)) { pDsi->PowerFails++; }
     pDsi->LastStatus = st;
     ExReleaseFastMutex(&pDsi->Lock);
     return st;
