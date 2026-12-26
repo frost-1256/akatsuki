@@ -81,10 +81,11 @@ struct EPI_TEST_TRACE { ULONG W3Jobs, W3Good, W3Fallback, W3Disabled, W3SumUs, W
                         EPI_W3_JOB W3Last, W3LastBad;
                         ULONG W3bIrqFences, W3bIsrDup, W3bIsrUnknown, W3bLastIrqFence, W3bInFlightMax, W3bDrainFences,
                               W3bSubmitToIrqSumUs, W3bSubmitToIrqMaxUs; };
+#define EPI_WDDM_NODES 2u
 enum DXGK_INTERRUPT_TYPE { DXGK_INTERRUPT_DMA_COMPLETED = 1, DXGK_INTERRUPT_DMA_PREEMPTED = 2 };
-struct EPI_TEST_NOTIFY { DXGK_INTERRUPT_TYPE InterruptType; struct { UINT SubmissionFenceId; } DmaCompleted;
-                         struct { UINT PreemptionFenceId, LastCompletedFenceId; } DmaPreempted; };
-struct EPI_WDDM { EPI_TEST_TRACE T; volatile LONG LastDoneFence; EPI_TEST_NOTIFY Notify; };
+struct EPI_TEST_NOTIFY { DXGK_INTERRUPT_TYPE InterruptType; struct { UINT SubmissionFenceId, NodeOrdinal; } DmaCompleted;
+                         struct { UINT PreemptionFenceId, LastCompletedFenceId, NodeOrdinal; } DmaPreempted; };
+struct EPI_WDDM { EPI_TEST_TRACE T; volatile LONG LastDoneFence[EPI_WDDM_NODES]; EPI_TEST_NOTIFY Notify; };
 #define RtlZeroMemory(p, n) std::memset((p), 0, (n))
 #include "../../src/epinephrine/wddm/fence_report.inc"
 #define EPI_T(W, f) (*(volatile LONG*)&(W)->T.f)
@@ -99,7 +100,7 @@ static void Notify(EPI_WDDM* W, UINT F)      // like EpiW3bNotifyIsr
 {
     assert(inIsr || inSync);
     if (midRetire) { void (*const f)(void) = midRetire; midRetire = nullptr; f(); }
-    InterlockedExchange(&W->LastDoneFence, (LONG)F);
+    InterlockedExchange(&W->LastDoneFence[0], (LONG)F);
     ++notifies; lastNotifyFence = F; lastNotifyW = W;
 }
 #define EPI_W3_NOTIFY(W, F) Notify((W), (F))
@@ -160,7 +161,7 @@ static UINT sampled = 0;
 static void HookPreempt()
 {
     const ULONG s = syncCalls; EpiW3Drain(W); CHECK(syncCalls == s);   // the window already looks empty
-    sampled = (UINT)W->LastDoneFence;
+    sampled = (UINT)W->LastDoneFence[0];
     EpiFencePrepare(W, DXGK_INTERRUPT_DMA_PREEMPTED, 7);
 }
 static void HookCpuFence() { EpiW3Drain(W); EpiFencePrepare(W, DXGK_INTERRUPT_DMA_COMPLETED, 162); }
@@ -320,20 +321,26 @@ int main()
 
     // 18. 0x119 (1, N, N + 1): preemption while the ISR retires fence N + 1. The report must name N + 1.
     Reset(); EpiW3Open();
-    CHECK(Submit(160) && Submit(161) && Isr(1) && W->LastDoneFence == 160);
+    CHECK(Submit(160) && Submit(161) && Isr(1) && W->LastDoneFence[0] == 160);
     midRetire = HookPreempt;
     CHECK(Isr(2) && notifies == 2 && lastNotifyFence == 161);
     CHECK(sampled == 160 && Sync(W, Finalize, nullptr) == STATUS_SUCCESS);   // sampled: what v173 reported
     CHECK(W->Notify.InterruptType == DXGK_INTERRUPT_DMA_PREEMPTED && W->Notify.DmaPreempted.PreemptionFenceId == 7);
-    CHECK(W->Notify.DmaPreempted.LastCompletedFenceId == 161 && W->LastDoneFence == 161);
+    CHECK(W->Notify.DmaPreempted.NodeOrdinal == 0 && W->Notify.DmaPreempted.LastCompletedFenceId == 161 && W->LastDoneFence[0] == 161);
 
     // 19. The same window with a CPU-engine fence behind it: LastDoneFence must not go back to the ISR's fence.
     Reset(); EpiW3Open();
     CHECK(Submit(161)); midRetire = HookCpuFence;
     CHECK(Isr(1) && lastNotifyFence == 161 && Sync(W, Finalize, nullptr) == STATUS_SUCCESS);
-    CHECK(W->Notify.DmaCompleted.SubmissionFenceId == 162 && W->LastDoneFence == 162);
+    CHECK(W->Notify.DmaCompleted.SubmissionFenceId == 162 && W->LastDoneFence[0] == 162);
     EpiFencePrepare(W, DXGK_INTERRUPT_DMA_PREEMPTED, 8); Sync(W, Finalize, nullptr);
     CHECK(W->Notify.DmaPreempted.LastCompletedFenceId == 162);
+
+    // 20. Secondary node (Node 1) fences are independent from Node 0.
+    EpiFencePrepare(W, DXGK_INTERRUPT_DMA_COMPLETED, 42, 1); Sync(W, Finalize, nullptr);
+    CHECK(W->Notify.DmaCompleted.NodeOrdinal == 1 && W->LastDoneFence[1] == 42 && W->LastDoneFence[0] == 162);
+    EpiFencePrepare(W, DXGK_INTERRUPT_DMA_PREEMPTED, 9, 1); Sync(W, Finalize, nullptr);
+    CHECK(W->Notify.DmaPreempted.NodeOrdinal == 1 && W->Notify.DmaPreempted.LastCompletedFenceId == 42 && W->LastDoneFence[0] == 162);
 
     CHECK(lockDepth == 0 && !inIsr && !inSync);
     std::printf(fails ? "w3_test: %d FAILED\n" : "w3_test: all passed\n", fails);

@@ -6,18 +6,26 @@ NTSTATUS APIENTRY EpiWddmPreemptCommand(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGK
     EPI_WDDM* W = EpiW(hAdapter);
     if (W == NULL) { return STATUS_DEVICE_NOT_READY; }
     EpiDdi(W, EpiDdiPreemptCommand);
-    // DMA buffer boundary: drop what has not started; the worker reports DMA_PREEMPTED after the running buffer.
+    if (p->NodeOrdinal >= EPI_WDDM_NODES) { return STATUS_INVALID_PARAMETER; }
+    // DMA buffer boundary: drop what has not started on this node; the worker reports DMA_PREEMPTED after the running buffer.
     KIRQL irql;
     KeAcquireSpinLock(&W->QueueLock, &irql);
-    if (W->ResetState) { KeReleaseSpinLock(&W->QueueLock, irql); return STATUS_DEVICE_NOT_READY; }
-    while (!IsListEmpty(&W->Queue))
+    if (InterlockedCompareExchange(&W->ResetNodeMask, 0, 0) & (LONG)(1u << p->NodeOrdinal))
+    { KeReleaseSpinLock(&W->QueueLock, irql); return STATUS_DEVICE_NOT_READY; }
+    for (PLIST_ENTRY cur = W->Queue.Flink; cur != &W->Queue; )
     {
-        auto* s=CONTAINING_RECORD(RemoveHeadList(&W->Queue),EPI_DMA_SUB,Entry);
-        EpiFinishRange(s->Slot,s->Start,s->End,true);
-        InsertTailList(&W->Free,&s->Entry);
+        PLIST_ENTRY next = cur->Flink;
+        auto* s = CONTAINING_RECORD(cur, EPI_DMA_SUB, Entry);
+        if (s->Node == p->NodeOrdinal)
+        {
+            RemoveEntryList(cur);
+            EpiFinishRange(s->Slot, s->Start, s->End, true);
+            InsertTailList(&W->Free, &s->Entry);
+        }
+        cur = next;
     }
-    W->PreemptPending = TRUE;
-    W->PreemptFence = p->PreemptionFenceId;
+    W->PreemptPending[p->NodeOrdinal] = TRUE;
+    W->PreemptFence[p->NodeOrdinal] = p->PreemptionFenceId;
     KeReleaseSpinLock(&W->QueueLock, irql);
     KeSetEvent(&W->WorkEvent, 0, FALSE);
     return STATUS_SUCCESS;
@@ -28,7 +36,8 @@ NTSTATUS APIENTRY EpiWddmQueryCurrentFence(IN_CONST_HANDLE hAdapter, INOUT_PDXGK
     EPI_WDDM* W = EpiW(hAdapter);
     if (W == NULL) { return STATUS_DEVICE_NOT_READY; }
     EpiDdi(W, EpiDdiQueryCurrentFence);
-    p->CurrentFence = (UINT)W->LastDoneFence;
+    if (p->NodeOrdinal >= EPI_WDDM_NODES) { return STATUS_INVALID_PARAMETER; }
+    p->CurrentFence = (UINT)W->LastDoneFence[p->NodeOrdinal];
     return STATUS_SUCCESS;
 }
 
@@ -77,9 +86,18 @@ NTSTATUS APIENTRY EpiWddmGetNodeMetadata(IN_CONST_HANDLE hAdapter, UINT NodeOrdi
 {
     EPI_WDDM* W = EpiW(hAdapter);
     if (W != NULL) { EpiDdi(W, EpiDdiGetNodeMetadata); }
+    if (NodeOrdinal >= EPI_WDDM_NODES) { return STATUS_INVALID_PARAMETER; }
     RtlZeroMemory(p, sizeof(*p));
-    p->EngineType = DXGK_ENGINE_TYPE_3D;
-    RtlStringCbPrintfW(p->FriendlyName, sizeof(p->FriendlyName), L"3DNode%02X", NodeOrdinal);
+    if (NodeOrdinal == 0)
+    {
+        p->EngineType = DXGK_ENGINE_TYPE_3D;
+        RtlStringCbPrintfW(p->FriendlyName, sizeof(p->FriendlyName), L"3DNode%02X", NodeOrdinal);
+    }
+    else
+    {
+        p->EngineType = DXGK_ENGINE_TYPE_COPY;
+        RtlStringCbPrintfW(p->FriendlyName, sizeof(p->FriendlyName), L"CopyNode%02X", NodeOrdinal);
+    }
     p->GpuMmuSupported = (W != NULL && W->Profile == EPI_WDDM_PROFILE_GPUMMU) ? TRUE : FALSE;
     return STATUS_SUCCESS;
 }
@@ -91,6 +109,7 @@ NTSTATUS APIENTRY EpiWddmQueryDependentEngineGroup(IN_CONST_HANDLE hAdapter, INO
     EPI_WDDM* W = EpiW(hAdapter);
     if (W == NULL) { return STATUS_DEVICE_NOT_READY; }
     EpiDdi(W, EpiDdiQueryDependentEngineGroup);
+    if (p->NodeOrdinal >= EPI_WDDM_NODES) { return STATUS_INVALID_PARAMETER; }
     p->DependentNodeOrdinalMask = 0;   // ROS
     return STATUS_SUCCESS;
 }
@@ -100,6 +119,7 @@ NTSTATUS APIENTRY EpiWddmQueryEngineStatus(IN_CONST_HANDLE hAdapter, INOUT_PDXGK
     EPI_WDDM* W = EpiW(hAdapter);
     if (W == NULL) { return STATUS_DEVICE_NOT_READY; }
     EpiDdi(W, EpiDdiQueryEngineStatus);
+    if (p->NodeOrdinal >= EPI_WDDM_NODES) { return STATUS_INVALID_PARAMETER; }
     p->EngineStatus.Responsive = 1;    // the CPU engine always runs (ROS, COS)
     return STATUS_SUCCESS;
 }
@@ -109,8 +129,9 @@ NTSTATUS APIENTRY EpiWddmResetEngine(IN_CONST_HANDLE hAdapter, INOUT_PDXGKARG_RE
     EPI_WDDM* W = EpiW(hAdapter);
     if (W == NULL) { return STATUS_DEVICE_NOT_READY; }
     EpiDdi(W, EpiDdiResetEngine);
+    if (p->NodeOrdinal >= EPI_WDDM_NODES) { return STATUS_INVALID_PARAMETER; }
     EPI_COUNT(W, EngineResets);
-    return EpiResetAdapter(W,&p->LastAbortedFenceId);
+    return EpiResetAdapter(W, &p->LastAbortedFenceId, p->NodeOrdinal);
 }
 
 NTSTATUS APIENTRY EpiWddmCancelCommand(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_CANCELCOMMAND p)

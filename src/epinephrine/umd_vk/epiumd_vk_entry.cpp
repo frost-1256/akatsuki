@@ -2,28 +2,13 @@
 // Epinephrine Vulkan-backed D3D11 UMD (epiumd_vk.dll) - Adapter DDI entry points & logging.
 
 #include "epiumd_vk_dev.h"
+#include "../umd/epi_umd_cfg.hxx"
 
 #include <stdarg.h>
 #include <stdio.h>
 
 static const WCHAR c_LogPath[] = L"C:\\ProgramData\\Epinephrine\\umd_vk.log";
 static const WCHAR c_OldLogPath[] = L"C:\\ProgramData\\Epinephrine\\umd_vk.log.1";
-static const LONGLONG c_LogMaxBytes = 512 * 1024;
-
-// Opens the log for one line. A full log becomes umd_vk.log.1, which replaces the previous one. INVALID_HANDLE_VALUE
-// when it is full and this process may not rename it; the line is dropped then, so the two files stay below 1 MB.
-static HANDLE OpenLog()
-{
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        HANDLE h = CreateFileW(c_LogPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                               nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        LARGE_INTEGER size = {};
-        if (h == INVALID_HANDLE_VALUE || !GetFileSizeEx(h, &size) || size.QuadPart < c_LogMaxBytes) return h;
-        CloseHandle(h);
-        if (attempt == 0 && !MoveFileExW(c_LogPath, c_OldLogPath, MOVEFILE_REPLACE_EXISTING)) break;
-    }
-    return INVALID_HANDLE_VALUE;
-}
 
 void EpiVkLog(const char* fmt, ...)
 {
@@ -52,7 +37,7 @@ void EpiVkLog(const char* fmt, ...)
     line[n++] = '\n';
     line[n] = '\0';
 
-    HANDLE h = OpenLog();
+    HANDLE h = EpiOpenLog(c_LogPath, c_OldLogPath, EPI_LOG_MAX_BYTES);
     if (h != INVALID_HANDLE_VALUE) {
         DWORD w = 0;
         WriteFile(h, line, (DWORD)n, &w, nullptr);
@@ -95,12 +80,21 @@ static HRESULT APIENTRY EpiVkGetCaps(D3D10DDI_HADAPTER, const D3D10_2DDIARG_GETC
         return S_OK;
     case D3D11DDICAPS_3DPIPELINESUPPORT:
         if (p->DataSize != sizeof(D3D11DDI_3DPIPELINESUPPORT_CAPS)) return E_UNEXPECTED;
-        // Feature levels 9_1 through 11_1
-        static_cast<D3D11DDI_3DPIPELINESUPPORT_CAPS*>(p->pData)->Caps = 0x7Fu;
+        // Feature levels 9_1 through 11_0. 11_1 needs UAV-only rendering with a forced sample count, minimum precision
+        // and other options that are not implemented; applications use them without asking once the level is there.
+        static_cast<D3D11DDI_3DPIPELINESUPPORT_CAPS*>(p->pData)->Caps =
+            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0) |
+            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_1) |
+            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_11_0) |
+            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_9_1) |
+            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_9_2) |
+            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_9_3);
         return S_OK;
     case D3D11DDICAPS_SHADER:
         if (p->DataSize != sizeof(D3D11DDI_SHADER_CAPS)) return E_UNEXPECTED;
-        static_cast<D3D11DDI_SHADER_CAPS*>(p->pData)->Caps = 0x7u;
+        // No doubles: the GPU has no 64-bit floats.
+        static_cast<D3D11DDI_SHADER_CAPS*>(p->pData)->Caps =
+            D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X | D3D11DDICAPS_SHADER_DEBUGGABLE;
         return S_OK;
     case D3D11_1DDICAPS_D3D11_OPTIONS: {
         if (p->DataSize != sizeof(D3D11_1DDI_D3D11_OPTIONS_DATA)) return E_UNEXPECTED;
@@ -151,7 +145,7 @@ extern "C" HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER* p)
     }
     // The runtime reads the caps before CreateDevice, so this is the last moment for the caller (epiumd.dll) to use
     // its WARP adapter instead, for example when DWM starts before the GMU is up.
-    if (!EpiVkGpuUsable()) {
+    if (!EpiVkGpuUsable(&a->ProbeWord)) {
         EpiVkLog("OpenAdapter10_2 refused: the GPU does not run jobs");
         HeapFree(GetProcessHeap(), 0, a);
         return E_FAIL;

@@ -76,17 +76,22 @@ NTSTATUS APIENTRY EpiWddmPatch(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_PATCH
 
 // Queues one DMA buffer for the CPU engine (SubmitCommand and SubmitCommandVirtual).
 static NTSTATUS EpiWddmQueue(_Inout_ EPI_WDDM* W, _In_opt_ HANDLE hContext, _In_opt_ const VOID* Priv, UINT PrivSize,
-                         ULONG Start, ULONG End, UINT Fence, BOOLEAN Paging, ULONG Ddi, ULONGLONG Va=0)
+                         ULONG Start, ULONG End, UINT Fence, BOOLEAN Paging, ULONG Ddi, ULONGLONG Va=0, UINT Node=0)
 {
-    const EPI_DMABUF_INFO* info = static_cast<const EPI_DMABUF_INFO*>(Priv);
+    if (Node >= EPI_WDDM_NODES) { EpiFail(W, Ddi, STATUS_INVALID_PARAMETER); return STATUS_INVALID_PARAMETER; }
+    const bool byVa = (Ddi == EpiDdiSubmitCommandVirtual);
+    // Virtual paging passes pDmaBufferPrivateData with DmaBufferPrivateDataSize == 0; treat Priv as an opaque key
+    // without ever dereferencing it on that path.
+    const EPI_DMABUF_INFO* info = (byVa && Paging) ? NULL : static_cast<const EPI_DMABUF_INFO*>(Priv);
     const BOOLEAN infoOk = (info != NULL && PrivSize >= sizeof(*info) && info->Magic == EPI_DMABUF_MAGIC) ? TRUE : FALSE;
     EPI_WDDM_CONTEXT* c = EpiCtx(hContext);
     InterlockedExchange(&EPI_T(W, SubmitPrivSize), (LONG)PrivSize);
-    if (!infoOk && !(Ddi==EpiDdiSubmitCommandVirtual && (Paging || PrivSize==0))) { EPI_COUNT(W, SubmitPrivBad); }
+    if (!infoOk && !(byVa && (Paging || PrivSize==0))) { EPI_COUNT(W, SubmitPrivBad); }
 
     KIRQL irql;
     KeAcquireSpinLock(&W->QueueLock, &irql);
-    if (W->ResetState) { KeReleaseSpinLock(&W->QueueLock, irql); return STATUS_DEVICE_NOT_READY; }
+    if (InterlockedCompareExchange(&W->ResetNodeMask, 0, 0) & (LONG)(1u << Node))
+    { KeReleaseSpinLock(&W->QueueLock, irql); return STATUS_DEVICE_NOT_READY; }
     if (IsListEmpty(&W->Free))
     {
         KeReleaseSpinLock(&W->QueueLock, irql);
@@ -97,13 +102,13 @@ static NTSTATUS EpiWddmQueue(_Inout_ EPI_WDDM* W, _In_opt_ HANDLE hContext, _In_
     EPI_PAGING_SLOT* slot=nullptr;
     if (Paging && End!=Start)
     {
-        const bool byVa=Ddi==EpiDdiSubmitCommandVirtual;
         if (End<Start || (!byVa && (!infoOk || info->Kind!=EPI_DMA_PAGING || !info->Buffer)))
         { KeReleaseSpinLock(&W->QueueLock,irql); return STATUS_INVALID_PARAMETER; }
         const ULONG bytes=End-Start;
         ULONG matches=0;
         slot=EpiClaimRange(&W->PagingStore,byVa ? Va : Start,bytes,
-                           byVa ? 0 : reinterpret_cast<ULONG_PTR>(info->Buffer),&Start,&matches);
+                           byVa ? 0 : reinterpret_cast<ULONG_PTR>(info->Buffer),&Start,&matches,
+                           byVa ? reinterpret_cast<ULONG_PTR>(Priv) : 0);
         if (!slot)
         {
             if (matches>1) { ++W->PagingAmbiguous; }
@@ -118,9 +123,9 @@ static NTSTATUS EpiWddmQueue(_Inout_ EPI_WDDM* W, _In_opt_ HANDLE hContext, _In_
     EPI_DMA_SUB* s = CONTAINING_RECORD(RemoveHeadList(&W->Free), EPI_DMA_SUB, Entry);
     s->Buffer = infoOk ? info->Buffer : NULL;
     s->Size = infoOk ? info->Size : 0;
-    s->Kind = infoOk ? info->Kind : ((!Paging && Ddi == EpiDdiSubmitCommandVirtual) ? EPI_DMA_RENDER : 0);
+    s->Kind = infoOk ? info->Kind : ((!Paging && byVa) ? EPI_DMA_RENDER : 0);
     s->Paging = Paging;
-    s->DmaVa = (!Paging && Ddi == EpiDdiSubmitCommandVirtual) ? Va : 0;
+    s->DmaVa = (!Paging && byVa) ? Va : 0;
     s->Slot=slot;
     if (slot)
     {
@@ -139,12 +144,14 @@ static NTSTATUS EpiWddmQueue(_Inout_ EPI_WDDM* W, _In_opt_ HANDLE hContext, _In_
     s->Start = Start;
     s->End = End;
     s->Fence = Fence;
+    s->Node = Node;
     s->RootSeg = (c != NULL) ? c->RootSeg : 0;
     s->RootOffset = (c != NULL) ? c->RootOffset : 0;
     s->RootGeneration = (c != NULL) ? c->RootGeneration : 0;
     s->Render = (c != NULL && !Paging) ? &c->Render : NULL;
     InsertTailList(&W->Queue, &s->Entry);
-    InterlockedExchange(&EPI_T(W, LastSubmitFence), (LONG)Fence);
+    InterlockedExchange(&W->LastSubmitFenceNode[Node], (LONG)Fence);
+    if (Node == 0) { InterlockedExchange(&EPI_T(W, LastSubmitFence), (LONG)Fence); }
     KeReleaseSpinLock(&W->QueueLock, irql);
     KeSetEvent(&W->WorkEvent, 0, FALSE);
     return STATUS_SUCCESS;
@@ -162,7 +169,7 @@ NTSTATUS APIENTRY EpiWddmSubmitCommand(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKA
     }
     return EpiWddmQueue(W, p->hContext, p->pDmaBufferPrivateData, p->DmaBufferPrivateDataSize,
                  p->DmaBufferSubmissionStartOffset, p->DmaBufferSubmissionEndOffset, p->SubmissionFenceId,
-                 p->Flags.Paging ? TRUE : FALSE, EpiDdiSubmitCommand);
+                 p->Flags.Paging ? TRUE : FALSE, EpiDdiSubmitCommand, 0, p->NodeOrdinal);
 }
 
 NTSTATUS APIENTRY EpiWddmSubmitCommandVirtual(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_SUBMITCOMMANDVIRTUAL p)
@@ -181,7 +188,7 @@ NTSTATUS APIENTRY EpiWddmSubmitCommandVirtual(IN_CONST_HANDLE hAdapter, IN_CONST
     }
     return EpiWddmQueue(W, p->hContext, priv, privSize, 0, p->DmaBufferSize,
                  p->SubmissionFenceId, p->Flags.Paging ? TRUE : FALSE, EpiDdiSubmitCommandVirtual,
-                 p->DmaBufferVirtualAddress);
+                 p->DmaBufferVirtualAddress, p->NodeOrdinal);
 }
 
 static NTSTATUS EpiPagingNoSpace(_Inout_ EPI_WDDM* W)
@@ -304,9 +311,10 @@ NTSTATUS APIENTRY EpiWddmBuildPagingBuffer(IN_CONST_HANDLE hAdapter, IN_PDXGKARG
         if (!EpiPublishPagingRange(true,offset,p->DmaSize)) { return STATUS_INVALID_PARAMETER; }
         KIRQL irql;
         KeAcquireSpinLock(&W->QueueLock,&irql);
-        if (W->ResetState) { KeReleaseSpinLock(&W->QueueLock,irql); return STATUS_DEVICE_NOT_READY; }
+        if (InterlockedCompareExchange(&W->ResetNodeMask, 0, 0) & 1L) { KeReleaseSpinLock(&W->QueueLock,irql); return STATUS_DEVICE_NOT_READY; }
         if (!EpiStageRecord(&W->PagingStore,p->DmaBufferGpuVirtualAddress,
-                            reinterpret_cast<ULONG_PTR>(start)-offset,offset,start,header.Bytes))
+                            reinterpret_cast<ULONG_PTR>(start)-offset,offset,start,header.Bytes,
+                            reinterpret_cast<ULONG_PTR>(p->pDmaBufferPrivateData)))
         {
             ++W->PagingRejected;
             KeReleaseSpinLock(&W->QueueLock,irql);

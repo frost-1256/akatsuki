@@ -90,7 +90,37 @@ static void testStore()
     collide(102,0,101,48,0x100030ULL);
     collide(201,0,202,0,0x200000ULL);
     collide(202,0,201,0,0x200000ULL);
-    puts("Paging store: fence 20, snapshot, retry, retirement, slot saturation, refused VA collisions passed");
+
+    // v183 0x119 (P1=2, P2=STATUS_INVALID_PARAMETER): two VidMm system paging buffers both mapped at Gva=0
+    // with pending records at [0x1460, 0x1460+0x178), disambiguated by opaque pDmaBufferPrivateData (privKey)
+    // without dereferencing Priv.
+    assert(EpiStageRecord(&store,0,301,0x1460,bytes,0x148,0xF89D5F10ULL));
+    assert(EpiStageRecord(&store,0,301,0x15A8,bytes,0x30,0xF89D5F10ULL));
+    assert(EpiStageRecord(&store,0,302,0x1460,bytes,0x148,0xF89D6120ULL));
+    assert(EpiStageRecord(&store,0,302,0x15A8,bytes,0x30,0xF89D6120ULL));
+    // Without privKey, VA-only claim still refuses ambiguity.
+    assert(!EpiClaimRange(&store,0x1460,0x178,0,&start,&matches,0) && matches==2);
+    // With privKey, each buffer claims uniquely.
+    auto* p2=EpiClaimRange(&store,0x1460,0x178,0,&start,&matches,0xF89D6120ULL);
+    assert(p2 && p2->Source==302 && start==0x1460 && matches==1);
+    // A duplicate/mismatched claim with privKey 0xF89D6120 must NOT fall back and consume 0xF89D5F10's pending slot!
+    assert(!EpiClaimRange(&store,0x1460,0x178,0,&start,&matches,0xF89D6120ULL) && matches==0);
+    auto* p1=EpiClaimRange(&store,0x1460,0x178,0,&start,&matches,0xF89D5F10ULL);
+    assert(p1 && p1->Source==301 && start==0x1460 && matches==1);
+    EpiFinishRange(p2,0x1460,0x15D8,false);
+    EpiFinishRange(p1,0x1460,0x15D8,false);
+    // Fallback when slot has PrivKey==0 (null pDmaBufferPrivateData at BuildPagingBuffer) still works.
+    assert(EpiStageRecord(&store,0,303,0x100,bytes,48,0));
+    auto* p3=EpiClaimRange(&store,0x100,48,0,&start,&matches,0xDEADULL);
+    assert(p3 && p3->Source==303 && start==0x100 && matches==1);
+    EpiFinishRange(p3,0x100,0x130,false);
+    // Mismatched nonzero privKey against another nonzero privKey must be refused even when only one slot exists.
+    assert(EpiStageRecord(&store,0,304,0x200,bytes,48,0xAAAAULL));
+    assert(!EpiClaimRange(&store,0x200,48,0,&start,&matches,0xBBBBULL) && matches==0);
+    auto* p4=EpiClaimRange(&store,0x200,48,0,&start,&matches,0xAAAAULL);
+    assert(p4 && p4->Source==304 && start==0x200 && matches==1);
+    EpiFinishRange(p4,0x200,0x230,false);
+    puts("Paging store: fence 20, snapshot, retry, retirement, slot saturation, refused VA collisions, PrivKey disambiguation passed");
 }
 
 int main()

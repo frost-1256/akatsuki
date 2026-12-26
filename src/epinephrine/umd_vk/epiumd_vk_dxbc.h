@@ -5,52 +5,54 @@
 #include "epiumd_vk_fmt.h"
 #include <vector>
 
-enum class EpiVkBindingKind : uint8_t {
-    Cbv = 0,
-    SrvImage = 1,
-    SrvTexelBuffer = 2,
-    SrvStorageBuffer = 3,
-    Sampler = 4,
-};
-
 struct EpiVkShaderBinding {
     uint32_t binding;         // Vulkan descriptor binding index in set 0
-    uint32_t d3dSlot;         // D3D11 register slot (b#, t#, s#)
+    uint32_t d3dSlot;         // D3D11 register slot (b#, t#, s#, u#)
     EpiVkBindingKind kind;
-    VkShaderStageFlags stage;
+    EpiVkStage stage;
 };
 
 struct EpiVkCompiledShader {
     std::vector<uint32_t> spirv;
     std::vector<EpiVkShaderBinding> bindings;
-    bool isPixel = false;
-    bool dualSource = false;
-    bool a8Rtv0 = false;
+    bool writesViewport = false;   // SV_ViewportArrayIndex is an output
+    bool hasXfb = false;
 };
 
-// Binding index assignment in descriptor set 0:
-//   VS: CBV 0..13 -> 0..13,   SRV 0..31 -> 16..47,  Sampler 0..15 -> 48..63
-//   PS: CBV 0..13 -> 64..77,  SRV 0..31 -> 80..111, Sampler 0..15 -> 112..127
-static inline uint32_t EpiVkBindingIndex(bool isPixel, EpiVkBindingKind kind, uint32_t slot)
-{
-    const uint32_t base = isPixel ? 64u : 0u;
-    switch (kind) {
-    case EpiVkBindingKind::Cbv:              return base + 0u + (slot & 15u);
-    case EpiVkBindingKind::SrvImage:
-    case EpiVkBindingKind::SrvTexelBuffer:
-    case EpiVkBindingKind::SrvStorageBuffer: return base + 16u + (slot & 31u);
-    case EpiVkBindingKind::Sampler:          return base + 48u + (slot & 15u);
-    default:                                 return base;
-    }
-}
+// One entry of a stream output declaration. A register above 31 leaves a gap in the buffer.
+struct EpiVkSoEntry {
+    uint32_t stream, slot, reg, mask;
+};
 
-// Compiles a D3D10/11 UMD shader token stream + I/O signatures into SPIR-V + binding list.
-bool EpiVkCompileDxbcToSpirv(
-    const UINT* pCode,
-    const D3D11_1DDIARG_STAGE_IO_SIGNATURES* pSignatures,
-    bool isPixel,
-    bool dualSource,
-    bool a8Rtv0,
-    EpiVkCompiledShader* outShader,
-    char* errBuf,
-    size_t errBufSize);
+// Everything the runtime passes when it creates a shader
+struct EpiVkShaderSource {
+    EpiVkStage stage = EpiVkStage::Vs;
+    std::vector<UINT> code;
+    std::vector<D3D11_1DDIARG_SIGNATURE_ENTRY2> in, out, patch;
+
+    bool hasSo = false;
+    std::vector<EpiVkSoEntry> so;
+    uint32_t soStride[4] = {};
+    int32_t rasterStream = 0;      // -1: nothing is rasterized
+};
+
+// What depends on the rest of the pipeline
+struct EpiVkShaderVariant {
+    bool dualSource = false;                   // PS: second colour output for blending
+    uint8_t a8Mask = 0;                        // PS: render targets with DXGI_FORMAT_A8_UNORM
+    const EpiVkShaderSource* hull = nullptr;   // DS: the hull shader in front of it
+    const EpiVkShaderSource* so = nullptr;     // VS, DS: stream output without a geometry shader
+};
+
+// Properties of the Vulkan device that the generated code depends on
+struct EpiVkShaderCaps {
+    uint32_t ssboAlign = 4;
+    float maxTessFactor = 64.0f;
+    bool independentDenorms = false, denormFlush32 = false, denormPreserve32 = false;
+    bool rte32 = false, rtz32 = false, szInfNan32 = false;
+};
+
+static const uint32_t EPI_VK_SPEC_SAMPLES = 0u;   // specialization constant: samples of the render targets
+
+bool EpiVkCompileShader(const EpiVkShaderSource& src, const EpiVkShaderVariant& variant, const EpiVkShaderCaps& caps,
+                        EpiVkCompiledShader* outShader, char* errBuf, size_t errBufSize);

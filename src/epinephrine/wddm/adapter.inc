@@ -79,7 +79,7 @@ NTSTATUS APIENTRY EpiWddmQueryAdapterInfo(IN_CONST_HANDLE hAdapter, IN_CONST_PDX
             c->MemoryManagementCaps.VirtualAddressingSupported = 1;   // COS with COS_GPUVA_SUPPORT
             c->MemoryManagementCaps.GpuMmuSupported = 1;
         }
-        c->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
+        c->GpuEngineTopology.NbAsymetricProcessingNodes = EPI_WDDM_NODES;
         c->WDDMVersion = W->WddmVersion;
         c->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
         c->PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
@@ -221,7 +221,7 @@ NTSTATUS APIENTRY EpiWddmQueryAdapterInfo(IN_CONST_HANDLE hAdapter, IN_CONST_PDX
     {
         if (!v2 || p->OutputDataSize < FIELD_OFFSET(DXGK_PHYSICALADAPTERCAPS, Flags) + sizeof(UINT)) { break; }
         DXGK_PHYSICALADAPTERCAPS c = {};
-        c.NumExecutionNodes = 1;    // one CPU-emulated 3D node (GetNodeMetadata)
+        c.NumExecutionNodes = EPI_WDDM_NODES; // 0=3D+Paging, 1=Copy (avoids dxgmms2 1-node VidSchiSelectContext livelock)
         c.PagingNodeIndex = 0;
         c.DxgkPhysicalAdapterHandle = W->Dxgk->DeviceHandle;
         c.Flags.GpuMmuSupported = gpuMmu ? 1 : 0;

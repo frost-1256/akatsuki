@@ -135,6 +135,19 @@ index 115f397..a188576 100644
  /* clang-format on */
  
  /* A wrapper for assert() that allows overriding handling of a failed
+diff --git a/src/freedreno/ir3/ir3.h b/src/freedreno/ir3/ir3.h
+index 87ec2dd..64d4e10 100644
+--- a/src/freedreno/ir3/ir3.h
++++ b/src/freedreno/ir3/ir3.h
+@@ -494,7 +494,7 @@ struct ir3_instruction {
+          unsigned d    : 3; /* for ldc, component offset */
+          bool typed    : 1;
+          unsigned base : 3;
+-         ir3_shfl_mode shfl_mode : 3;
++         unsigned shfl_mode : 3; /* ir3_shfl_mode */
+       } cat6;
+       struct {
+          unsigned w : 1; /* write */
 diff --git a/src/freedreno/ir3/ir3_lexer.l b/src/freedreno/ir3/ir3_lexer.l
 index 8cb4b3b..96e040f 100644
 --- a/src/freedreno/ir3/ir3_lexer.l
@@ -154,6 +167,19 @@ index 8cb4b3b..96e040f 100644
  #include "util/ralloc.h"
  #include "ir3/ir3.h"
  #include "ir3_parser.h"
+diff --git a/src/freedreno/ir3/ir3_shader.h b/src/freedreno/ir3/ir3_shader.h
+index 2f1269b..285efa1 100644
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -944,7 +944,7 @@ struct ir3_shader_variant {
+ 
+          /** The number of vertices in the TCS output patch. */
+          uint8_t tcs_vertices_out;
+-         enum gl_tess_spacing spacing:2; /*gl_tess_spacing*/
++         unsigned spacing:2; /*gl_tess_spacing*/
+ 
+          /** Is the vertex order counterclockwise? */
+          bool ccw:1;
 diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
 index 2b5eafe..5e78322 100644
 --- a/src/freedreno/vulkan/meson.build
@@ -773,6 +799,27 @@ index 0ef3a06..e798e78 100644
  
     struct ir3_compiler *compiler;
  
+diff --git a/src/freedreno/vulkan/tu_formats.h b/src/freedreno/vulkan/tu_formats.h
+index bba9e26..f523563 100644
+--- a/src/freedreno/vulkan/tu_formats.h
++++ b/src/freedreno/vulkan/tu_formats.h
+@@ -17,10 +17,14 @@
+ 
+ #include "common/fd6_hw.h"
+ 
++/* Not bitfields: enums are signed in the Microsoft ABI, so an 8 bit wide fmt
++ * sign-extends every format from 0x80 on (e.g. FMT6_32_32_32_32_FLOAT) and sets
++ * all the fields above the format in the packed register.
++ */
+ struct tu_native_format
+ {
+-   enum a6xx_format fmt : 8;
+-   enum a3xx_color_swap swap : 8;
++   enum a6xx_format fmt;
++   enum a3xx_color_swap swap;
+ };
+ 
+ struct tu_native_format tu6_format_vtx(enum pipe_format format);
 diff --git a/src/freedreno/vulkan/tu_knl.cc b/src/freedreno/vulkan/tu_knl.cc
 index e2b0a14..8857649 100644
 --- a/src/freedreno/vulkan/tu_knl.cc

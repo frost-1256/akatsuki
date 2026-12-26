@@ -866,6 +866,21 @@ static void APIENTRY EpiWarpCreateResource(D3D10DDI_HDEVICE hDevice, const D3D11
     t_WarpCreate = outerCreate;
 }
 
+// epiumd_vk.dll copies a surface with a trailer only after its stamp has changed. WARP does not write stamps, so tell
+// the other side that this surface may change without one.
+static void EpiWarpMarkUnstamped(EPI_WARP_DEVICE* w, D3DKMT_HANDLE hAlloc, const EPI_UMD_ALLOC_DESC* ad)
+{
+    if (ad->Magic != EPI_UMD_ALLOC_MAGIC || !(ad->Flags & EPI_ALLOC_TRAILER) || ad->SizeBytes <= EPI_SURFACE_TRAILER_BYTES) { return; }
+    D3DDDICB_LOCK2 lk = {};
+    lk.hAllocation = hAlloc;
+    if (FAILED(w->D.Kt->pfnLock2Cb(w->D.hRtDevice.handle, &lk)) || lk.pData == NULL) { return; }
+    BYTE* const end = static_cast<BYTE*>(lk.pData) + ((ad->SizeBytes + 0xFFFu) & ~0xFFFu);
+    reinterpret_cast<EPI_SURFACE_TRAILER*>(end - EPI_SURFACE_TRAILER_BYTES)->Unstamped = 1;
+    D3DDDICB_UNLOCK2 ul = {};
+    ul.hAllocation = hAlloc;
+    (void)w->D.Kt->pfnUnlock2Cb(w->D.hRtDevice.handle, &ul);
+}
+
 static void APIENTRY EpiWarpOpenResource(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_OPENRESOURCE* o,
                                          D3D10DDI_HRESOURCE hResource, D3D10DDI_HRTRESOURCE hRtResource)
 {
@@ -923,6 +938,7 @@ static void APIENTRY EpiWarpOpenResource(D3D10DDI_HDEVICE hDevice, const D3D10DD
         return;
     }
     const HRESULT hrRes = EpiMakeResident(&w->D, oi.hAllocation);
+    if (ad != NULL && oi.PrivateDriverDataSize == sizeof(*ad)) { EpiWarpMarkUnstamped(w, oi.hAllocation, ad); }
     EpiWarpNoteFmt(w, blob.Format);
     const EPI_WARP_ALLOC t = { NULL, oi.hAllocation, hRtResource.handle, hResource.pDrvPrivate, bytes, FALSE, TRUE, TRUE };
     if (!EpiWarpTrack(w, &t)) { w->D.Um->pfnSetErrorCb(w->D.hRtCoreLayer, E_OUTOFMEMORY); return; }

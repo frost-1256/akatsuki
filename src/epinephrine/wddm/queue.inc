@@ -87,8 +87,8 @@ static VOID EpiWddmExecute(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
 static DXGKARGCB_NOTIFY_INTERRUPT_DATA g_W3bNotify;
 static VOID EpiW3bNotifyIsr(_Inout_ EPI_WDDM* W, UINT Fence)
 {
-    if (W->ResetState) { return; }
-    InterlockedExchange(&W->LastDoneFence, (LONG)Fence);
+    if (InterlockedCompareExchange(&W->ResetNodeMask, 0, 0) & 1L) { return; }
+    InterlockedExchange(&W->LastDoneFence[0], (LONG)Fence);
     RtlZeroMemory(&g_W3bNotify, sizeof(g_W3bNotify));
     g_W3bNotify.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
     g_W3bNotify.DmaCompleted.SubmissionFenceId = Fence;
@@ -127,15 +127,25 @@ static VOID EpiWddmRunQueue(_Inout_ EPI_WDDM* W)
         KIRQL irql;
         KeAcquireSpinLock(&W->QueueLock, &irql);
         if (W->ResetState) { KeReleaseSpinLock(&W->QueueLock, irql); return; }
-        if (W->PreemptPending)
+        UINT preemptNode = EPI_WDDM_NODES;
+        UINT preemptFence = 0;
+        for (UINT n = 0; n < EPI_WDDM_NODES; ++n)
         {
-            // Everything still queued was dropped by EpiWddmPreemptCommand; the buffer that was running (if any)
-            // has completed. LastCompletedFenceId is filled in by EpiFenceFinalize, after any ISR report.
-            const UINT fence = W->PreemptFence;
-            W->PreemptPending = FALSE;
+            if (W->PreemptPending[n])
+            {
+                W->PreemptPending[n] = FALSE;
+                preemptNode = n;
+                preemptFence = W->PreemptFence[n];
+                break;
+            }
+        }
+        if (preemptNode < EPI_WDDM_NODES)
+        {
+            // Everything still queued on this node was dropped by EpiWddmPreemptCommand; the buffer that was running
+            // (if any) has completed. LastCompletedFenceId is filled in by EpiFenceFinalize, after any ISR report.
             KeReleaseSpinLock(&W->QueueLock, irql);
-            EpiW3Drain(W);   // W-3b-2: in-flight jobs are executed (CPU) work; report them before the preemption
-            EpiFencePrepare(W, DXGK_INTERRUPT_DMA_PREEMPTED, fence);
+            if (preemptNode == 0) { EpiW3Drain(W); }   // W-3b-2: in-flight jobs on Node 0 are executed work
+            EpiFencePrepare(W, DXGK_INTERRUPT_DMA_PREEMPTED, preemptFence, preemptNode);
             EpiWddmNotify(W);
             EPI_COUNT(W, Preempted);
             continue;
@@ -146,25 +156,27 @@ static VOID EpiWddmRunQueue(_Inout_ EPI_WDDM* W)
             return;
         }
         EPI_DMA_SUB* s = CONTAINING_RECORD(RemoveHeadList(&W->Queue), EPI_DMA_SUB, Entry);
-        const ULONG epoch = W->ResetEpoch;
+        const UINT node = s->Node;
+        const ULONG epoch = W->ResetEpoch[node];
         KeReleaseSpinLock(&W->QueueLock, irql);
 
         EpiWddmExecute(W, s);
-        // W-3 opt-in (sections 9.21.96 / 9.21.97): TRUE when the job went in flight; a retire (GPU ISR, owner
-        // Complete or drain) reports the fence, not this loop.
-        const BOOLEAN byIsr = !W->ResetState && EpiW3Submit(W, s);
+        // W-3 opt-in (sections 9.21.96 / 9.21.97): TRUE when the job went in flight on Node 0; a retire (GPU ISR,
+        // owner Complete or drain) reports the fence, not this loop. Secondary nodes complete on the CPU engine.
+        const BOOLEAN byIsr = (!(InterlockedCompareExchange(&W->ResetNodeMask, 0, 0) & 1L) && node == 0)
+            ? EpiW3Submit(W, s) : FALSE;
 
         KeAcquireSpinLock(&W->QueueLock, &irql);
-        const BOOLEAN report = (epoch == W->ResetEpoch) ? TRUE : FALSE;   // not after ResetFromTimeout
+        const BOOLEAN report = (epoch == W->ResetEpoch[node]) ? TRUE : FALSE;   // not after ResetFromTimeout / ResetEngine
         const UINT fence = s->Fence;
         EpiFinishRange(s->Slot,s->Start,s->End,false);
         InsertTailList(&W->Free, &s->Entry);
         KeReleaseSpinLock(&W->QueueLock, irql);
         if (report && !byIsr)
         {
-            EpiFencePrepare(W, DXGK_INTERRUPT_DMA_COMPLETED, fence);
+            EpiFencePrepare(W, DXGK_INTERRUPT_DMA_COMPLETED, fence, node);
             EpiWddmNotify(W);
-            InterlockedExchange(&EPI_T(W, LastDoneFence), (LONG)fence);
+            if (node == 0) { InterlockedExchange(&EPI_T(W, LastDoneFence), (LONG)fence); }
             EPI_COUNT(W, DmaCompleted);
         }
     }

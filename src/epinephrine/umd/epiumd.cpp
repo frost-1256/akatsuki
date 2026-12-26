@@ -15,6 +15,8 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
 #include <d3dkmthk.h>
 #pragma warning(pop)
 
+#include "epi_umd_cfg.hxx"
+
 #ifndef EPI_UMD_DIR
 #define EPI_UMD_DIR L"C:\\ProgramData\\Epinephrine\\"   // umd.log and umd.cfg; host tests use their own directory
 #endif
@@ -68,8 +70,7 @@ static void EpiLog(_In_z_ _Printf_format_string_ const char* Fmt, ...)
     va_end(a);
     StringCchCatA(line, ARRAYSIZE(line), "\r\n");
     StringCchLengthA(line, ARRAYSIZE(line), &used);
-    HANDLE h = CreateFileW(EPI_UMD_DIR L"umd.log", FILE_APPEND_DATA,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE h = EpiOpenLog(EPI_UMD_DIR L"umd.log", EPI_UMD_DIR L"umd.log.1", EPI_LOG_MAX_BYTES);
     if (h == INVALID_HANDLE_VALUE) { return; }
     DWORD n = 0;
     WriteFile(h, line, (DWORD)used, &n, NULL);
@@ -87,15 +88,17 @@ static void EpiLog(_In_z_ _Printf_format_string_ const char* Fmt, ...)
 //             fails, and DWM then ends itself with 0x8898008D: black panel); 3 = WDDM 2.0 CPU device without Draw
 //             (section 9.21.91, epiumd_dev20.inc)
 // Shader, Options, Threading and Pipeline apply to the probes only; with Versions=4 the caps are WARP's.
+//   VkApps    processes that draw with the GPU through epiumd_vk.dll, see epi_umd_cfg.hxx (default * = all)
+//   ForceWarp 1 = no process does, whatever VkApps says (default 0)
 // v105 (9.21.88): the runtime calls CalcPrivateDeviceSize / CreateDevice only when Shader has bit 0x2
 // (D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X); W-1c-2 starts on the WDDM 1.3 DDI.
 struct EPI_UMD_CFG
 {
-    UINT Shader, Threading, Pipeline, Versions, Options, GpuRender, Gpu3d, ProfileDdi;
+    UINT Shader, Threading, Pipeline, Versions, Options, GpuRender, Gpu3d, ProfileDdi, ForceWarp;
     WCHAR VkApps[256];
 };
 static const UINT EPI_UMD_VERSIONS_WARP = 4;
-static EPI_UMD_CFG g_Cfg = { 0x7, 0, 0x7F, EPI_UMD_VERSIONS_WARP, 0x3, 0, 0, 0, L"" };
+static EPI_UMD_CFG g_Cfg = { 0x7, 0, 0x7F, EPI_UMD_VERSIONS_WARP, 0x3, 0, 0, 0, 0, EPI_VK_APPS_DEFAULT };
 
 static UINT EpiCfgValue(const WCHAR* Key, UINT Default)
 {
@@ -103,35 +106,6 @@ static UINT EpiCfgValue(const WCHAR* Key, UINT Default)
     GetPrivateProfileStringW(L"umd", Key, L"", s, ARRAYSIZE(s), EPI_UMD_DIR L"umd.cfg");
     if (s[0] == 0) { return Default; }
     return (UINT)wcstoul(s, NULL, 0);
-}
-
-static BOOL EpiProcessMatchesList(const WCHAR* List)
-{
-    if (List == NULL || List[0] == 0) { return FALSE; }
-    WCHAR exeW[MAX_PATH] = {};
-    GetModuleFileNameW(NULL, exeW, ARRAYSIZE(exeW));
-    const WCHAR* base = exeW;
-    for (const WCHAR* p = exeW; *p; ++p) { if (*p == L'\\') { base = p + 1; } }
-    const WCHAR* cur = List;
-    while (*cur)
-    {
-        while (*cur == L' ' || *cur == L'\t' || *cur == L';' || *cur == L',') { ++cur; }
-        if (*cur == 0) { break; }
-        const WCHAR* start = cur;
-        while (*cur && *cur != L';' && *cur != L',') { ++cur; }
-        const WCHAR* end = cur;
-        while (end > start && (end[-1] == L' ' || end[-1] == L'\t')) { --end; }
-        const size_t len = (size_t)(end - start);
-        if (len == 1 && start[0] == L'*') { return TRUE; }
-        if (len > 0 && len < 128)
-        {
-            WCHAR item[128];
-            memcpy(item, start, len * sizeof(WCHAR));
-            item[len] = 0;
-            if (_wcsicmp(base, item) == 0) { return TRUE; }
-        }
-    }
-    return FALSE;
 }
 
 static SRWLOCK g_CfgLock = SRWLOCK_INIT;
@@ -148,7 +122,8 @@ static void EpiCfgRead()
     c.GpuRender = EpiCfgValue(L"GpuRender", 0);
     c.Gpu3d = EpiCfgValue(L"Gpu3d", 0);
     c.ProfileDdi = EpiCfgValue(L"ProfileDdi", 0);
-    GetPrivateProfileStringW(L"umd", L"VkApps", L"", c.VkApps, ARRAYSIZE(c.VkApps), EPI_UMD_DIR L"umd.cfg");
+    c.ForceWarp = EpiCfgValue(L"ForceWarp", 0);
+    GetPrivateProfileStringW(L"umd", L"VkApps", EPI_VK_APPS_DEFAULT, c.VkApps, ARRAYSIZE(c.VkApps), EPI_UMD_DIR L"umd.cfg");
     if (c.Versions == EPI_UMD_VERSIONS_WARP) { c.GpuRender = c.Gpu3d = 0; }
     AcquireSRWLockExclusive(&g_CfgLock);
     g_Cfg = c;
@@ -474,15 +449,17 @@ static HRESULT APIENTRY EpiGetCaps(D3D10DDI_HADAPTER hAdapter, const D3D10_2DDIA
     return hr;
 }
 
-// Opens epiumd_vk.dll instead of WARP for the processes in VkApps. It runs a job on the GPU first and refuses when that
-// does not work, for example when DWM starts before the GMU is up. The adapter is WARP then, with the caps of WARP.
+// Opens epiumd_vk.dll instead of WARP, unless umd.cfg keeps the process on WARP. It runs a job on the GPU first and
+// refuses when that does not work, for example when DWM starts before the GMU is up. The adapter is WARP then, with the
+// caps of WARP.
 static void EpiVkOpen(EPI_UMD_ADAPTER* a, const D3D10DDIARG_OPENADAPTER* p)
 {
-    WCHAR vkApps[256] = {};
     AcquireSRWLockShared(&g_CfgLock);
-    memcpy(vkApps, g_Cfg.VkApps, sizeof(vkApps));
+    const EPI_UMD_CFG cfg = g_Cfg;
     ReleaseSRWLockShared(&g_CfgLock);
-    if (vkApps[0] == 0 || !EpiProcessMatchesList(vkApps)) { return; }
+    WCHAR exe[MAX_PATH] = {};
+    GetModuleFileNameW(NULL, exe, ARRAYSIZE(exe));
+    if (cfg.Versions != EPI_UMD_VERSIONS_WARP || cfg.ForceWarp || !EpiAppListAllows(cfg.VkApps, EpiBaseName(exe))) { return; }
 
     typedef HRESULT(APIENTRY * OPEN_VK)(D3D10DDIARG_OPENADAPTER*);
     HMODULE m = static_cast<HMODULE>(InterlockedCompareExchangePointer(reinterpret_cast<PVOID*>(&g_VkMod), NULL, NULL));

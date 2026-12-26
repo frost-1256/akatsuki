@@ -5,98 +5,54 @@
 #include "epiumd_vk_fmt.h"
 #include "epiumd_vk_dxbc.h"
 
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
 void EpiVkLog(const char* fmt, ...);
 
-// Dynamic Vulkan function table loaded directly from vulkan_freedreno.dll (no vulkan-1.dll needed).
+// ---- Vulkan functions, loaded directly from vulkan_freedreno.dll (no vulkan-1.dll needed) ----
+
+#define EPI_VK_INSTANCE_FUNCS(X) \
+    X(DestroyInstance) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceProperties2) X(GetPhysicalDeviceFeatures2) \
+    X(GetPhysicalDeviceMemoryProperties) X(GetPhysicalDeviceQueueFamilyProperties) X(GetPhysicalDeviceFormatProperties) \
+    X(GetPhysicalDeviceImageFormatProperties) X(EnumerateDeviceExtensionProperties) X(CreateDevice) X(GetDeviceProcAddr)
+
+// Not called any more once the device is lost while the GPU may still be busy
+#define EPI_VK_DESTROY_FUNCS(X) \
+    X(DestroyDevice) X(DestroyCommandPool) X(ResetCommandPool) X(DestroyFence) X(FreeMemory) X(UnmapMemory) \
+    X(DestroyBuffer) X(DestroyBufferView) X(DestroyImage) X(DestroyImageView) X(DestroySampler) X(DestroyShaderModule) \
+    X(DestroyDescriptorSetLayout) X(DestroyPipelineLayout) X(DestroyPipeline) X(DestroyPipelineCache) \
+    X(DestroyDescriptorPool) X(ResetDescriptorPool) X(DestroyQueryPool) X(ResetQueryPool)
+
+#define EPI_VK_DEVICE_FUNCS(X) \
+    X(GetDeviceQueue) X(DeviceWaitIdle) X(QueueSubmit) X(CreateCommandPool) X(AllocateCommandBuffers) \
+    X(BeginCommandBuffer) X(EndCommandBuffer) X(CreateFence) X(WaitForFences) X(ResetFences) X(AllocateMemory) \
+    X(MapMemory) X(CreateBuffer) X(GetBufferMemoryRequirements) X(BindBufferMemory) X(CreateBufferView) X(CreateImage) \
+    X(GetImageMemoryRequirements) X(BindImageMemory) X(CreateImageView) X(CreateSampler) X(CreateShaderModule) \
+    X(CreateDescriptorSetLayout) X(CreatePipelineLayout) X(CreatePipelineCache) X(CreateGraphicsPipelines) \
+    X(CreateComputePipelines) X(CreateDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
+    X(CreateQueryPool) X(GetQueryPoolResults) X(CmdPipelineBarrier) X(CmdClearColorImage) X(CmdClearDepthStencilImage) \
+    X(CmdClearAttachments) X(CmdCopyBuffer) X(CmdUpdateBuffer) X(CmdFillBuffer) X(CmdCopyImage) X(CmdCopyBufferToImage) \
+    X(CmdCopyImageToBuffer) X(CmdBlitImage) X(CmdResolveImage) X(CmdBeginRendering) X(CmdEndRendering) \
+    X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdBindVertexBuffers2) X(CmdBindIndexBuffer) X(CmdSetViewport) \
+    X(CmdSetScissor) X(CmdSetBlendConstants) X(CmdSetStencilReference) X(CmdDraw) X(CmdDrawIndexed) X(CmdDrawIndirect) \
+    X(CmdDrawIndexedIndirect) X(CmdDispatch) X(CmdDispatchIndirect) X(CmdBeginQuery) X(CmdEndQuery) X(CmdWriteTimestamp)
+
+#define EPI_VK_XFB_FUNCS(X) \
+    X(CmdBindTransformFeedbackBuffersEXT) X(CmdBeginTransformFeedbackEXT) X(CmdEndTransformFeedbackEXT) \
+    X(CmdDrawIndirectByteCountEXT) X(CmdBeginQueryIndexedEXT) X(CmdEndQueryIndexedEXT)
+
 struct EpiVkFuncs {
     HMODULE hMod = nullptr;
     PFN_vkGetInstanceProcAddr pfnGipa = nullptr;
-
-    // Global
     PFN_vkCreateInstance CreateInstance = nullptr;
-    // Instance
-    PFN_vkDestroyInstance DestroyInstance = nullptr;
-    PFN_vkEnumeratePhysicalDevices EnumeratePhysicalDevices = nullptr;
-    PFN_vkGetPhysicalDeviceProperties GetPhysicalDeviceProperties = nullptr;
-    PFN_vkGetPhysicalDeviceFeatures GetPhysicalDeviceFeatures = nullptr;
-    PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties = nullptr;
-    PFN_vkGetPhysicalDeviceQueueFamilyProperties GetPhysicalDeviceQueueFamilyProperties = nullptr;
-    PFN_vkCreateDevice CreateDevice = nullptr;
-    PFN_vkGetDeviceProcAddr GetDeviceProcAddr = nullptr;
-    // Device
-    PFN_vkDestroyDevice DestroyDevice = nullptr;
-    PFN_vkGetDeviceQueue GetDeviceQueue = nullptr;
-    PFN_vkDeviceWaitIdle DeviceWaitIdle = nullptr;
-    PFN_vkQueueSubmit QueueSubmit = nullptr;
-    PFN_vkQueueWaitIdle QueueWaitIdle = nullptr;
-    PFN_vkCreateCommandPool CreateCommandPool = nullptr;
-    PFN_vkDestroyCommandPool DestroyCommandPool = nullptr;
-    PFN_vkResetCommandPool ResetCommandPool = nullptr;
-    PFN_vkAllocateCommandBuffers AllocateCommandBuffers = nullptr;
-    PFN_vkBeginCommandBuffer BeginCommandBuffer = nullptr;
-    PFN_vkEndCommandBuffer EndCommandBuffer = nullptr;
-    PFN_vkCreateFence CreateFence = nullptr;
-    PFN_vkDestroyFence DestroyFence = nullptr;
-    PFN_vkWaitForFences WaitForFences = nullptr;
-    PFN_vkResetFences ResetFences = nullptr;
-    PFN_vkGetFenceStatus GetFenceStatus = nullptr;
-    PFN_vkAllocateMemory AllocateMemory = nullptr;
-    PFN_vkFreeMemory FreeMemory = nullptr;
-    PFN_vkMapMemory MapMemory = nullptr;
-    PFN_vkUnmapMemory UnmapMemory = nullptr;
-    PFN_vkCreateBuffer CreateBuffer = nullptr;
-    PFN_vkDestroyBuffer DestroyBuffer = nullptr;
-    PFN_vkGetBufferMemoryRequirements GetBufferMemoryRequirements = nullptr;
-    PFN_vkBindBufferMemory BindBufferMemory = nullptr;
-    PFN_vkCreateBufferView CreateBufferView = nullptr;
-    PFN_vkDestroyBufferView DestroyBufferView = nullptr;
-    PFN_vkCreateImage CreateImage = nullptr;
-    PFN_vkDestroyImage DestroyImage = nullptr;
-    PFN_vkGetImageMemoryRequirements GetImageMemoryRequirements = nullptr;
-    PFN_vkBindImageMemory BindImageMemory = nullptr;
-    PFN_vkCreateImageView CreateImageView = nullptr;
-    PFN_vkDestroyImageView DestroyImageView = nullptr;
-    PFN_vkCreateSampler CreateSampler = nullptr;
-    PFN_vkDestroySampler DestroySampler = nullptr;
-    PFN_vkCreateShaderModule CreateShaderModule = nullptr;
-    PFN_vkDestroyShaderModule DestroyShaderModule = nullptr;
-    PFN_vkCreateDescriptorSetLayout CreateDescriptorSetLayout = nullptr;
-    PFN_vkDestroyDescriptorSetLayout DestroyDescriptorSetLayout = nullptr;
-    PFN_vkCreatePipelineLayout CreatePipelineLayout = nullptr;
-    PFN_vkDestroyPipelineLayout DestroyPipelineLayout = nullptr;
-    PFN_vkCreateGraphicsPipelines CreateGraphicsPipelines = nullptr;
-    PFN_vkDestroyPipeline DestroyPipeline = nullptr;
-    PFN_vkCreateDescriptorPool CreateDescriptorPool = nullptr;
-    PFN_vkDestroyDescriptorPool DestroyDescriptorPool = nullptr;
-    PFN_vkResetDescriptorPool ResetDescriptorPool = nullptr;
-    PFN_vkAllocateDescriptorSets AllocateDescriptorSets = nullptr;
-    PFN_vkUpdateDescriptorSets UpdateDescriptorSets = nullptr;
-    // Cmd
-    PFN_vkCmdPipelineBarrier CmdPipelineBarrier = nullptr;
-    PFN_vkCmdClearColorImage CmdClearColorImage = nullptr;
-    PFN_vkCmdClearDepthStencilImage CmdClearDepthStencilImage = nullptr;
-    PFN_vkCmdClearAttachments CmdClearAttachments = nullptr;
-    PFN_vkCmdCopyBuffer CmdCopyBuffer = nullptr;
-    PFN_vkCmdCopyImage CmdCopyImage = nullptr;
-    PFN_vkCmdCopyBufferToImage CmdCopyBufferToImage = nullptr;
-    PFN_vkCmdCopyImageToBuffer CmdCopyImageToBuffer = nullptr;
-    PFN_vkCmdFillBuffer CmdFillBuffer = nullptr;
-    PFN_vkCmdBlitImage CmdBlitImage = nullptr;
-    PFN_vkCmdBeginRendering CmdBeginRendering = nullptr;
-    PFN_vkCmdEndRendering CmdEndRendering = nullptr;
-    PFN_vkCmdBindPipeline CmdBindPipeline = nullptr;
-    PFN_vkCmdBindDescriptorSets CmdBindDescriptorSets = nullptr;
-    PFN_vkCmdBindVertexBuffers CmdBindVertexBuffers = nullptr;
-    PFN_vkCmdBindIndexBuffer CmdBindIndexBuffer = nullptr;
-    PFN_vkCmdSetViewport CmdSetViewport = nullptr;
-    PFN_vkCmdSetScissor CmdSetScissor = nullptr;
-    PFN_vkCmdSetBlendConstants CmdSetBlendConstants = nullptr;
-    PFN_vkCmdSetStencilReference CmdSetStencilReference = nullptr;
-    PFN_vkCmdDraw CmdDraw = nullptr;
-    PFN_vkCmdDrawIndexed CmdDrawIndexed = nullptr;
+#define X(name) PFN_vk##name name = nullptr;
+    EPI_VK_INSTANCE_FUNCS(X)
+    EPI_VK_DESTROY_FUNCS(X)
+    EPI_VK_DEVICE_FUNCS(X)
+    EPI_VK_XFB_FUNCS(X)
+#undef X
 };
 
 struct EpiVkAdapter {
@@ -105,44 +61,72 @@ struct EpiVkAdapter {
     const D3DDDI_ADAPTERCALLBACKS* Cb;
     EPI_VK_ADAPTER_INFO Info;
     HRESULT InfoHr;
+    LONG ProbeWord;       // probe result this adapter was opened with
 };
 
-// Rotatable backing body for swapchain / resource identity rotation.
+// ---- Memory ----
+
+struct EpiVkSlab {
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    uint8_t* map = nullptr;
+    uint32_t slices = 0;
+};
+
+// Linear memory that the CPU and the GPU see: the contents of a buffer or a staging texture, or the area through which
+// a texture is written or read. It holds several copies ("slices"). MAP_WRITE_DISCARD moves on to one that the command
+// buffer under construction does not use, so the CPU never has to wait for draws that were recorded before.
+struct EpiVkStore {
+    std::vector<EpiVkSlab> slabs;
+    uint64_t bytes = 0;           // size of the contents
+    uint64_t sliceBytes = 0;
+    EpiVkSlices s;
+
+    // Current slice
+    VkBuffer buf = VK_NULL_HANDLE;
+    uint64_t offset = 0;
+    uint8_t* map = nullptr;
+};
+
+// Backing of a resource. RotateResourceIdentities exchanges it between resources.
 struct EpiVkResBody {
-    // KMD backing (present / primary / shared surfaces only)
+    // KMD allocation (present, primary and shared surfaces only)
     D3DKMT_HANDLE hAlloc = 0;
     D3DKMT_HANDLE hKMResource = 0;
     D3DGPU_VIRTUAL_ADDRESS kmdGpuVa = 0;
-    ULONG kmdBytes = 0;
+    ULONG kmdBytes = 0;           // the pixels, rounded up to a page
     ULONG kmdPitch = 0;
-    bool kmdCached = false;       // CPU-cached KMD allocation (GDI / WARP shadow)
-    bool kmdPrimary = false;
-    bool kmdShared = false;
+    bool kmdCached = false;       // CPU-cached memory, which only the CPU may access (GDI, WARP)
     bool kmdOpened = false;
-    void* kmdLockPtr = nullptr;   // cached Lock2 mapping when kmdCached
+    uint8_t* kmdMap = nullptr;    // Lock2 mapping, kept until the resource is destroyed
 
-    // Zero-copy imported VkBuffer bound at kmdGpuVa (when kmdGpuVa != 0 && !kmdCached)
+    EPI_SURFACE_TRAILER* trailer = nullptr;   // in kmdMap, behind the pixels; nullptr when the surface has none
+    uint64_t stampSeen = 0;       // the image holds what the surface had with this stamp
+    uint64_t stampSerial = 0;     // command buffer that writes our own stamp
+    uint32_t staleReads = 0;      // refreshes given up in a row because another process was writing
+
+    // VkBuffer at kmdGpuVa
     VkBuffer kmdBuf = VK_NULL_HANDLE;
     VkDeviceMemory kmdMem = VK_NULL_HANDLE;
+    EpiVkUse kmdUse;
 
-    // Vulkan native backing
-    VkBuffer buf = VK_NULL_HANDLE;
-    VkDeviceMemory bufMem = VK_NULL_HANDLE;
-    void* bufMapped = nullptr;
-    uint64_t bufSize = 0;
+    // Differences between the KMD surface and the image
+    bool kmdDirtyToImg = false;
+    bool imgDirtyToKmd = false;
+    bool cpuPublish = false;      // store holds the pixels that go to the KMD surface after the submit
+    bool blitted = false;         // DXGI has drawn a present into this surface already
 
-    // Dynamic ring redirect (for DISCARD / UpdateSubresourceUP on buffers)
-    VkBuffer activeBuf = VK_NULL_HANDLE;
-    uint64_t activeOffset = 0;
-    bool inRing = false;
+    EpiVkStore store;             // contents (buffers, staging textures) or transfer area (textures)
 
     VkImage img = VK_NULL_HANDLE;
     VkDeviceMemory imgMem = VK_NULL_HANDLE;
-    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    uint64_t imgBytes = 0;
+    bool imgReady = false;        // has defined contents and is in VK_IMAGE_LAYOUT_GENERAL
+    uint64_t passId = 0;          // render pass that has the image as an attachment
 
-    // Sync state between KMD linear buffer and internal OPTIMAL VkImage
-    bool kmdDirtyToImg = false;
-    bool imgDirtyToKmd = false;
+    // GPU accesses to the buffer or the image
+    EpiVkUse use;
+    uint64_t lastUse = 0, lastWrite = 0;   // command buffer serials
 };
 
 struct EpiVkResource {
@@ -152,53 +136,75 @@ struct EpiVkResource {
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     EpiVkFormatInfo fmtInfo = {};
     UINT width = 1, height = 1, depth = 1;
-    UINT mipLevels = 1, arraySize = 1;
+    UINT mipLevels = 1, arraySize = 1, samples = 1;
     UINT bindFlags = 0, miscFlags = 0, usage = 0, mapFlags = 0;
+    UINT byteStride = 0;
     bool isBuffer = false;
-    bool isStaging = false;
+    bool isStaging = false;       // staging texture: linear memory, no image
 
-    // CPU staging shadow for staging textures / Lock2 map
-    VkBuffer stageBuf = VK_NULL_HANDLE;
-    VkDeviceMemory stageMem = VK_NULL_HANDLE;
-    void* stageMapped = nullptr;
-    uint64_t stageSize = 0;
-    UINT mappedSubresource = 0;
     D3D10_DDI_MAP mappedType = D3D10_DDI_MAP_WRITE;
     bool isMapped = false;
+
+    uint32_t soCounter = 0;       // stream output target: counter with the filled size, or 0
 
     EpiVkResBody b;
 };
 
+enum class EpiVkViewKind : uint8_t { Srv, Rtv, Dsv, Uav };
+
 struct EpiVkView {
     ULONG magic = 0x564B5645u; // 'EVKV'
+    EpiVkViewKind kind = EpiVkViewKind::Srv;
     EpiVkResource* res = nullptr;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     EpiVkFormatInfo fmtInfo = {};
     D3D10DDIRESOURCE_TYPE dim = D3D10DDIRESOURCE_TEXTURE2D;
     UINT baseMip = 0, mipCount = 1;
-    UINT baseLayer = 0, layerCount = 1;
-    UINT bufFirstElem = 0, bufNumElems = 0;
+    UINT baseLayer = 0, layerCount = 1;     // depth slices for render targets and UAVs of 3D textures
+    bool readOnlyDepth = false, readOnlyStencil = false;
+
+    // Buffers
+    bool raw = false, structured = false;
+    UINT firstElement = 0, elements = 0, elementBytes = 0;
+    uint32_t counter = 0;                   // append/consume counter, or 0
+
     VkImageView imgView = VK_NULL_HANDLE;
+    VkImage viewedImg = VK_NULL_HANDLE;     // image that imgView belongs to
     VkBufferView bufView = VK_NULL_HANDLE;
-    // Cached against res->b.img so RotateResourceIdentities refreshes view cleanly!
-    VkImage cachedImg = VK_NULL_HANDLE;
+    VkBuffer viewedBuf = VK_NULL_HANDLE;    // buffer and slice that bufView belongs to
+    uint64_t viewedOffset = 0;
+};
+
+// ---- Shaders and state objects ----
+
+struct EpiVkVariantKey {
+    bool dualSource = false;
+    uint8_t a8Mask = 0;
+    uint32_t hullId = 0, soId = 0;          // EpiVkShader::id
+    bool operator==(const EpiVkVariantKey& o) const
+    {
+        return dualSource == o.dualSource && a8Mask == o.a8Mask && hullId == o.hullId && soId == o.soId;
+    }
+};
+
+struct EpiVkVariant {
+    EpiVkVariantKey key;
+    EpiVkCompiledShader code;               // the SPIR-V is dropped once the module exists
+    VkShaderModule module = VK_NULL_HANDLE; // VK_NULL_HANDLE: cannot be compiled
 };
 
 struct EpiVkShader {
     ULONG magic = 0x534B5645u; // 'EVKS'
-    bool isPixel = false;
-    std::vector<UINT> rawCode;
-    std::vector<D3D11_1DDIARG_SIGNATURE_ENTRY2> inSig;
-    std::vector<D3D11_1DDIARG_SIGNATURE_ENTRY2> outSig;
-
-    // 4 shader variants indexed by (dualSource ? 1 : 0) | (a8Rtv0 ? 2 : 0)
-    EpiVkCompiledShader variants[4];
-    VkShaderModule variantMods[4] = {};
+    uint32_t id = 0;
+    EpiVkShaderSource src;
+    bool soOnly = false;                    // geometry shader object that only adds stream output to the stage before
+    std::vector<std::unique_ptr<EpiVkVariant>> variants;
 };
 
 struct EpiVkInputLayout {
     ULONG magic = 0x4C4B5645u; // 'EVKL'
     std::vector<D3D10DDIARG_INPUT_ELEMENT_DESC> elems;
+    uint32_t slotMask = 0;
 };
 
 struct EpiVkBlendState {
@@ -222,46 +228,76 @@ struct EpiVkSampler {
     VkSampler sampler = VK_NULL_HANDLE;
 };
 
+// ---- Queries ----
+
+// Vulkan allows one active query per type and command buffer, D3D any number that overlap in any way. The time line is
+// cut into segments at every begin and end, and each query adds up the segments it covers.
+enum EpiVkQueryClass : uint32_t { EpiVkQcOcclusion, EpiVkQcPipeline, EpiVkQcStream0, EpiVkQcStream1, EpiVkQcStream2,
+                                  EpiVkQcStream3, EpiVkQcCount };
+
 struct EpiVkQuery {
     ULONG magic = 0x514B5645u; // 'EVKQ'
     D3D10DDI_QUERY type = D3D10DDI_QUERY_EVENT;
-    uint64_t targetSubmit = 0;
+    uint32_t classes = 0;        // bit per EpiVkQueryClass
+    bool active = false;
+    uint64_t endSerial = 0;      // the result is complete once this command buffer has run
+    uint64_t data[11] = {};
+    uint64_t stream[4][2] = {};  // primitives written, primitives needed
 };
 
+struct EpiVkQuerySegment {
+    uint32_t cls, slot;
+    std::vector<EpiVkQuery*> users;
+};
+
+struct EpiVkQueryClassState {
+    std::vector<EpiVkQuery*> active;
+    VkQueryPool pool = VK_NULL_HANDLE;
+    uint32_t used = 0;           // slots used by this command buffer
+    int32_t open = -1;           // slot of the segment being recorded
+};
+
+// ---- Pipelines ----
+
 struct EpiVkPipeKey {
-    EpiVkShader* vs;
-    EpiVkShader* ps;
-    EpiVkInputLayout* il;
-    EpiVkBlendState* blend;
-    EpiVkDepthStencilState* dss;
-    EpiVkRasterizerState* rast;
-    VkPrimitiveTopology topo;
-    UINT rtvCount;
+    const void* shader[5];       // VS, PS, GS, HS, DS by EpiVkStage
+    const void* il;
+    const void* blend;
+    const void* dss;
+    const void* rast;
+    uint32_t topology;           // D3D10_DDI_PRIMITIVE_TOPOLOGY
+    uint32_t sampleMask;
     VkFormat rtvFmt[8];
     VkFormat dsvFmt;
-    bool dualSrc;
-    bool a8Rtv0;
-    UINT vbStrides[16];
-    uint16_t vbMask;
+    uint8_t rtvCount, a8Mask, x8Mask, samples;
+    uint8_t readOnlyDs;          // bit 0 depth, bit 1 stencil
+    uint8_t dualSource, pad[2];
+    uint32_t vbStride[32];
 
     bool operator==(const EpiVkPipeKey& o) const { return memcmp(this, &o, sizeof(*this)) == 0; }
 };
 
 struct EpiVkPipeKeyHash {
     size_t operator()(const EpiVkPipeKey& k) const {
-        const uint8_t* p = reinterpret_cast<const uint8_t*>(&k);
+        const uint32_t* p = reinterpret_cast<const uint32_t*>(&k);
         uint64_t h = 14695981039346656037ULL;
-        for (size_t i = 0; i < sizeof(k); ++i) { h ^= p[i]; h *= 1099511628211ULL; }
-        return (size_t)h;
+        for (size_t i = 0; i < sizeof(k) / sizeof(uint32_t); ++i) { h ^= p[i]; h *= 1099511628211ULL; }
+        return (size_t)(h ^ (h >> 32));
     }
 };
+static_assert(sizeof(EpiVkPipeKey) % sizeof(uint32_t) == 0, "hashed by dword");
 
 struct EpiVkPipeEntry {
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
-    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;   // VK_NULL_HANDLE: creation failed, the draws are dropped
     std::vector<EpiVkShaderBinding> bindings;
+    uint32_t viewports = 1;
+    bool hasXfb = false;
+    bool writesUav = false;
 };
+
+// ---- Device ----
 
 // Time from vkQueueSubmit to the end of the fence wait
 struct EpiVkLatency {
@@ -270,6 +306,34 @@ struct EpiVkLatency {
     static constexpr uint32_t c_Buckets = (uint32_t)(sizeof(c_EdgeUs) / sizeof(c_EdgeUs[0])) + 1u;
     uint32_t bucket[c_Buckets] = {};
     uint32_t count = 0, over50Ms = 0, maxUs = 0;
+};
+
+struct EpiVkStageBind {
+    EpiVkShader* sh = nullptr;
+    EpiVkResource* cb[EPI_VK_CB_SLOTS] = {};
+    UINT cbFirst[EPI_VK_CB_SLOTS] = {};     // in 16-byte constants
+    UINT cbCount[EPI_VK_CB_SLOTS] = {};
+    EpiVkView* srv[EPI_VK_SRV_SLOTS] = {};
+    EpiVkSampler* smp[EPI_VK_SMP_SLOTS] = {};
+};
+
+enum EpiVkDirty : uint32_t {
+    EpiVkDirtyPipeline = 1u,     // something that the graphics pipeline depends on
+    EpiVkDirtyDynamic = 2u,      // viewports, scissors, blend constants, stencil reference
+    EpiVkDirtyVertex = 4u,       // vertex and index buffers
+    EpiVkDirtyBindings = 8u,     // descriptors of the graphics stages
+    EpiVkDirtyCompute = 16u,     // compute pipeline and descriptors
+    EpiVkDirtyAll = 31u,
+};
+
+struct EpiVkAccess {
+    EpiVkResource* res;
+    bool write;
+};
+
+struct EpiVkTrash {
+    VkObjectType type;
+    uint64_t handle;
 };
 
 struct EpiVkDevice {
@@ -287,60 +351,94 @@ struct EpiVkDevice {
     D3DKMT_HANDLE hPagingQueue = 0;
     D3DKMT_HANDLE hPagingFence = 0;
 
-    // Vulkan device state
+    // Vulkan device
     EpiVkFuncs vk;
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice physDev = VK_NULL_HANDLE;
-    VkPhysicalDeviceProperties physProps = {};
-    VkPhysicalDeviceFeatures physFeats = {};
+    VkPhysicalDeviceLimits limits = {};
+    VkPhysicalDeviceFeatures feats = {};
     VkPhysicalDeviceMemoryProperties memProps = {};
+    EpiVkShaderCaps shaderCaps;
+    bool hasXfb = false, hasDivisor = false, hasCustomBorder = false;
     uint32_t queueFamily = 0;
     VkDevice dev = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;
     VkCommandPool cmdPool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
-    VkDescriptorPool descPool = VK_NULL_HANDLE;
+    VkPipelineCache pipelineCache = VK_NULL_HANDLE;
+    VkSampler defaultSampler = VK_NULL_HANDLE;
+    std::unordered_map<uint32_t, VkFormatProperties> formatProps;
+
     bool cmdRecording = false;
     bool inRendering = false;
     bool deviceLost = false;
     bool ready = false;        // CreateDevice has succeeded; before that, errors only make it fail
+    LONG probeWord = 0;        // probe result this device relies on
     // The device was lost while the GPU could still be running the last command buffer. vk then has stubs in place of
     // the functions that destroy or free something (vkLive has the real ones), so everything in use is leaked.
     bool gpuPending = false;
     EpiVkFuncs vkLive;
-    uint64_t completedSubmit = 0;
+
+    uint64_t serial = 1;       // of the command buffer that is recorded now or next
+    uint64_t completed = 0;    // all command buffers up to this one have finished
+    uint64_t epoch = 1;        // starts again at every memory barrier
+    uint64_t passId = 0;       // counts render passes
+    UINT passWidth = 0, passHeight = 0, passLayers = 0;
     EpiVkLatency latency;
     ULONGLONG latencyLogged = GetTickCount64();
 
-    // Ring staging / dynamic uniform & vertex buffer (16 MB persistently mapped)
-    VkBuffer ringBuf = VK_NULL_HANDLE;
-    VkDeviceMemory ringMem = VK_NULL_HANDLE;
-    uint8_t* ringMapped = nullptr;
+    EpiVkStore bltStore;       // frames on their way into a redirection surface
+    VkImage bltImg = VK_NULL_HANDLE;               // the same, converted to its format
+    VkDeviceMemory bltImgMem = VK_NULL_HANDLE;
+    VkFormat bltImgFmt = VK_FORMAT_UNDEFINED;
+    UINT bltImgW = 0, bltImgH = 0;
+    EpiVkUse bltImgUse;
+
+    // Transient uploads. Starts again at every submit.
+    EpiVkSlab ring;
     uint64_t ringSize = 0;
     uint64_t ringPos = 0;
-    std::vector<EpiVkResource*> ringBackedBuffers;
-    // Typed-buffer views into the ring; valid until the command buffer that uses them has completed
-    std::vector<VkBufferView> ringBufViews;
 
-    // Dummy fallback descriptors so unbound shader slots are always valid
-    VkBuffer dummyBuf = VK_NULL_HANDLE;
-    VkDeviceMemory dummyBufMem = VK_NULL_HANDLE;
-    VkBufferView dummyBufView = VK_NULL_HANDLE;
-    VkImage dummyImg = VK_NULL_HANDLE;
-    VkDeviceMemory dummyImgMem = VK_NULL_HANDLE;
-    VkImageView dummyImgView = VK_NULL_HANDLE;
-    VkSampler dummySampler = VK_NULL_HANDLE;
+    // Append/consume counters and filled sizes of stream output targets: one dword every 16 bytes. Slot 0 is unused.
+    EpiVkSlab counters;
+    EpiVkUse counterUse;
+    uint64_t counterLastUse = 0;
+    uint32_t countersUsed = 1;
+    std::vector<uint32_t> freeCounters;
 
-    // Tracked KMD-backed resources (so Flush/Present syncs modified shared/primary textures)
+    // Resources that the draw or dispatch under construction uses
+    std::vector<EpiVkAccess> uses;
+    bool usesCounters = false, writesCounters = false;
+
+    // Arguments of vkUpdateDescriptorSets, kept to avoid allocations
+    std::vector<VkWriteDescriptorSet> writes;
+    std::vector<VkDescriptorBufferInfo> writeBufs;
+    std::vector<VkDescriptorImageInfo> writeImgs;
+    std::vector<VkBufferView> writeViews;
+
+    std::vector<VkDescriptorPool> descPools;
+    uint32_t descPool = 0;     // the one in use
+
+    // Objects that the command buffer may still use, freed after the next submit
+    std::vector<EpiVkTrash> trash;
+    uint64_t trashBytes = 0;
+
+    // Resources with a KMD allocation
     std::vector<EpiVkResource*> kmdResources;
 
-    // Pipeline cache
     std::unordered_map<EpiVkPipeKey, EpiVkPipeEntry, EpiVkPipeKeyHash> pipeCache;
+    std::unordered_map<const EpiVkShader*, EpiVkPipeEntry> computeCache;
+    uint32_t shaderIds = 0;
 
-    // Bound D3D11 graphics state
-    EpiVkShader* vs = nullptr;
-    EpiVkShader* ps = nullptr;
+    // D3D11 state
+    uint32_t dirty = EpiVkDirtyAll;
+    EpiVkPipeEntry* pipe = nullptr;          // valid while EpiVkDirtyPipeline is not set
+    EpiVkPipeEntry* boundPipe = nullptr;     // bound in the command buffer, with its descriptors
+    EpiVkPipeEntry* boundCompute = nullptr;
+    EpiVkStageBind stage[EPI_VK_STAGES];     // by EpiVkStage
+    EpiVkView* omUav[EPI_VK_UAV_SLOTS] = {};
+    EpiVkView* csUav[EPI_VK_UAV_SLOTS] = {};
     EpiVkInputLayout* il = nullptr;
     EpiVkBlendState* blend = nullptr;
     float blendFactor[4] = { 1, 1, 1, 1 };
@@ -350,26 +448,16 @@ struct EpiVkDevice {
     EpiVkRasterizerState* rast = nullptr;
     D3D10_DDI_PRIMITIVE_TOPOLOGY topology = D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 
-    EpiVkResource* vbs[16] = {};
-    UINT vbStrides[16] = {};
-    UINT vbOffsets[16] = {};
+    EpiVkResource* vb[32] = {};
+    UINT vbStride[32] = {};
+    UINT vbOffset[32] = {};
     EpiVkResource* ib = nullptr;
     DXGI_FORMAT ibFormat = DXGI_FORMAT_R16_UINT;
     UINT ibOffset = 0;
 
-    EpiVkResource* vsCb[16] = {};
-    UINT vsCbFirst[16] = {};
-    UINT vsCbCount[16] = {};
-    EpiVkView* vsSrv[32] = {};
-    EpiVkSampler* vsSmp[16] = {};
+    EpiVkResource* so[4] = {};
 
-    EpiVkResource* psCb[16] = {};
-    UINT psCbFirst[16] = {};
-    UINT psCbCount[16] = {};
-    EpiVkView* psSrv[32] = {};
-    EpiVkSampler* psSmp[16] = {};
-
-    EpiVkView* rtvs[8] = {};
+    EpiVkView* rtv[8] = {};
     UINT rtvCount = 0;
     EpiVkView* dsv = nullptr;
 
@@ -378,9 +466,19 @@ struct EpiVkDevice {
     D3D10_DDI_RECT scissors[16] = {};
     UINT scCount = 0;
 
+    // Queries
+    EpiVkQueryClassState qc[EpiVkQcCount];
+    std::vector<EpiVkQuerySegment> segments;       // of this command buffer
+    VkQueryPool timestampPool = VK_NULL_HANDLE;
+    std::vector<EpiVkQuery*> timestamps;           // by slot, of this command buffer
+    EpiVkQuery* predicate = nullptr;
+    BOOL predicateValue = FALSE;
+    bool predicateKnown = true, predicateSkips = false;
+
     // Counters for diagnostics
-    LONG cntDraws = 0, cntClears = 0, cntCopies = 0, cntPresents = 0, cntSubmits = 0, cntPipelines = 0;
+    LONG cntDraws = 0, cntDispatches = 0, cntClears = 0, cntCopies = 0, cntPresents = 0, cntSubmits = 0, cntPipelines = 0,
+         cntPasses = 0, cntStale = 0;
 };
 
 HRESULT EpiVkCreateDeviceImpl(EpiVkAdapter* a, D3D10DDIARG_CREATEDEVICE* p);
-bool EpiVkGpuUsable();
+bool EpiVkGpuUsable(LONG* probeWord);

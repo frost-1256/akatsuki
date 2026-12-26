@@ -590,7 +590,7 @@ epi_bo_init(struct tu_device *dev, struct vk_object_base *base,
 
    struct epi_alloc_desc desc = {};
    desc.magic = EPI_ALLOC_MAGIC;
-   /* Uncached WC Aperture (256 MB) so 128 MB contiguous VidMem stays free for scanout primaries. */
+   /* Uncached aperture-only memory, so the 128 MB contiguous VidMem stays free for scanout primaries. */
    desc.flags = EPI_ALLOC_CPUVIS | EPI_ALLOC_APERTURE;
    desc.width = 1024;
    desc.height = (uint32_t)(alloc_size / 4096ull);
@@ -1006,6 +1006,7 @@ tu_knl_epinephrine_load(struct tu_instance *instance)
 
    bool found = false;
    LUID found_luid = {};
+   uint64_t found_heap = 0;
    struct epi_adapter_private_info found_info = {};
 
    for (ULONG i = 0; i < ea.NumAdapters; ++i) {
@@ -1019,6 +1020,13 @@ tu_knl_epinephrine_load(struct tu_instance *instance)
          found = true;
          found_luid = list[i].AdapterLuid;
          found_info = info;
+
+         D3DKMT_SEGMENTSIZEINFO seg = {};
+         q.Type = KMTQAITYPE_GETSEGMENTSIZE;
+         q.pPrivateDriverData = &seg;
+         q.PrivateDriverDataSize = sizeof(seg);
+         if (NT_SUCCESS(D3DKMTQueryAdapterInfo(&q)))
+            found_heap = seg.SharedSystemMemorySize;
       }
       D3DKMT_CLOSEADAPTER ca = { list[i].hAdapter };
       D3DKMTCloseAdapter(&ca);
@@ -1068,7 +1076,12 @@ tu_knl_epinephrine_load(struct tu_instance *instance)
    device->sync_types[1] = &device->timeline_type.sync;
    device->sync_types[2] = NULL;
 
-   device->heap.size = 256ull * 1024 * 1024;
+   /* BOs are system memory: with GpuMmu, VidMm maps aperture-only allocations straight into the page tables and
+    * neither the size nor the commit limit of the aperture segment applies. Turnip checks this size against all
+    * the memory of the process, and DWM keeps an image for every surface of every window, so a small fixed heap
+    * makes it fail with VK_ERROR_OUT_OF_DEVICE_MEMORY (DWM then exits with STATUS_FATAL_MEMORY_EXHAUSTION).
+    */
+   device->heap.size = found_heap ? found_heap : tu_get_system_heap_size(device);
    device->heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
 
    device->has_set_iova = false;

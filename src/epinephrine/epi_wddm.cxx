@@ -17,6 +17,10 @@
 #include "epi_wddm.hxx"
 
 #define EPI_WDDM_TAG 'dWpE'
+// Expose 2 execution nodes (0=3D+Paging, 1=Copy) so dxgmms2 sees PhysicalNodes=2 (!= 1) and avoids a Windows 11
+// dxgmms2!VidSchiSelectContext bug where PhysicalNodes==1 skips the ready bitmap while VidSchiReadyToRun checks
+// TotalNodes==2 (physical + software node), livelocking under SchedulerLock (+0x6C0) until BugCheck 0x133.
+#define EPI_WDDM_NODES 2u
 
 // ntifs.h (documented; not declared by the headers this driver includes)
 extern "C" NTSYSAPI NTSTATUS NTAPI ZwWaitForSingleObject(_In_ HANDLE Handle, _In_ BOOLEAN Alertable,
@@ -47,6 +51,7 @@ typedef struct _EPI_DMA_SUB
     ULONG      Start, End;
     ULONGLONG  DmaVa;            // W-5a: virtual command buffer GPU VA (SubmitCommandVirtual, !Paging)
     UINT       Fence;
+    UINT       Node;
     ULONG      Kind;
     BOOLEAN    Paging;
     EPI_PAGING_SLOT* Slot;
@@ -166,16 +171,18 @@ struct _EPI_WDDM
     LIST_ENTRY  Queue;
     LIST_ENTRY  Free;
     EPI_DMA_SUB Subs[EPI_WDDM_QUEUE_LENGTH];
-    BOOLEAN     PreemptPending;
-    UINT        PreemptFence;
+    BOOLEAN     PreemptPending[EPI_WDDM_NODES];
+    UINT        PreemptFence[EPI_WDDM_NODES];
     volatile LONG FaultPublished;
     ULONG FirstRange[10];
     ULONG FirstFault[12]; // site, fence, range, parser cursor, header and counters; no pointers
     volatile LONG PagingErrorMask;  // WddmPagingErrorMask, bit per site
-    ULONG       ResetEpoch;    // QueueLock
+    ULONG       ResetEpoch[EPI_WDDM_NODES];    // QueueLock
     volatile LONG ResetState;  // zero = accepting work, see wddm/reset.inc
+    volatile LONG ResetNodeMask; // bit (1 << node) set while that node is resetting (scopes notification/submit gating)
     KEVENT WorkerIdle;         // notification event; transition to busy under QueueLock
-    volatile LONG LastDoneFence;
+    volatile LONG LastDoneFence[EPI_WDDM_NODES];
+    volatile LONG LastSubmitFenceNode[EPI_WDDM_NODES];
     // Worker
     KEVENT        WorkEvent;
     PKTHREAD      Thread;
@@ -434,7 +441,13 @@ DXGKDDI_SUBMITCOMMANDVIRTUAL           EpiWddmSubmitCommandVirtual;
 static BOOLEAN EpiWddmNotifySync(_In_opt_ PVOID Context)   // DIRQL, synchronized with the ISR
 {
     EPI_WDDM* W = static_cast<EPI_WDDM*>(Context);
-    if (W->ResetState) { return FALSE; }
+    const UINT node = (W->Notify.InterruptType == DXGK_INTERRUPT_DMA_PREEMPTED)
+        ? W->Notify.DmaPreempted.NodeOrdinal
+        : W->Notify.DmaCompleted.NodeOrdinal;
+    if (node < EPI_WDDM_NODES && (InterlockedCompareExchange(&W->ResetNodeMask, 0, 0) & (LONG)(1u << node)))
+    {
+        return FALSE;
+    }
     EpiFenceFinalize(W);
     W->Dxgk->DxgkCbNotifyInterrupt(W->Dxgk->DeviceHandle, &W->Notify);
     return W->Dxgk->DxgkCbQueueDpc(W->Dxgk->DeviceHandle);

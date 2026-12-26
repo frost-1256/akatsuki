@@ -6,8 +6,10 @@ c_ld = 'lld-link'
 cpp_ld = 'lld-link'
 
 [built-in options]
-c_args = ['-Wno-unused-command-line-argument', '-D_CRT_SECURE_NO_WARNINGS']
-cpp_args = ['-Wno-unused-command-line-argument', '-D_CRT_SECURE_NO_WARNINGS']
+# Enum bitfields are signed in the Microsoft ABI and sign-extend values that need the top bit. Mesa packs such values
+# into registers, so do not let one in.
+c_args = ['-Wno-unused-command-line-argument', '-D_CRT_SECURE_NO_WARNINGS', '-Werror=signed-enum-bitfield']
+cpp_args = ['-Wno-unused-command-line-argument', '-D_CRT_SECURE_NO_WARNINGS', '-Werror=signed-enum-bitfield']
 
 [host_machine]
 system = 'windows'

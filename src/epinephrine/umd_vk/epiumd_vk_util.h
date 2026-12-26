@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: MIT
+// Epinephrine Vulkan-backed D3D11 UMD (epiumd_vk.dll) - arithmetic and bookkeeping that needs neither D3D nor Vulkan.
+// tools/smmu_test/umd_vk_test.cxx runs all of it on the host.
+#pragma once
+
+#include <stdint.h>
+#include <windows.h>
+
+// ---- Shader stages and descriptor bindings ----
+
+enum class EpiVkStage : uint8_t { Vs = 0, Ps = 1, Gs = 2, Hs = 3, Ds = 4, Cs = 5 };
+static const uint32_t EPI_VK_STAGES = 6u;
+
+enum class EpiVkBindingKind : uint8_t {
+    Cbv = 0,
+    SrvImage = 1,
+    SrvTexelBuffer = 2,
+    SrvStorageBuffer = 3,
+    Sampler = 4,
+    UavImage = 5,
+    UavTexelBuffer = 6,
+    UavStorageBuffer = 7,
+    UavCounter = 8,
+};
+
+static const uint32_t EPI_VK_CB_SLOTS = 16u;
+static const uint32_t EPI_VK_SRV_SLOTS = 128u;
+static const uint32_t EPI_VK_SMP_SLOTS = 16u;
+static const uint32_t EPI_VK_UAV_SLOTS = 64u;
+static const uint32_t EPI_VK_BINDINGS = 1024u;
+
+// Everything lives in descriptor set 0. One block of 64 per stage: CBV +0..15, SRV 0..31 +16..47, sampler +48..63.
+//   VS and CS 0..63, PS 64..127, UAV 128..191, UAV counter 192..255, GS 256..319, HS 320..383, DS 384..447
+// SRV 32..127 follow from 448, 96 per stage. UAVs are shared by the graphics stages, as in D3D11. CS never shares a
+// pipeline with VS.
+static inline uint32_t EpiVkBindingIndex(EpiVkStage stage, EpiVkBindingKind kind, uint32_t slot)
+{
+    static const uint16_t c_Base[EPI_VK_STAGES] = { 0u, 64u, 256u, 320u, 384u, 0u };
+    const uint32_t base = c_Base[(uint32_t)stage];
+    switch (kind) {
+    case EpiVkBindingKind::Cbv:              return base + (slot & 15u);
+    case EpiVkBindingKind::Sampler:          return base + 48u + (slot & 15u);
+    case EpiVkBindingKind::UavImage:
+    case EpiVkBindingKind::UavTexelBuffer:
+    case EpiVkBindingKind::UavStorageBuffer: return 128u + (slot & 63u);
+    case EpiVkBindingKind::UavCounter:       return 192u + (slot & 63u);
+    default:                                 break;
+    }
+    slot &= 127u;
+    if (slot < 32u) return base + 16u + slot;
+    return 448u + (stage == EpiVkStage::Cs ? 0u : (uint32_t)stage) * 96u + (slot - 32u);
+}
+
+// ---- Linear layouts ----
+
+// First byte of a row of texel blocks in application memory. The runtime passes the distance between two depth slices;
+// it is only 0 for data that has a single slice.
+static inline uint64_t EpiVkSourceOffset(uint32_t slice, uint32_t row, uint32_t rowPitch, uint32_t slicePitch, uint32_t rowsPerSlice)
+{
+    const uint64_t slicePitchBytes = slicePitch ? slicePitch : (uint64_t)rowPitch * rowsPerSlice;
+    return (uint64_t)slice * slicePitchBytes + (uint64_t)row * rowPitch;
+}
+
+// Row pitch for copies between our own linear memory and an image. A6xx can only copy a linear surface in one go when
+// its pitch is 64-byte aligned; otherwise Turnip needs several passes or even one blit per row.
+static inline uint32_t EpiVkLinearPitch(uint32_t rowBytes, uint32_t blockBytes)
+{
+    return (blockBytes != 0u && 64u % blockBytes == 0u) ? ((rowBytes + 63u) & ~63u) : rowBytes;
+}
+
+// Vulkan wants buffer offsets of image copies to be a multiple of the texel block, which 256 is not for 12-byte texels.
+static inline uint32_t EpiVkLinearAlign(uint32_t blockBytes)
+{
+    return (blockBytes != 0u && 256u % blockBytes == 0u) ? 256u : 768u;
+}
+
+static inline uint64_t EpiVkAlignUp(uint64_t v, uint64_t a) { return (v + a - 1u) / a * a; }
+
+static inline uint32_t EpiVkMipDim(uint32_t v, uint32_t mip) { v >>= mip; return v ? v : 1u; }
+
+struct EpiVkLinearDesc {
+    uint32_t width, height, depth, mips, layers;
+    uint32_t blockW, blockH, blockBytes;
+};
+
+struct EpiVkLinearSub {
+    uint64_t offset;
+    uint64_t bytes;
+    uint32_t rowPitch, slicePitch, rows, slices;
+};
+
+static inline EpiVkLinearSub EpiVkLinearMip(const EpiVkLinearDesc& d, uint32_t mip)
+{
+    EpiVkLinearSub s = {};
+    const uint32_t rowBytes = (EpiVkMipDim(d.width, mip) + d.blockW - 1u) / d.blockW * d.blockBytes;
+    s.rowPitch = EpiVkLinearPitch(rowBytes, d.blockBytes);
+    s.rows = (EpiVkMipDim(d.height, mip) + d.blockH - 1u) / d.blockH;
+    s.slices = EpiVkMipDim(d.depth, mip);
+    s.slicePitch = s.rowPitch * s.rows;
+    s.bytes = (uint64_t)s.slicePitch * s.slices;
+    return s;
+}
+
+// Position of a D3D subresource in a buffer that holds all of them, mip after mip, layer after layer.
+static inline EpiVkLinearSub EpiVkLinearSubresource(const EpiVkLinearDesc& d, uint32_t sub)
+{
+    const uint64_t align = EpiVkLinearAlign(d.blockBytes);
+    const uint32_t mip = sub % d.mips, layer = sub / d.mips;
+    uint64_t layerBytes = 0, mipOffset = 0;
+    for (uint32_t m = 0; m < d.mips; ++m) {
+        if (m == mip) mipOffset = layerBytes;
+        layerBytes += EpiVkAlignUp(EpiVkLinearMip(d, m).bytes, align);
+    }
+    EpiVkLinearSub s = EpiVkLinearMip(d, mip);
+    s.offset = layerBytes * layer + mipOffset;
+    return s;
+}
+
+static inline uint64_t EpiVkLinearTotal(const EpiVkLinearDesc& d)
+{
+    const EpiVkLinearSub last = EpiVkLinearSubresource(d, d.mips * d.layers - 1u);
+    return EpiVkAlignUp(last.offset + last.bytes, EpiVkLinearAlign(d.blockBytes));
+}
+
+// ---- Buffer views ----
+
+struct EpiVkByteRange { uint64_t offset, bytes; };   // bytes == 0: nothing of the view is inside the buffer
+
+// Elements are the structure stride for structured views, 4 bytes for raw ones and the texel size for typed ones.
+static inline uint32_t EpiVkViewElementBytes(bool raw, bool structured, uint32_t structureBytes, uint32_t texelBytes)
+{
+    if (raw) return 4u;
+    if (structured && structureBytes) return structureBytes;
+    return texelBytes ? texelBytes : 4u;
+}
+
+static inline EpiVkByteRange EpiVkViewRange(uint32_t firstElement, uint32_t elements, uint32_t elementBytes, uint64_t bufferBytes)
+{
+    EpiVkByteRange r = { (uint64_t)firstElement * elementBytes, 0 };
+    if (r.offset >= bufferBytes) return r;
+    const uint64_t want = (uint64_t)elements * elementBytes, have = bufferBytes - r.offset;
+    r.bytes = want < have ? want : have;
+    return r;
+}
+
+// ---- Renaming of linear memory ----
+
+// A resource owns `count` copies of its contents and the CPU writes to the current one. The slices first..cur (cyclic)
+// were handed out to the command buffer `serial`. Submits are synchronous, so all others are free.
+struct EpiVkSlices {
+    uint32_t count = 0;
+    uint32_t cur = 0;
+    uint32_t first = 0;
+    uint64_t serial = 0;
+    uint64_t lastUse = 0;     // command buffer that last used the current slice
+};
+
+static const uint32_t EPI_VK_NO_SLICE = 0xFFFFFFFFu;
+
+// Slice for new contents, or EPI_VK_NO_SLICE when this command buffer uses all of them.
+static inline uint32_t EpiVkNextSlice(EpiVkSlices& s, uint64_t serial)
+{
+    if (s.lastUse != serial) return s.cur;
+    if (s.serial != serial) { s.serial = serial; s.first = s.cur; }
+    const uint32_t next = (s.cur + 1u) % s.count;
+    return next == s.first ? EPI_VK_NO_SLICE : next;
+}
+
+// More memory after EPI_VK_NO_SLICE: returns the first new slice.
+static inline uint32_t EpiVkAddSlices(EpiVkSlices& s, uint32_t added)
+{
+    const uint32_t next = s.count;
+    s.count += added;
+    s.first = 0;
+    return next;
+}
+
+static inline void EpiVkSelectSlice(EpiVkSlices& s, uint32_t index)
+{
+    if (index == s.cur) return;
+    s.cur = index;
+    s.lastUse = 0;
+}
+
+// Number of slices to add, or 0 when the resource has enough memory and a submit is the better way to free some.
+static inline uint32_t EpiVkSliceGrowth(uint32_t count, uint64_t sliceBytes)
+{
+    const uint64_t maxBytes = 16u << 20, maxStep = 4u << 20;
+    if (count * sliceBytes >= maxBytes) return 0;
+    const uint64_t step = maxStep / sliceBytes, want = (uint64_t)count * 3u;
+    const uint64_t n = want < step ? want : step;
+    return n ? (uint32_t)n : 1u;
+}
+
+// ---- CPU copies of surfaces that another process reads ----
+
+// Sequence lock: the counter is odd while somebody writes. Each writer advances to a distinct odd token so an earlier
+// overlapping writer cannot mark the lock even while a newer writer is still active, while a writer that died in the
+// middle is still repaired by the next one.
+static inline LONG EpiVkWriteBegin(volatile LONG* writer)
+{
+    for (;;) {
+        const LONG cur = InterlockedCompareExchange(writer, 0, 0);
+        const LONG next = (cur & 1) ? (LONG)((uint32_t)cur + 2u) : (LONG)((uint32_t)cur + 1u);
+        if (InterlockedCompareExchange(writer, next, cur) == cur) return next;
+    }
+}
+static inline void EpiVkWriteEnd(volatile LONG* writer, LONG token)
+{
+    MemoryBarrier();
+    // Normal path: we are the latest writer; flip odd token -> even token+1.
+    // Reverse-order overlap: if a newer writer already finished and left the counter even, bump it by +2 so any
+    // reader that started during our tail copy fails EpiVkReadEnd and retries.
+    for (;;) {
+        const LONG cur = InterlockedCompareExchange(writer, (LONG)((uint32_t)token + 1u), token);
+        if (cur == token || (cur & 1) != 0) return;
+        if (InterlockedCompareExchange(writer, (LONG)((uint32_t)cur + 2u), cur) == cur) return;
+    }
+}
+
+static inline bool EpiVkReadBegin(volatile LONG* writer, LONG* token)
+{
+    *token = InterlockedCompareExchange(writer, 0, 0);
+    return (*token & 1) == 0;
+}
+static inline bool EpiVkReadEnd(volatile LONG* writer, LONG token)
+{
+    MemoryBarrier();
+    return InterlockedCompareExchange(writer, 0, 0) == token;
+}
+
+// ---- Presents into a redirection surface ----
+
+struct EpiVkBltPlacement { uint32_t x, y, width, height; };
+
+// DXGI names the redirection surface of the window as the destination but not where its client area lies. The frame has
+// equal borders left, right and below; whatever remains is above the client area.
+static inline EpiVkBltPlacement EpiVkPlaceClientArea(uint32_t srcW, uint32_t srcH, uint32_t dstW, uint32_t dstH)
+{
+    EpiVkBltPlacement p = {};
+    p.width = srcW < dstW ? srcW : dstW;
+    p.height = srcH < dstH ? srcH : dstH;
+    p.x = (dstW - p.width) / 2u;
+    p.y = (dstH > p.height + p.x) ? (dstH - p.height - p.x) : 0u;
+    return p;
+}
+
+// ---- Multisampling ----
+
+static inline uint32_t EpiVkSampleMask(uint32_t mask, uint32_t samples)
+{
+    return samples >= 32u ? mask : (mask & ((1u << samples) - 1u));
+}
+
+// ---- GPU memory hazards ----
+
+// All dependencies inside a command buffer use one full memory barrier, which starts a new epoch. A resource only has
+// to remember in which epoch it was last read and written.
+struct EpiVkUse {
+    uint64_t read = 0;
+    uint64_t write = 0;
+};
+
+static inline bool EpiVkNeedsBarrier(const EpiVkUse& u, uint64_t epoch, bool write)
+{
+    return u.write == epoch || (write && u.read == epoch);
+}
+
+static inline void EpiVkMarkUse(EpiVkUse& u, uint64_t epoch, bool write)
+{
+    if (write) u.write = epoch;
+    else u.read = epoch;
+}
+
+// ---- GPU probe state ----
+
+// Bits 0..1: 0 not known, 1 the GPU works, 2 it does not. The other bits count the probes, so that news about an old
+// probe never replaces the result of a newer one.
+static inline LONG EpiVkProbeResult(LONG word) { return word & 3; }
+static inline LONG EpiVkProbeNext(LONG word, LONG result) { return (LONG)((((ULONG)word & ~3u) + 4u) | (ULONG)result); }
+
+// The device that was created after this probe result was lost: the next adapter tests the GPU again.
+static inline void EpiVkProbeForget(volatile LONG* state, LONG seen)
+{
+    if (EpiVkProbeResult(seen) == 1) InterlockedCompareExchange(state, seen & ~3L, seen);
+}
+
+// No device can be created although the probe succeeded: use WARP from now on, unless another thread has probed again
+// since. Losing the device during its creation may have cleared the result already.
+static inline void EpiVkProbeReject(volatile LONG* state, LONG seen)
+{
+    const LONG bad = (seen & ~3L) | 2L;
+    if (InterlockedCompareExchange(state, bad, seen) != seen) InterlockedCompareExchange(state, bad, seen & ~3L);
+}
+
+// ---- Clears of unordered access views with integer values ----
+
+static inline float EpiVkSmallFloat(uint32_t v, uint32_t mantissaBits, bool isSigned)
+{
+    const uint32_t mant = v & ((1u << mantissaBits) - 1u);
+    const uint32_t exp = (v >> mantissaBits) & 31u;
+    const uint32_t sign = isSigned ? ((v >> (mantissaBits + 5u)) & 1u) : 0u;
+    union { uint32_t u; float f; } r;
+    if (exp == 31u) {
+        r.u = 0x7F800000u | (mant << (23u - mantissaBits));
+    } else if (exp == 0u) {
+        r.f = (float)mant / (float)(1u << mantissaBits) / 16384.0f;
+    } else {
+        r.u = ((exp + 112u) << 23u) | (mant << (23u - mantissaBits));
+    }
+    r.u |= sign << 31u;
+    return r.f;
+}
+
+static inline float EpiVkUnorm(uint32_t v, uint32_t bits)
+{
+    const uint32_t max = (1u << bits) - 1u;
+    return (float)(v & max) / (float)max;
+}
+
+static inline float EpiVkSnorm(uint32_t v, uint32_t bits)
+{
+    const int32_t s = (int32_t)(v << (32u - bits)) >> (32u - bits);
+    const float f = (float)s / (float)((1u << (bits - 1u)) - 1u);
+    return f < -1.0f ? -1.0f : f;
+}
+
+// The other direction, with the rounding of D3D: to the nearest value, floats below the range become 0.
+static inline uint32_t EpiVkToSmallFloat(float f, uint32_t mantissaBits, bool isSigned)
+{
+    union { float f; uint32_t u; } v;
+    v.f = f;
+    const uint32_t sign = v.u >> 31u, mag = v.u & 0x7FFFFFFFu, inf = 31u << mantissaBits;
+    const uint32_t signBit = isSigned ? sign << (mantissaBits + 5u) : 0u;
+    if (mag > 0x7F800000u) return signBit | inf | (1u << (mantissaBits - 1u));
+    if (sign && !isSigned) return 0u;
+    if (mag >= 0x47800000u) return signBit | (mag == 0x7F800000u ? inf : inf - 1u);   // 65536 and more
+    if (mag < 0x38800000u) {                                                             // below 2^-14: denormal
+        v.u = mag;
+        return signBit | (uint32_t)(v.f * 16384.0f * (float)(1u << mantissaBits) + 0.5f);
+    }
+    const uint32_t shift = 23u - mantissaBits;
+    const uint32_t r = (mag - (112u << 23u) + (1u << (shift - 1u))) >> shift;
+    return signBit | (r >= inf ? inf - 1u : r);
+}
+
+static inline uint32_t EpiVkToUnorm(float f, uint32_t bits)
+{
+    const float max = (float)((1u << bits) - 1u);
+    return f > 0.0f ? (uint32_t)((f < 1.0f ? f : 1.0f) * max + 0.5f) : 0u;   // NaN becomes 0
+}
+
+static inline uint32_t EpiVkToSnorm(float f, uint32_t bits)
+{
+    const float max = (float)((1u << (bits - 1u)) - 1u);
+    if (!(f == f)) return 0u;
+    f = (f < -1.0f ? -1.0f : f > 1.0f ? 1.0f : f) * max;
+    return (uint32_t)(int32_t)(f < 0.0f ? f - 0.5f : f + 0.5f) & ((1u << bits) - 1u);
+}

@@ -34,7 +34,7 @@ NTSTATUS APIENTRY EpiWddmCreateContext(IN_CONST_HANDLE hDevice, INOUT_PDXGKARG_C
     if (d == NULL) { return STATUS_INVALID_PARAMETER; }
     EPI_WDDM* W = d->W;
     EpiDdi(W, EpiDdiCreateContext);
-    if (p->NodeOrdinal != 0) { EpiFail(W, EpiDdiCreateContext, STATUS_INVALID_PARAMETER); return STATUS_INVALID_PARAMETER; }
+    if (p->NodeOrdinal >= EPI_WDDM_NODES) { EpiFail(W, EpiDdiCreateContext, STATUS_INVALID_PARAMETER); return STATUS_INVALID_PARAMETER; }
     EPI_WDDM_CONTEXT* c = static_cast<EPI_WDDM_CONTEXT*>(ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*c), EPI_WDDM_TAG));
     if (c == NULL) { EpiFail(W, EpiDdiCreateContext, STATUS_NO_MEMORY); return STATUS_NO_MEMORY; }
     c->Magic = EPI_CTX_MAGIC;
@@ -230,7 +230,7 @@ static NTSTATUS EpiStdSurface(_Out_ EPI_ALLOC_DESC* d, ULONG Flags, UINT Width, 
     d->Height = Height;
     d->Pitch = EpiSurfacePitch32(Width);   // must be WARP's own stride, see epi_surface.hxx
     d->Format = Format;
-    d->SizeBytes = d->Pitch * EpiSurfaceRows(Height);
+    d->SizeBytes = EpiSurfaceBytes32(Width, Height, (Flags & EPI_ALLOC_TRAILER) != 0);
     return STATUS_SUCCESS;
 }
 
@@ -294,6 +294,7 @@ NTSTATUS APIENTRY EpiWddmGetStandardAllocationDriverData(IN_CONST_HANDLE hAdapte
         // takes STATUS_NOT_SUPPORTED as an invalid NTSTATUS (v110 ETW AzureTriage "Driver failed to generate
         // pPrivateDriverData buffer"). Textures and staging surfaces become cached CPU-visible allocations (GDI and
         // WARP both use them with the CPU); an existing system-memory surface and lookup tables are refused.
+        // Windows without flip model present into such a surface while DWM reads it: the trailer keeps them apart.
         D3DKMDT_GDISURFACEDATA* s = p->pCreateGdiSurfaceData;
         switch (s->Type)
         {
@@ -301,7 +302,7 @@ NTSTATUS APIENTRY EpiWddmGetStandardAllocationDriverData(IN_CONST_HANDLE hAdapte
         case D3DKMDT_GDISURFACE_TEXTURE_CPUVISIBLE:
         case D3DKMDT_GDISURFACE_STAGING:
         case D3DKMDT_GDISURFACE_STAGING_CPUVISIBLE:
-            st = EpiStdSurface(d, EPI_ALLOC_CPUVIS | EPI_ALLOC_CACHED, s->Width, s->Height, s->Format);
+            st = EpiStdSurface(d, EPI_ALLOC_CPUVIS | EPI_ALLOC_CACHED | EPI_ALLOC_TRAILER, s->Width, s->Height, s->Format);
             if (NT_SUCCESS(st)) { s->Pitch = d->Pitch; }
             break;
         default:
