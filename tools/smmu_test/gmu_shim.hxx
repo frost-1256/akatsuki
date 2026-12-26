@@ -1348,6 +1348,11 @@ inline NTSTATUS KeDelayExecutionThread(int, BOOLEAN, LARGE_INTEGER* interval) {
     return 0;
 }
 
+static ULONG gmuW5IrqArms = 0, gmuW5IrqDisarms = 0, gmuW5IrqWaits = 0;
+inline VOID EpiGpuIrqW5Arm() { ++gmuW5IrqArms; }
+inline VOID EpiGpuIrqW5Disarm() { ++gmuW5IrqDisarms; }
+inline VOID EpiGpuIrqW5Wait(ULONG ms) { ++gmuW5IrqWaits; testInterruptTime += static_cast<ULONGLONG>(ms) * 10000ULL; }
+
 #ifndef STATUS_DEVICE_NOT_READY
 #define STATUS_DEVICE_NOT_READY (-11)
 #endif

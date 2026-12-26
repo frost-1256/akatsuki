@@ -17,7 +17,21 @@ struct EPI_GPU_IRQ_STATE {
 };
 // Default .data/.bss (nonpaged), independent of the pageable session allocation.
 EPI_GPU_IRQ_STATE g_EpiGpuIrqState={};
+#ifndef EPI_GPU_IRQ_HOST_TEST
+static KEVENT g_EpiW5IrqEvent;
+static KDPC g_EpiW5IrqDpc;
+static volatile LONG g_EpiW5IrqInit=0;
+#endif
+static volatile LONG g_EpiW5IrqArmed=0;
+static volatile LONG g_EpiW5IrqWakes=0;
 struct EPI_GPU_IRQ_ARM { volatile ULONG* Gpu; volatile ULONG* Fence; };
+#ifndef EPI_GPU_IRQ_HOST_TEST
+__declspec(noinline) static VOID EpiGpuW5DpcRoutine(PKDPC,PVOID,PVOID,PVOID)
+{
+    InterlockedIncrement(&g_EpiW5IrqWakes);
+    KeSetEvent(&g_EpiW5IrqEvent,IO_NO_INCREMENT,FALSE);
+}
+#endif
 __declspec(noinline) BOOLEAN EpiGpuIrqReadyFn(PVOID) { return TRUE; }
 __declspec(noinline) BOOLEAN EpiGpuIrqArmFn(PVOID Context)
 {
@@ -33,6 +47,7 @@ __declspec(noinline) BOOLEAN EpiGpuIrqArmFn(PVOID Context)
 __declspec(noinline) BOOLEAN EpiGpuIrqDisarmFn(PVOID)
 {
     auto& s=g_EpiGpuIrqState;
+    InterlockedExchange(&g_EpiW5IrqArmed,0);
     InterlockedExchange(&s.Armed,0); KeMemoryBarrier();
     s.Gpu=NULL; s.Fence=NULL; return TRUE;
 }
@@ -45,8 +60,14 @@ __declspec(noinline) BOOLEAN EpiGpuIsr(EPI_GPU_ISR_RESULT* Result)
     if (status==0) { return FALSE; }
     WRITE_REGISTER_ULONG(gpu+0x37,status);
     const ULONG after=READ_REGISTER_ULONG(gpu+0x201);
+    const BOOLEAN w5=(InterlockedCompareExchange(&g_EpiW5IrqArmed,0,0)!=0) ? TRUE : FALSE;
     Result->FenceSeq=*s.Fence; Result->Int0=status; Result->Error=FALSE;
-    Result->Reserved[0]=Result->Reserved[1]=Result->Reserved[2]=0;
+    Result->Reserved[0]=w5 ? 1UL : 0UL; Result->Reserved[1]=Result->Reserved[2]=0;
+#ifndef EPI_GPU_IRQ_HOST_TEST
+    if (w5) { KeInsertQueueDpc(&g_EpiW5IrqDpc,NULL,NULL); }
+#else
+    if (w5) { InterlockedIncrement(&g_EpiW5IrqWakes); }
+#endif
     InterlockedExchange(&s.LastInt0,static_cast<LONG>(status));
     InterlockedExchange(&s.AfterClear,static_cast<LONG>(after));
     ULONGLONG qpc=0;
@@ -92,6 +113,14 @@ NTSTATUS EpiGpuIrqTryArm(volatile ULONG* Gpu,volatile ULONG* Fence,volatile ULON
     T->StatusAfter=READ_REGISTER_ULONG(Gpu+0x201);
     T->UnmaskedAfter=READ_REGISTER_ULONG(Unmasked);
     EPI_GPU_IRQ_ARM a={Gpu,Fence};
+#ifndef EPI_GPU_IRQ_HOST_TEST
+    if (InterlockedCompareExchange(&g_EpiW5IrqInit,1,0)==0)
+    {
+        KeInitializeEvent(&g_EpiW5IrqEvent,SynchronizationEvent,FALSE);
+        KeInitializeDpc(&g_EpiW5IrqDpc,EpiGpuW5DpcRoutine,NULL);
+        InterlockedExchange(&g_EpiW5IrqInit,2);
+    }
+#endif
     ret=FALSE; st=EpiWddmSyncIsr(EpiGpuIrqArmFn,&a,&ret);
     if (NT_SUCCESS(st) && !ret) { st=STATUS_UNSUCCESSFUL; }
     if (NT_SUCCESS(st))
@@ -128,4 +157,34 @@ NTSTATUS EpiGpuIrqWaitDelivery(EPI_GPU_IRQ_TRACE* T,ULONG Baseline)
         KeStallExecutionProcessor(20);
     } while (TRUE);
     EpiGpuIrqDisarm(T); return T->TrialStatus;
+}
+VOID EpiGpuIrqW5Arm()
+{
+#ifndef EPI_GPU_IRQ_HOST_TEST
+    if (InterlockedCompareExchange(&g_EpiW5IrqInit,0,0)==2)
+    {
+        KeClearEvent(&g_EpiW5IrqEvent);
+        InterlockedExchange(&g_EpiW5IrqArmed,1);
+    }
+#else
+    InterlockedExchange(&g_EpiW5IrqArmed,1);
+#endif
+}
+VOID EpiGpuIrqW5Disarm()
+{
+    InterlockedExchange(&g_EpiW5IrqArmed,0);
+}
+VOID EpiGpuIrqW5Wait(ULONG TimeoutMs)
+{
+#ifndef EPI_GPU_IRQ_HOST_TEST
+    if (InterlockedCompareExchange(&g_EpiW5IrqInit,0,0)==2)
+    {
+        LARGE_INTEGER timeout;
+        timeout.QuadPart=-static_cast<LONGLONG>(TimeoutMs)*10000LL;
+        KeWaitForSingleObject(&g_EpiW5IrqEvent,Executive,KernelMode,FALSE,&timeout);
+        return;
+    }
+#endif
+    (void)TimeoutMs;
+    KeStallExecutionProcessor(20);
 }

@@ -21,3 +21,7 @@ VOID EpiGpuIrqSnapshot(EPI_GPU_IRQ_TRACE* Trace);
 ULONG EpiGpuIrqExpectedMask();
 // Poll for delivery after the CP fence drained. Failure always masks/clears/disarms.
 NTSTATUS EpiGpuIrqWaitDelivery(EPI_GPU_IRQ_TRACE* Trace,ULONG Baseline);
+// W-5 hardware GPU IRQ wakeup: arm before writing WPTR, wait after short spin, disarm on exit.
+VOID EpiGpuIrqW5Arm();
+VOID EpiGpuIrqW5Disarm();
+VOID EpiGpuIrqW5Wait(ULONG TimeoutMs);

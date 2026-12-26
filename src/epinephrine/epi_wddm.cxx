@@ -266,7 +266,10 @@ VOID EpiWddmIsrRecord(ULONG MessageNumber, BOOLEAN Gpu, BOOLEAN Vsync, _In_ cons
         InterlockedExchange(&g_EpiIsr.LastFenceSeq, (LONG)Result->FenceSeq);
         InterlockedExchange(&g_EpiIsr.LastInt0, (LONG)Result->Int0);
         InterlockedExchange(&g_EpiIsr.LastError, Result->Error ? 1 : 0);
-        EpiW3bIsr(Result, T0);   // W-3b-1: report the in-flight fence if the fence page shows it written
+        if (Result->Reserved[0] == 0)
+        {
+            EpiW3bIsr(Result, T0);   // W-3b-1: report the in-flight fence if the fence page shows it written
+        }
     }
     if (Vsync) { InterlockedIncrement(&g_EpiIsr.VsyncOurs); }
     if (!Gpu && !Vsync) { InterlockedIncrement(&g_EpiIsr.Neither); }

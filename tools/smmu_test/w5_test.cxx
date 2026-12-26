@@ -67,9 +67,11 @@ static inline VOID KeReleaseSpinLock(KSPIN_LOCK*, KIRQL) {}
 static inline VOID KeInitializeEvent(KEVENT* e, int, BOOLEAN s) { e->Signaled = s; }
 static inline VOID KeSetEvent(KEVENT* e, int, BOOLEAN) { e->Signaled = TRUE; }
 static inline VOID KeMemoryBarrier(VOID) {}
-static ULONG g_DelayCalls = 0;
+static ULONG g_W5IrqArms = 0, g_W5IrqDisarms = 0, g_W5IrqWaits = 0;
 static inline VOID KeStallExecutionProcessor(ULONG) {}
-static inline NTSTATUS KeDelayExecutionThread(int, BOOLEAN, LARGE_INTEGER*) { ++g_DelayCalls; return STATUS_SUCCESS; }
+static inline VOID EpiGpuIrqW5Arm() { ++g_W5IrqArms; }
+static inline VOID EpiGpuIrqW5Disarm() { ++g_W5IrqDisarms; }
+static inline VOID EpiGpuIrqW5Wait(ULONG) { ++g_W5IrqWaits; }
 
 #include "../../src/epinephrine/epi_w5.hxx"
 
@@ -507,11 +509,14 @@ int main(void)
         EpiW5Close();
     }
 
-    // 4. Timeout + GmuW5Detached releases pinned job cleanly.
+    // 4. Timeout + GmuW5Detached releases pinned job cleanly, and exercises W5 GPU IRQ arm/wait/disarm.
     {
         GMU_TEST S; GMU_P1_TRACE G; GMU_H1_WORK H; GMU_P2_CTX X = {};
         ResetOwnerMock(&S, &G, &H, &X);
+        S.W3b0 = TRUE;
+        S.Irq.TrialDone = 1;
         g_MockHangWptr = TRUE;
+        const ULONG arms0 = g_W5IrqArms, disarms0 = g_W5IrqDisarms, waits0 = g_W5IrqWaits;
         EpiW5Open();
 
         EPI_W5_JOB job = {};
@@ -520,7 +525,8 @@ int main(void)
         S.W5.Job = job;
         NTSTATUS st = GmuW5Run(&X, &S.W5.Job);
         CHECK(st == STATUS_IO_TIMEOUT && X.G->Cp.Reason == 16, "hung IB returns STATUS_IO_TIMEOUT");
-        CHECK(g_DelayCalls > 0, "long W5 wait yields via KeDelayExecutionThread after initial spin");
+        CHECK(g_W5IrqArms == arms0 + 1 && g_W5IrqDisarms == disarms0 + 1 && g_W5IrqWaits > waits0,
+              "W5 GPU IRQ armed once, waited after spin, and disarmed on timeout");
         GmuW5Record(&S, st);
         GmuW5Detached(&S, NULL);
         CHECK(S.W5.Pending == FALSE && S.W5.Trace.State == 2 && g_DiagWrites == 1, "detached clears pending & writes diag");
