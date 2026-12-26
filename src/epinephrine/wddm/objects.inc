@@ -133,7 +133,9 @@ NTSTATUS APIENTRY EpiWddmCreateAllocation(IN_CONST_HANDLE hAdapter, INOUT_PDXGKA
         const BOOLEAN cached = (info->Flags.CpuVisible && (desc.Flags & (EPI_ALLOC_CACHED | EPI_ALLOC_PRIMARY)) == EPI_ALLOC_CACHED)
                                    ? TRUE : FALSE;
         info->Flags.Cached = cached ? 1 : 0;
-        const BOOLEAN inAperture = (cached || (info->Flags.CpuVisible && (desc.Flags & EPI_ALLOC_SHARED))) ? TRUE : FALSE;
+        const BOOLEAN inAperture = (cached ||
+            (info->Flags.CpuVisible && (desc.Flags & (EPI_ALLOC_SHARED | EPI_ALLOC_APERTURE)) && !(desc.Flags & EPI_ALLOC_PRIMARY)))
+            ? TRUE : FALSE;
         const UINT segment = inAperture ? EPI_WDDM_SEG_APERTURE : EPI_WDDM_SEG_VIDMEM;
         info->HintedBank.Value = 0;
         info->MaximumRenamingListLength = 0;

@@ -51,10 +51,18 @@ NTSTATUS APIENTRY EpiWddmRestartFromTimeout(IN_CONST_HANDLE hAdapter)
 
 NTSTATUS APIENTRY EpiWddmEscape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_ESCAPE p)
 {
-    UNREFERENCED_PARAMETER(p);
     EPI_WDDM* W = EpiW(hAdapter);
-    if (W != NULL) { EpiDdi(W, EpiDdiEscape); }
-    return STATUS_NOT_SUPPORTED;
+    if (W == NULL) { return STATUS_DEVICE_NOT_READY; }
+    EpiDdi(W, EpiDdiEscape);
+    EPI_ESCAPE* e = static_cast<EPI_ESCAPE*>(p->pPrivateDriverData);
+    if (e == NULL || p->PrivateDriverDataSize != sizeof(*e)) { return STATUS_NOT_SUPPORTED; }
+    if (e->Magic != EPI_ESCAPE_MAGIC || e->Op != EPI_ESCAPE_CONTEXT_STATUS) { return STATUS_NOT_SUPPORTED; }
+    // dxgkrnl keeps the context alive during the call.
+    EPI_WDDM_CONTEXT* c = EpiCtx(p->hContext);
+    if (c == NULL || c->Dev->W != W) { return STATUS_INVALID_PARAMETER; }
+    e->Dropped = (ULONG)InterlockedCompareExchange(&c->Render.Dropped, 0, 0);
+    e->LastStatus = (NTSTATUS)c->Render.LastStatus;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS APIENTRY EpiWddmCollectDbgInfo(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_COLLECTDBGINFO p)

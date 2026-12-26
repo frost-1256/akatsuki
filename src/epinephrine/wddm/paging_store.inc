@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 // All mutations under QueueLock except reset after the worker quiesces.
 // Source is an opaque identity only. No DMA memory access at submission.
+#ifndef EPI_PAGING_SLOTS
+#define EPI_PAGING_SLOTS 32
+#endif
 struct EPI_PAGING_SLOT
 {
     ULONGLONG Gva;
@@ -13,7 +16,7 @@ struct EPI_PAGING_SLOT
     unsigned char Data[EPI_WDDM_PAGING_BUFFER_SIZE];
 };
 static_assert(sizeof(ULONG_PTR)==8 && sizeof(ULONG)==4, "64-bit paging store layout");
-struct EPI_PAGING_STORE { EPI_PAGING_SLOT Slots[8]; };
+struct EPI_PAGING_STORE { EPI_PAGING_SLOT Slots[EPI_PAGING_SLOTS]; };
 
 static bool EpiStageRecord(EPI_PAGING_STORE* store, ULONGLONG gva, ULONG_PTR source,
                            ULONG offset, const void* data, ULONG bytes)
@@ -49,6 +52,8 @@ static bool EpiPendingRange(const EPI_PAGING_SLOT& s, ULONG start, ULONG end)
     return true;
 }
 
+// Two processes can use the same paging buffer VA at the same time. A range that more than one slot holds is refused:
+// choosing one of them could run the page table updates of the other process.
 static EPI_PAGING_SLOT* EpiClaimRange(EPI_PAGING_STORE* store, ULONGLONG va, ULONG bytes,
                                       ULONG_PTR source, ULONG* start, ULONG* matches)
 {

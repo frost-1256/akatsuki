@@ -7,6 +7,16 @@ static const ULONGLONG GmuHeartbeatTicks = 100 * GmuTicksPerMs;
 static const ULONGLONG GmuDiagIntervalTicks = 1000 * GmuTicksPerMs;
 static const ULONG GmuFencePollMs = 10UL;
 static const ULONG GmuIdleWaitMs = 100UL;
+static const ULONG GmuSerialRetryMs = 1UL;
+
+// A request that needs an idle ring and has not been taken. Its wake is already used up (the owner event is an
+// auto-reset event), so the owner must not go back to a long wait while this is TRUE. A request published after this
+// check signals the event again.
+static BOOLEAN GmuSerialWaiting(const GMU_TEST* S,BOOLEAN W2b,BOOLEAN PresentPending)
+{
+    return PresentPending || (S->W5.Enabled && EpiW5Waiting()) || (S->W3c.Ops && EpiW3cWaiting()) ||
+        (S->W4a.Enabled && EpiW4aWaiting()) || (W2b && EpiW2bWaiting());
+}
 
 static NTSTATUS GmuPublishSessionHandover(HANDLE Params)
 {
@@ -196,7 +206,8 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
             if (G->BeatsSubmitted>=maxBeats || (!persistent && KeQueryInterruptTime()-g_GmuP1Handover>=GmuSessionLimitTicks)) { EpiGpuSessionSetCause(3); break; }
             // A pending IRQ fence has a 100 ms deadline. Timer wakes only
             // service the watchdog; the ISR/DPC wakes the actual worker.
-            const ULONG waitMs=(S->W3Irq.Pending || (S->W3b2 && S->Pipe.T.RingUsed)) ? GmuFencePollMs : GmuIdleWaitMs;
+            const ULONG waitMs=GmuSerialWaiting(S,w2b,presentPending) ? GmuSerialRetryMs :
+                ((S->W3Irq.Pending || (S->W3b2 && S->Pipe.T.RingUsed)) ? GmuFencePollMs : GmuIdleWaitMs);
             BOOLEAN pipeBusy=FALSE;
             const ULONG woke=p2Open ? EpiGpuSessionWaitRequest(waitMs) : (EpiGpuSessionWait(waitMs) ? 1UL : 0UL);
             if (woke==2) { presentPending=TRUE; }
@@ -226,8 +237,12 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
                 st=S->W3b2 ? GmuW3PipeService(&px) : GmuCheckFenceTimeout(&px);
                 if (!NT_SUCCESS(st)) { EpiGpuSessionSetCause(4); break; }
                 if (!S->W3b2 && S->W3Irq.Pending) { continue; }
-                pipeBusy=S->W3b2 && (S->Pipe.T.InFlight!=0 || S->Pipe.T.RingUsed!=0 ||
-                    READ_REGISTER_ULONG(cp+0x12A)!=0 || (READ_REGISTER_ULONG(gpu+0x210)&~1UL)!=0);
+                pipeBusy=S->W3b2 && GmuW3PipeBusy(&px);
+                if (pipeBusy && GmuSerialWaiting(S,w2b,presentPending))
+                {
+                    st=GmuW3PipeDrain(&px,&pipeBusy);
+                    if (!NT_SUCCESS(st)) { EpiGpuSessionSetCause(4); break; }
+                }
                 // A stream of ISR/DPC wakes must not starve the heartbeat.
                 if (!pipeBusy && KeQueryInterruptTime()>=nextBeat)
                 {

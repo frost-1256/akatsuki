@@ -27,6 +27,12 @@ BOOLEAN EpiW3cTake(EPI_W3C_JOB* Job)
     if (take) { *Job=g_W3cRequest->Job; g_W3cTaken=TRUE; }
     KeReleaseSpinLock(&g_W3cLock,irql); return take;
 }
+BOOLEAN EpiW3cWaiting()
+{
+    KIRQL irql; KeAcquireSpinLock(&g_W3cLock,&irql);
+    const BOOLEAN waiting=g_W3cOps!=0 && g_W3cRequest!=NULL && !g_W3cTaken;
+    KeReleaseSpinLock(&g_W3cLock,irql); return waiting;
+}
 // Only the owner's result fields are copied back: the worker verifies against its own copy of the request.
 VOID EpiW3cComplete(const EPI_W3C_JOB* Job)
 {

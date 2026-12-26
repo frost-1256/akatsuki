@@ -2,7 +2,7 @@
 // W-5a worker side: mailbox and user-mode PM4 IB1 dispatch from WDDM SubmitCommandVirtual.
 // Included by wddm/queue.inc and tools/smmu_test/w5_test.cxx.
 // Includer provides: EPI_WDDM (with W5 trace), EPI_DMA_SUB, EpiVaMap, EpiUnmapPage, EpiW2Cache,
-// EpiGpuSessionWake.
+// EpiGpuSessionWake, KeQueryInterruptTimePrecise.
 
 static KSPIN_LOCK g_W5Lock = 0;
 static BOOLEAN    g_W5Open = FALSE;
@@ -28,6 +28,15 @@ BOOLEAN EpiW5Take(EPI_W5_JOB* Job)
     if (take) { *Job = g_W5Request->Job; g_W5Taken = TRUE; }
     KeReleaseSpinLock(&g_W5Lock, irql);
     return take;
+}
+
+BOOLEAN EpiW5Waiting(VOID)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&g_W5Lock, &irql);
+    const BOOLEAN waiting = g_W5Open && g_W5Request != NULL && !g_W5Taken;
+    KeReleaseSpinLock(&g_W5Lock, irql);
+    return waiting;
 }
 
 VOID EpiW5Complete(const EPI_W5_JOB* Job)
@@ -93,13 +102,30 @@ static BOOLEAN EpiW5PrepareIb(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S, UL
     return TRUE;
 }
 
+static VOID EpiW5Latency(_Inout_ EPI_W5_WORKER_TRACE* T, ULONG Us)
+{
+    ULONG n = 0;
+    while (n < EPI_W5_LATENCY_BUCKETS - 1 && Us >= EpiW5LatencyEdgeUs[n]) { ++n; }
+    ++T->Latency[n];
+    if (Us >= 50000UL) { ++T->LatencyOver50Ms; }
+    if (Us > T->LatencyMaxUs) { T->LatencyMaxUs = Us; }
+}
+
+static VOID EpiRenderDropped(_Inout_ EPI_WDDM* W, _Inout_opt_ EPI_RENDER_STATE* State, NTSTATUS Status)
+{
+    W->W5.LastDrop = static_cast<ULONG>(Status);
+    if (State == NULL) { return; }
+    InterlockedExchange(&State->LastStatus, static_cast<LONG>(Status));
+    InterlockedIncrement(&State->Dropped);
+}
+
 // Executes a user-mode virtual render command buffer (PM4 IB1) on the GPU owner thread when W-5a is open.
-// Returns TRUE if the GPU owner executed the IB1 cleanly; FALSE if skipped or failed.
-static BOOLEAN EpiW5Execute(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
+// STATUS_SUCCESS: the GPU owner executed the IB1 to the end. Any other status: it did not run, or it failed.
+static NTSTATUS EpiW5Execute(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
 {
     if (W == NULL || S == NULL || S->Paging || S->Kind != EPI_DMA_RENDER || S->DmaVa == 0 || S->End == 0)
     {
-        return FALSE;
+        return STATUS_INVALID_PARAMETER;
     }
 
     KIRQL irql;
@@ -110,8 +136,8 @@ static BOOLEAN EpiW5Execute(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
 
     if (!open || W->W5.Disabled)
     {
-        if (ever) { InterlockedIncrement(reinterpret_cast<volatile LONG*>(&W->W5.Skipped)); }
-        return FALSE;
+        InterlockedIncrement(reinterpret_cast<volatile LONG*>(ever ? &W->W5.Skipped : &W->W5.NotOpen));
+        return STATUS_DEVICE_NOT_READY;
     }
 
     const ULONG ibBytes = S->End;
@@ -122,13 +148,13 @@ static BOOLEAN EpiW5Execute(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
         ibBytes > EPI_W5_VA_LIMIT - S->DmaVa)
     {
         InterlockedIncrement(reinterpret_cast<volatile LONG*>(&W->W5.Skipped));
-        return FALSE;
+        return STATUS_INVALID_PARAMETER;
     }
 
     if (!EpiW5PrepareIb(W, S, S->DmaVa, ibBytes))
     {
         InterlockedIncrement(reinterpret_cast<volatile LONG*>(&W->W5.MapFail));
-        return FALSE;
+        return STATUS_ACCESS_VIOLATION;
     }
 
     EPI_W5_REQUEST req = {};
@@ -147,21 +173,24 @@ static BOOLEAN EpiW5Execute(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
     if (!queued)
     {
         InterlockedIncrement(reinterpret_cast<volatile LONG*>(&W->W5.Skipped));
-        return FALSE;
+        return STATUS_DEVICE_NOT_READY;
     }
 
     InterlockedIncrement(reinterpret_cast<volatile LONG*>(&W->W5.Jobs));
+    ULONGLONG qpc = 0;
+    const ULONGLONG begin = KeQueryInterruptTimePrecise(&qpc);
     EpiGpuSessionWake();
     // No timeout: the process page tables and IB1 pages stay live until the owner completes or detaches.
     KeWaitForSingleObject(&req.Done, Executive, KernelMode, FALSE, NULL);
+    EpiW5Latency(&W->W5, static_cast<ULONG>((KeQueryInterruptTimePrecise(&qpc) - begin) / 10));
 
     if (NT_SUCCESS(req.Job.Status))
     {
         InterlockedIncrement(reinterpret_cast<volatile LONG*>(&W->W5.Good));
-        return TRUE;
+        return STATUS_SUCCESS;
     }
 
     InterlockedIncrement(reinterpret_cast<volatile LONG*>(&W->W5.Failed));
     InterlockedExchange(reinterpret_cast<volatile LONG*>(&W->W5.Disabled), 1);
-    return FALSE;
+    return req.Job.Status;
 }

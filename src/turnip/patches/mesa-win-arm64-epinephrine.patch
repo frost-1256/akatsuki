@@ -191,6 +191,403 @@ index 2b5eafe..5e78322 100644
    link_args : [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections, ld_args_build_id],
    link_depends : vulkan_icd_link_depends,
    install : true,
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index 129ef9b..1025212 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -2935,6 +2935,160 @@ copy_compressed(VkFormat format,
+       *height = DIV_ROUND_UP(*height, block_height);
+ }
+ 
++/* The 2D engine and linear textures and render targets of a6xx need a pitch
++ * and address aligned to 64 bytes. Copying an unaligned buffer one row at a
++ * time costs a blit with several WFIs per row, which is both slow and a lot of
++ * command stream for a whole screen.
++ *
++ * Instead, treat the buffer as N interleaved surfaces made of every Nth row,
++ * where N * pitch is aligned, and copy each of them with the 3D path. The base
++ * address of each surface is aligned down and the difference becomes an x
++ * offset.
++ *
++ * Returns N, or 0 if the copy has to be done row by row.
++ */
++template <chip CHIP>
++static uint32_t
++tu_copy_interleave(const struct tu_image *image,
++                   const VkImageSubresourceLayers *subres,
++                   enum a6xx_rotation rot,
++                   enum pipe_format format,
++                   uint64_t va,
++                   uint32_t pitch,
++                   VkExtent3D extent)
++{
++   const uint32_t block_size = util_format_get_blocksize(format);
++
++   if (CHIP != A6XX || (!(va & 63) && !(pitch & 63)))
++      return 0;
++
++   /* The 3D path converts to float or integer and back, only use it when that
++    * is known to preserve all bits.
++    */
++   if (rot != ROTATE_0 || image->vk.image_type != VK_IMAGE_TYPE_2D ||
++       image->layout[0].nr_samples != 1 ||
++       subres->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
++       vk_format_is_compressed(image->vk.format) ||
++       vk_format_get_ycbcr_info(image->vk.format) ||
++       !util_is_power_of_two_nonzero(block_size) ||
++       !(util_format_is_unorm(format) || util_format_is_pure_integer(format)))
++      return 0;
++
++   const uint32_t row_bytes = 63 + extent.width * block_size;
++   if (63 / block_size + extent.width >= MAX_VIEWPORT_SIZE)
++      return 0;
++
++   uint32_t count = 1;
++   while ((((uint64_t) count * pitch) & 63) ||
++          (uint64_t) count * pitch < align(row_bytes, 64))
++      count *= 2;
++
++   /* RB_MRT_PITCH has 16 bits in units of 64 bytes. The pitch of a texture has
++    * a little more.
++    */
++   if ((uint64_t) count * pitch > 0xffffull << 6)
++      return 0;
++
++   /* not worth it when there are only a few rows for each surface */
++   return count * 4 <= extent.height ? count : 0;
++}
++
++/* Rows of a buffer to image copy which are drawn at once. */
++#define TU_COPY_INTERLEAVE_MAX_RECTS 512
++
++template <chip CHIP>
++static void
++tu_copy_buffer_to_image_interleaved(struct tu_cmd_buffer *cmd,
++                                    struct tu_cs *cs,
++                                    enum pipe_format format,
++                                    uint64_t va,
++                                    uint32_t pitch,
++                                    uint32_t interleave,
++                                    VkOffset3D offset,
++                                    VkExtent3D extent)
++{
++   const uint32_t block_size = util_format_get_blocksize(format);
++   VkRect2D dst[TU_COPY_INTERLEAVE_MAX_RECTS];
++   struct tu_rect2d_float src[TU_COPY_INTERLEAVE_MAX_RECTS];
++
++   for (uint32_t i = 0; i < interleave; i++) {
++      const uint64_t surf_va = va + (uint64_t) i * pitch;
++      const uint32_t x = (surf_va & 63) / block_size;
++      const uint32_t rows = DIV_ROUND_UP(extent.height - i, interleave);
++
++      r3d_src_buffer<CHIP>(cmd, cs, format, surf_va & ~63ull, interleave * pitch,
++                           x + extent.width, rows, format);
++
++      for (uint32_t row = 0; row < rows;) {
++         uint32_t count = 0;
++         for (; count < ARRAY_SIZE(dst) && row < rows; count++, row++) {
++            dst[count] = (VkRect2D) {
++               .offset = { offset.x, offset.y + (int32_t) (row * interleave + i) },
++               .extent = { extent.width, 1 },
++            };
++            src[count] = (struct tu_rect2d_float) {
++               .x_start = (float) x,
++               .y_start = (float) row,
++               .x_end = (float) (x + extent.width),
++               .y_end = (float) (row + 1),
++            };
++         }
++         r3d_coords_multi(cmd, cs, dst, src, count);
++         r3d_run_multi(cmd, cs, count);
++      }
++   }
++}
++
++template <chip CHIP>
++static void
++tu_copy_image_to_buffer_interleaved(struct tu_cmd_buffer *cmd,
++                                    struct tu_cs *cs,
++                                    enum pipe_format format,
++                                    uint64_t va,
++                                    uint32_t pitch,
++                                    uint32_t interleave,
++                                    VkOffset3D offset,
++                                    VkExtent3D extent)
++{
++   const uint32_t block_size = util_format_get_blocksize(format);
++
++   for (uint32_t i = 0; i < interleave; i++) {
++      const uint64_t surf_va = va + (uint64_t) i * pitch;
++      const uint32_t x = (surf_va & 63) / block_size;
++      const uint32_t rows = DIV_ROUND_UP(extent.height - i, interleave);
++
++      /* Neighboring rows are in different surfaces but can share a cacheline,
++       * so the previous surface has to be in memory before writing this one.
++       */
++      if (i > 0) {
++         tu_flush_for_access<CHIP>(cmd->device, &cmd->state.cache,
++                                   TU_ACCESS_CCU_COLOR_INCOHERENT_WRITE,
++                                   TU_ACCESS_CCU_COLOR_INCOHERENT_WRITE);
++         cmd->state.cache.flush_bits |= TU_CMD_FLAG_CCU_CLEAN_COLOR |
++                                        TU_CMD_FLAG_CCU_INVALIDATE_COLOR |
++                                        TU_CMD_FLAG_WAIT_FOR_IDLE;
++         tu_emit_cache_flush<CHIP>(cmd);
++      }
++
++      r3d_dst_buffer<CHIP>(cs, format, surf_va & ~63ull, interleave * pitch, format);
++
++      /* Sample at the center of every Nth row, starting with row i. */
++      const float src_y = offset.y + i + 0.5f - 0.5f * interleave;
++      const float coords[] = {
++         (float) x,
++         0.0f,
++         (float) offset.x,
++         src_y,
++         (float) (x + extent.width),
++         (float) rows,
++         (float) (offset.x + extent.width),
++         src_y + interleave * rows,
++      };
++      r3d_coords_raw(cmd, cs, coords);
++      r3d_run(cmd, cs);
++   }
++}
++
+ template <chip CHIP>
+ static void
+ tu_copy_buffer_to_image(struct tu_cmd_buffer *cmd,
+@@ -2989,6 +3143,16 @@ tu_copy_buffer_to_image(struct tu_cmd_buffer *cmd,
+          img_extent = (VkExtent2D) { extent.height, extent.width };
+    }
+ 
++   const uint32_t interleave =
++      tu_copy_interleave<CHIP>(dst_image, &info->imageSubresource, copy_rot, dst_format,
++                               vk_buffer_address(&src_buffer->vk, info->bufferOffset),
++                               pitch, extent);
++   if (interleave) {
++      ops = &r3d_ops<CHIP>;
++      blit_param = R3D_COPY | R3D_USE_MULTI_BLIT;
++      src_format = dst_format = util_format_linear(dst_format);
++   }
++
+    ops->setup(cmd, cs, src_format, dst_format,
+               info->imageSubresource.aspectMask, blit_param, false, dst_image->layout[0].ubwc,
+               static_cast<VkSampleCountFlagBits>(dst_image->layout[0].nr_samples),
+@@ -3003,7 +3167,10 @@ tu_copy_buffer_to_image(struct tu_cmd_buffer *cmd,
+ 
+       uint64_t src_va = vk_buffer_address(&src_buffer->vk, info->bufferOffset) + layer_size * i;
+       bool unaligned = (src_va & 63) || (pitch & 63);
+-      if (!has_unaligned && unaligned) {
++      if (interleave) {
++         tu_copy_buffer_to_image_interleaved<CHIP>(cmd, cs, dst_format, src_va, pitch,
++                                                   interleave, offset, extent);
++      } else if (!has_unaligned && unaligned) {
+          for (uint32_t y = 0; y < extent.height; y++) {
+             uint32_t x = (src_va & 63) / block_size;
+             uint32_t excess_width = 0;
+@@ -3224,9 +3391,19 @@ tu_copy_image_to_buffer(struct tu_cmd_buffer *cmd,
+          img_extent = (VkExtent2D) { extent.height, extent.width };
+    }
+ 
++   const uint32_t interleave =
++      tu_copy_interleave<CHIP>(src_image, &info->imageSubresource, copy_rot, dst_format,
++                               vk_buffer_address(&dst_buffer->vk, info->bufferOffset),
++                               pitch, extent);
++   if (interleave) {
++      ops = &r3d_ops<CHIP>;
++      blit_param = R3D_COPY;
++      src_format = dst_format = util_format_linear(dst_format);
++   }
++
+    handle_buffer_unaligned_store<CHIP>(cmd,
+                                        vk_buffer_address(&dst_buffer->vk, info->bufferOffset),
+-                                       layer_size * layers, unaligned_store);
++                                       interleave ? 1 : layer_size * layers, unaligned_store);
+ 
+    ops->setup(cmd, cs, src_format, dst_format, VK_IMAGE_ASPECT_COLOR_BIT, blit_param, false, false,
+               VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT);
+@@ -3239,7 +3416,10 @@ tu_copy_image_to_buffer(struct tu_cmd_buffer *cmd,
+       ops->src(cmd, cs, &src, i, VK_FILTER_NEAREST, dst_format);
+ 
+       uint64_t dst_va = vk_buffer_address(&dst_buffer->vk, info->bufferOffset) + layer_size * i;
+-      if ((dst_va & 63) || (pitch & 63)) {
++      if (interleave) {
++         tu_copy_image_to_buffer_interleaved<CHIP>(cmd, cs, dst_format, dst_va, pitch,
++                                                   interleave, offset, extent);
++      } else if ((dst_va & 63) || (pitch & 63)) {
+          for (uint32_t y = 0; y < extent.height; y++) {
+             uint32_t x = (dst_va & 63) / block_size;
+             uint32_t excess_width = 0;
+diff --git a/src/freedreno/vulkan/tu_cs.cc b/src/freedreno/vulkan/tu_cs.cc
+index 57508f8..71adcac 100644
+--- a/src/freedreno/vulkan/tu_cs.cc
++++ b/src/freedreno/vulkan/tu_cs.cc
+@@ -20,6 +20,23 @@ tu_sanitize_ib_size(uint32_t size)
+    return MIN2(size, 0x0fffff);
+ }
+ 
++/* Dwords kept free behind each entry for chaining it to the next one. */
++static uint32_t
++tu_cs_chain_dwords(const struct tu_cs *cs)
++{
++   return cs->ib1_max_dwords ? TU_CS_IB1_CHAIN_DWORDS : 0;
++}
++
++/* Usable dwords of a BO, such that it can hold a single entry. */
++static uint32_t
++tu_cs_usable_dwords(const struct tu_cs *cs, uint32_t bo_dwords)
++{
++   bo_dwords = tu_sanitize_ib_size(bo_dwords);
++   if (cs->ib1_max_dwords)
++      bo_dwords = MIN2(bo_dwords, cs->ib1_max_dwords);
++   return bo_dwords - tu_cs_chain_dwords(cs);
++}
++
+ /**
+  * Initialize a command stream.
+  */
+@@ -48,6 +65,7 @@ tu_cs_init_ib1(struct tu_cs *cs, struct tu_device *device, enum tu_cs_mode mode,
+ {
+    tu_cs_init(cs, device, mode, initial_size, name);
+    cs->ib1 = true;
++   cs->ib1_max_dwords = device->instance->knl->ib1_max_dwords;
+ }
+ 
+ /**
+@@ -204,7 +222,7 @@ tu_cs_add_bo(struct tu_cs *cs, uint32_t size)
+    bos->bos[bos->bo_count++] = new_bo;
+ 
+    cs->start = cs->cur = cs->reserved_end = static_cast<uint32_t *>(new_bo->map);
+-   cs->end = cs->start + size;
++   cs->end = cs->start + size - tu_cs_chain_dwords(cs);
+ 
+    return VK_SUCCESS;
+ }
+@@ -259,8 +277,15 @@ tu_cs_add_entry(struct tu_cs *cs)
+       .bo = tu_cs_current_bo(cs),
+       .size = tu_cs_get_size(cs) * sizeof(uint32_t),
+       .offset = tu_cs_get_offset(cs) * sizeof(uint32_t),
++      .chain = tu_cs_chain_dwords(cs) != 0,
+    };
+ 
++   /* cs->end already excludes the chain packet of the last entry in the BO. */
++   if (tu_cs_chain_dwords(cs)) {
++      cs->cur = MIN2(cs->cur + tu_cs_chain_dwords(cs), cs->end);
++      cs->reserved_end = MAX2(cs->reserved_end, cs->cur);
++   }
++
+    cs->start = cs->cur;
+ }
+ 
+@@ -282,7 +307,9 @@ tu_cs_add_entries(struct tu_cs *cs, struct tu_cs *target)
+       result = tu_cs_reserve_entry(cs);
+       if (result != VK_SUCCESS)
+          return result;
+-      cs->entries[cs->entry_count++] = target->entries[i];
++      cs->entries[cs->entry_count] = target->entries[i];
++      /* The target may be shared, so nobody else can patch its tail. */
++      cs->entries[cs->entry_count++].chain = false;
+    }
+ 
+    return VK_SUCCESS;
+@@ -335,7 +362,7 @@ tu_cs_set_writeable(struct tu_cs *cs, bool writeable)
+       if (new_bos->bo_count) {
+          struct tu_bo *bo = new_bos->bos[new_bos->bo_count - 1];
+          cs->end = static_cast<uint32_t *>(bo->map) +
+-                   tu_sanitize_ib_size(bo->size / sizeof(uint32_t));
++                   tu_cs_usable_dwords(cs, bo->size / sizeof(uint32_t));
+       } else {
+          cs->end = NULL;
+       }
+@@ -482,6 +509,15 @@ tu_cs_reserve_space(struct tu_cs *cs, uint32_t reserved_size)
+          return cs->status;
+       }
+ 
++      /* Must be before tu_cs_add_entry(), which may skip the chain packet. */
++      for (uint32_t i = 0; i < cs->cond_stack_depth; i++) {
++         /* Subtract one here to account for the DWORD field itself. */
++         *cs->cond_dwords[i] = cs->cur - cs->cond_dwords[i] - 1;
++
++         /* space for CP_COND_REG_EXEC in next bo */
++         reserved_size += 3;
++      }
++
+       /* add an entry for the exiting command packets */
+       if (!tu_cs_is_empty(cs)) {
+          /* no direct command packet for TU_CS_MODE_SUB_STREAM */
+@@ -490,16 +526,16 @@ tu_cs_reserve_space(struct tu_cs *cs, uint32_t reserved_size)
+          tu_cs_add_entry(cs);
+       }
+ 
+-      for (uint32_t i = 0; i < cs->cond_stack_depth; i++) {
+-         /* Subtract one here to account for the DWORD field itself. */
+-         *cs->cond_dwords[i] = cs->cur - cs->cond_dwords[i] - 1;
+-
+-         /* space for CP_COND_REG_EXEC in next bo */
+-         reserved_size += 3;
++      /* A single reservation cannot be split, so it has to fit into one IB1. */
++      if (cs->ib1_max_dwords &&
++          reserved_size > cs->ib1_max_dwords - tu_cs_chain_dwords(cs)) {
++         tu_cs_fail(cs, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++         return cs->status;
+       }
+ 
+       /* switch to a new BO */
+-      uint32_t new_size = MAX2(cs->next_bo_size, reserved_size);
++      uint32_t new_size = MAX2(cs->next_bo_size,
++                               reserved_size + tu_cs_chain_dwords(cs));
+       VkResult result = tu_cs_add_bo(cs, new_size);
+       if (result != VK_SUCCESS) {
+          tu_cs_fail(cs, result);
+@@ -523,6 +559,8 @@ tu_cs_reserve_space(struct tu_cs *cs, uint32_t reserved_size)
+ 
+       /* Double the size for the next bo. */
+       new_size = tu_sanitize_ib_size(new_size << 1);
++      if (cs->ib1_max_dwords)
++         new_size = MIN2(new_size, cs->ib1_max_dwords);
+       if (cs->next_bo_size < new_size)
+          cs->next_bo_size = new_size;
+    }
+@@ -574,8 +612,8 @@ tu_cs_reset(struct tu_cs *cs)
+       cs->read_only.bo_count = 1;
+ 
+       cs->start = cs->cur = cs->reserved_end = static_cast<uint32_t *>(cs->read_only.bos[0]->map);
+-      cs->end = cs->start + tu_sanitize_ib_size(cs->read_only.bos[0]->size /
+-                                                sizeof(uint32_t));
++      cs->end = cs->start + tu_cs_usable_dwords(cs, cs->read_only.bos[0]->size /
++                                                    sizeof(uint32_t));
+    }
+ 
+    if (cs->read_write.bo_count) {
+diff --git a/src/freedreno/vulkan/tu_cs.h b/src/freedreno/vulkan/tu_cs.h
+index 4c1bef2..7f9b22b 100644
+--- a/src/freedreno/vulkan/tu_cs.h
++++ b/src/freedreno/vulkan/tu_cs.h
+@@ -57,8 +57,15 @@ struct tu_cs_entry
+ 
+    uint32_t size;
+    uint32_t offset;
++
++   /* TU_CS_IB1_CHAIN_DWORDS are reserved behind this entry, so the kernel
++    * backend can chain it to the next entry with CP_INDIRECT_BUFFER_CHAIN.
++    */
++   bool chain;
+ };
+ 
++#define TU_CS_IB1_CHAIN_DWORDS 4
++
+ struct tu_cs_memory {
+    uint32_t *map;
+    uint64_t iova;
+@@ -117,6 +124,8 @@ struct tu_cs
+    bool writeable;
+    /* Whether entries of this CS may be submitted to the kernel as IB1s. */
+    bool ib1;
++   /* tu_knl::ib1_max_dwords for ib1 streams, 0 otherwise. */
++   uint32_t ib1_max_dwords;
+    uint32_t next_bo_size;
+    VkResult status;
+ 
 diff --git a/src/freedreno/vulkan/tu_cs_breadcrumbs.cc b/src/freedreno/vulkan/tu_cs_breadcrumbs.cc
 index 584583e..a121992 100644
 --- a/src/freedreno/vulkan/tu_cs_breadcrumbs.cc
@@ -227,7 +624,7 @@ index 584583e..a121992 100644
  }
 +#endif
 diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
-index d735338..f202b69 100644
+index d735338..e151f6b 100644
 --- a/src/freedreno/vulkan/tu_device.cc
 +++ b/src/freedreno/vulkan/tu_device.cc
 @@ -172,6 +172,9 @@ static const struct vk_instance_extension_table tu_instance_extensions_supported
@@ -319,7 +716,30 @@ index d735338..f202b69 100644
  
     disk_cache_destroy(device->vk.disk_cache);
     vk_free(&device->instance->vk.alloc, const_cast<char *>(device->name));
-@@ -3806,7 +3824,9 @@ tu_AllocateMemory(VkDevice _device,
+@@ -3790,6 +3808,22 @@ tu_AllocateMemory(VkDevice _device,
+ 
+    const uint64_t alignment = mem->vk.alignment;
+ 
++#ifdef _WIN32
++   const struct vk_import_epinephrine_gpuva_info_epi *epi_import = NULL;
++   for (const VkBaseInStructure *ext = (const VkBaseInStructure *)pAllocateInfo->pNext;
++        ext != NULL; ext = ext->pNext) {
++      if (ext->sType == VK_STRUCTURE_TYPE_IMPORT_EPINEPHRINE_GPUVA_INFO_EPI) {
++         epi_import = (const struct vk_import_epinephrine_gpuva_info_epi *)ext;
++         break;
++      }
++   }
++   if (epi_import) {
++      result = tu_epi_bo_init_import_gpuva(
++         device, &mem->vk.base, &mem->bo, epi_import->gpu_va,
++         epi_import->size_bytes ? epi_import->size_bytes : pAllocateInfo->allocationSize,
++         epi_import->cpu_ptr);
++   } else
++#endif
+    if (fd_info && fd_info->handleType) {
+       assert(fd_info->handleType ==
+                 VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
+@@ -3806,7 +3840,9 @@ tu_AllocateMemory(VkDevice _device,
                             alignment, alloc_flags, fd_info->fd);
        if (result == VK_SUCCESS) {
           /* take ownership and close the fd */
@@ -414,10 +834,50 @@ index e2b0a14..8857649 100644
 +#endif
  }
 diff --git a/src/freedreno/vulkan/tu_knl.h b/src/freedreno/vulkan/tu_knl.h
-index 99049cb..afcd6d9 100644
+index 99049cb..fe4bd1b 100644
 --- a/src/freedreno/vulkan/tu_knl.h
 +++ b/src/freedreno/vulkan/tu_knl.h
-@@ -286,6 +286,7 @@ void tu_sparse_vma_finish(struct tu_device *device,
+@@ -126,6 +126,12 @@ struct tu_sparse_vma {
+ struct tu_knl {
+    const char *name;
+ 
++   /* Optional. Largest IB1 in dwords that the kernel accepts, 0 if unlimited.
++    * When set, the entries of a command buffer are kept below this limit and
++    * have room for a CP_INDIRECT_BUFFER_CHAIN, see tu_cs_entry::chain.
++    */
++   uint32_t ib1_max_dwords;
++
+    VkResult (*device_init)(struct tu_device *dev);
+    void (*device_finish)(struct tu_device *dev);
+    int (*device_get_gpu_timestamp)(struct tu_device *dev, uint64_t *ts);
+@@ -241,6 +247,26 @@ tu_bo_init_dmabuf(struct tu_device *dev,
+                   enum tu_bo_alloc_flags flags,
+                   int fd);
+ 
++#ifdef _WIN32
++/* Private zero-copy import of an existing Epinephrine process GpuMmu VA (used by epiumd_vk). */
++#define VK_STRUCTURE_TYPE_IMPORT_EPINEPHRINE_GPUVA_INFO_EPI ((VkStructureType)1000999001)
++struct vk_import_epinephrine_gpuva_info_epi {
++   VkStructureType sType;
++   const void *pNext;
++   uint64_t gpu_va;
++   uint64_t size_bytes;
++   void *cpu_ptr;
++};
++
++VkResult
++tu_epi_bo_init_import_gpuva(struct tu_device *dev,
++                            struct vk_object_base *base,
++                            struct tu_bo **out_bo,
++                            uint64_t gpu_va,
++                            uint64_t size_bytes,
++                            void *cpu_ptr);
++#endif
++
+ int
+ tu_bo_export_dmabuf(struct tu_device *dev, struct tu_bo *bo);
+ 
+@@ -286,6 +312,7 @@ void tu_sparse_vma_finish(struct tu_device *device,
                            struct tu_sparse_vma *vma);
  
  VkResult tu_knl_kgsl_load(struct tu_instance *instance, int fd);

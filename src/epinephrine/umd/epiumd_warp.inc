@@ -76,6 +76,12 @@ struct EPI_WARP_DEVICE
     EPI_WARP_ALLOC* Allocs;
     EPI_WARP_FENCE Fences[EPI_WARP_MAX_FENCES];
     volatile LONG OuterAllocs, OuterTotal, Presents, Flushes, Waits, WaitFails, Submits;
+    // Optional DDI profiler (umd.cfg ProfileDdi=1): zero overhead when off.
+    volatile LONG ProfDraw, ProfDrawIdx, ProfDrawInst, ProfDrawIdxInst, ProfDispatch;
+    volatile LONG ProfClearRtv, ProfClearDsv, ProfClearView, ProfCopy, ProfCopyReg, ProfUpdateSub, ProfResolve;
+    volatile LONG ProfVs, ProfPs, ProfGs, ProfHs, ProfDs, ProfCs;
+    volatile LONG ProfBlend, ProfDss, ProfRast, ProfSampler, ProfLayout, ProfMapRes, ProfMapDyn, ProfMapStg;
+    volatile LONG ProfFmtBits[4];   // bit i => DXGI_FORMAT i (0..127) created/opened
 };
 
 // The resource being created on this thread: WARP calls pfnAllocateCb from inside pfnCreateResource.
@@ -768,6 +774,50 @@ static HRESULT APIENTRY EpiWarpSetDisplayModeCb(HANDLE hDevice, D3DDDICB_SETDISP
     return w->D.Kt->pfnSetDisplayModeCb(w->D.hRtDevice.handle, p);
 }
 
+static void EpiWarpProfileDump(EPI_WARP_DEVICE* w, const char* Tag)
+{
+    if (g_Cfg.ProfileDdi == 0 || w == NULL) { return; }
+    EpiLog("PROFILE[%s] draw=%ld idx=%ld inst=%ld idxInst=%ld disp=%ld clrRtv=%ld clrDsv=%ld clrView=%ld "
+           "copy=%ld copyReg=%ld updSub=%ld res=%ld | sh(vs=%ld ps=%ld gs=%ld hs=%ld ds=%ld cs=%ld) | "
+           "st(bl=%ld ds=%ld rs=%ld smp=%ld il=%ld) map(res=%ld dyn=%ld stg=%ld) fmts=%08lX:%08lX:%08lX:%08lX",
+           Tag, w->ProfDraw, w->ProfDrawIdx, w->ProfDrawInst, w->ProfDrawIdxInst, w->ProfDispatch,
+           w->ProfClearRtv, w->ProfClearDsv, w->ProfClearView, w->ProfCopy, w->ProfCopyReg, w->ProfUpdateSub, w->ProfResolve,
+           w->ProfVs, w->ProfPs, w->ProfGs, w->ProfHs, w->ProfDs, w->ProfCs,
+           w->ProfBlend, w->ProfDss, w->ProfRast, w->ProfSampler, w->ProfLayout,
+           w->ProfMapRes, w->ProfMapDyn, w->ProfMapStg,
+           (ULONG)w->ProfFmtBits[0], (ULONG)w->ProfFmtBits[1], (ULONG)w->ProfFmtBits[2], (ULONG)w->ProfFmtBits[3]);
+}
+static void EpiWarpNoteFmt(EPI_WARP_DEVICE* w, UINT Fmt)
+{
+    if (g_Cfg.ProfileDdi != 0 && Fmt < 128) { InterlockedOr(&w->ProfFmtBits[Fmt >> 5], 1L << (Fmt & 31)); }
+}
+static void APIENTRY EpiProfDraw(D3D10DDI_HDEVICE d, UINT a, UINT b) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfDraw); w->F.pfnDraw(d, a, b); }
+static void APIENTRY EpiProfDrawIdx(D3D10DDI_HDEVICE d, UINT a, UINT b, INT c) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfDrawIdx); w->F.pfnDrawIndexed(d, a, b, c); }
+static void APIENTRY EpiProfDrawInst(D3D10DDI_HDEVICE d, UINT a, UINT b, UINT c, UINT e) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfDrawInst); w->F.pfnDrawInstanced(d, a, b, c, e); }
+static void APIENTRY EpiProfDrawIdxInst(D3D10DDI_HDEVICE d, UINT a, UINT b, UINT c, INT e, UINT g) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfDrawIdxInst); w->F.pfnDrawIndexedInstanced(d, a, b, c, e, g); }
+static void APIENTRY EpiProfDispatch(D3D10DDI_HDEVICE d, UINT x, UINT y, UINT z) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfDispatch); w->F.pfnDispatch(d, x, y, z); }
+static void APIENTRY EpiProfClearRtv(D3D10DDI_HDEVICE d, D3D10DDI_HRENDERTARGETVIEW r, FLOAT c[4]) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfClearRtv); w->F.pfnClearRenderTargetView(d, r, c); }
+static void APIENTRY EpiProfClearDsv(D3D10DDI_HDEVICE d, D3D10DDI_HDEPTHSTENCILVIEW v, UINT fl, FLOAT dp, UINT8 st) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfClearDsv); w->F.pfnClearDepthStencilView(d, v, fl, dp, st); }
+static void APIENTRY EpiProfClearView(D3D10DDI_HDEVICE d, D3D11DDI_HANDLETYPE t, VOID* v, const FLOAT c[4], const D3D10_DDI_RECT* r, UINT n) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfClearView); w->F.pfnClearView(d, t, v, c, r, n); }
+static void APIENTRY EpiProfCopy(D3D10DDI_HDEVICE d, D3D10DDI_HRESOURCE dst, D3D10DDI_HRESOURCE src) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfCopy); w->F.pfnResourceCopy(d, dst, src); }
+static void APIENTRY EpiProfCopyReg(D3D10DDI_HDEVICE d, D3D10DDI_HRESOURCE dst, UINT ds, UINT x, UINT y, UINT z, D3D10DDI_HRESOURCE src, UINT ss, const D3D10_DDI_BOX* b, UINT fl) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfCopyReg); w->F.pfnResourceCopyRegion(d, dst, ds, x, y, z, src, ss, b, fl); }
+static void APIENTRY EpiProfUpdSub(D3D10DDI_HDEVICE d, D3D10DDI_HRESOURCE dst, UINT ds, const D3D10_DDI_BOX* b, const VOID* p, UINT rp, UINT dp, UINT fl) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfUpdateSub); w->F.pfnResourceUpdateSubresourceUP(d, dst, ds, b, p, rp, dp, fl); }
+static void APIENTRY EpiProfResolve(D3D10DDI_HDEVICE d, D3D10DDI_HRESOURCE dst, UINT ds, D3D10DDI_HRESOURCE src, UINT ss, DXGI_FORMAT fmt) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfResolve); w->F.pfnResourceResolveSubresource(d, dst, ds, src, ss, fmt); }
+static void APIENTRY EpiProfVs(D3D10DDI_HDEVICE d, const UINT* c, D3D10DDI_HSHADER s, D3D10DDI_HRTSHADER rs, const D3D11_1DDIARG_STAGE_IO_SIGNATURES* sig) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfVs); w->F.pfnCreateVertexShader(d, c, s, rs, sig); }
+static void APIENTRY EpiProfPs(D3D10DDI_HDEVICE d, const UINT* c, D3D10DDI_HSHADER s, D3D10DDI_HRTSHADER rs, const D3D11_1DDIARG_STAGE_IO_SIGNATURES* sig) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfPs); w->F.pfnCreatePixelShader(d, c, s, rs, sig); }
+static void APIENTRY EpiProfGs(D3D10DDI_HDEVICE d, const UINT* c, D3D10DDI_HSHADER s, D3D10DDI_HRTSHADER rs, const D3D11_1DDIARG_STAGE_IO_SIGNATURES* sig) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfGs); w->F.pfnCreateGeometryShader(d, c, s, rs, sig); }
+static void APIENTRY EpiProfHs(D3D10DDI_HDEVICE d, const UINT* c, D3D10DDI_HSHADER s, D3D10DDI_HRTSHADER rs, const D3D11_1DDIARG_TESSELLATION_IO_SIGNATURES* sig) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfHs); w->F.pfnCreateHullShader(d, c, s, rs, sig); }
+static void APIENTRY EpiProfDs(D3D10DDI_HDEVICE d, const UINT* c, D3D10DDI_HSHADER s, D3D10DDI_HRTSHADER rs, const D3D11_1DDIARG_TESSELLATION_IO_SIGNATURES* sig) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfDs); w->F.pfnCreateDomainShader(d, c, s, rs, sig); }
+static void APIENTRY EpiProfCs(D3D10DDI_HDEVICE d, const UINT* c, D3D10DDI_HSHADER s, D3D10DDI_HRTSHADER rs) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfCs); w->F.pfnCreateComputeShader(d, c, s, rs); }
+static void APIENTRY EpiProfBlend(D3D10DDI_HDEVICE d, const D3D11_1_DDI_BLEND_DESC* b, D3D10DDI_HBLENDSTATE s, D3D10DDI_HRTBLENDSTATE rs) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfBlend); w->F.pfnCreateBlendState(d, b, s, rs); }
+static void APIENTRY EpiProfDss(D3D10DDI_HDEVICE d, const D3D10_DDI_DEPTH_STENCIL_DESC* b, D3D10DDI_HDEPTHSTENCILSTATE s, D3D10DDI_HRTDEPTHSTENCILSTATE rs) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfDss); w->F.pfnCreateDepthStencilState(d, b, s, rs); }
+static void APIENTRY EpiProfRast(D3D10DDI_HDEVICE d, const D3DWDDM2_0DDI_RASTERIZER_DESC* b, D3D10DDI_HRASTERIZERSTATE s, D3D10DDI_HRTRASTERIZERSTATE rs) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfRast); w->F.pfnCreateRasterizerState(d, b, s, rs); }
+static void APIENTRY EpiProfSmp(D3D10DDI_HDEVICE d, const D3D10_DDI_SAMPLER_DESC* b, D3D10DDI_HSAMPLER s, D3D10DDI_HRTSAMPLER rs) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfSampler); w->F.pfnCreateSampler(d, b, s, rs); }
+static void APIENTRY EpiProfIl(D3D10DDI_HDEVICE d, const D3D10DDIARG_CREATEELEMENTLAYOUT* b, D3D10DDI_HELEMENTLAYOUT s, D3D10DDI_HRTELEMENTLAYOUT rs) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfLayout); w->F.pfnCreateElementLayout(d, b, s, rs); }
+static void APIENTRY EpiProfMapRes(D3D10DDI_HDEVICE d, D3D10DDI_HRESOURCE r, UINT sr, D3D10_DDI_MAP t, UINT fl, D3D10DDI_MAPPED_SUBRESOURCE* m) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfMapRes); w->F.pfnResourceMap(d, r, sr, t, fl, m); }
+static void APIENTRY EpiProfMapDyn(D3D10DDI_HDEVICE d, D3D10DDI_HRESOURCE r, UINT sr, D3D10_DDI_MAP t, UINT fl, D3D10DDI_MAPPED_SUBRESOURCE* m) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfMapDyn); w->F.pfnDynamicResourceMapDiscard(d, r, sr, t, fl, m); }
+static void APIENTRY EpiProfMapStg(D3D10DDI_HDEVICE d, D3D10DDI_HRESOURCE r, UINT sr, D3D10_DDI_MAP t, UINT fl, D3D10DDI_MAPPED_SUBRESOURCE* m) { EPI_WARP_DEVICE* w = EpiWarpByKey(d.pDrvPrivate); InterlockedIncrement(&w->ProfMapStg); w->F.pfnStagingResourceMap(d, r, sr, t, fl, m); }
+
 static HRESULT APIENTRY EpiWarpPresentCb(HANDLE hDevice, DXGIDDICB_PRESENT* p)
 {
     EPI_WARP_DEVICE* w = EpiWarpDev(hDevice);
@@ -782,6 +832,7 @@ static HRESULT APIENTRY EpiWarpPresentCb(HANDLE hDevice, DXGIDDICB_PRESENT* p)
     const HRESULT hr = w->D.Dxgi->pfnPresentCb(w->D.hRtDevice.handle, &a);
     p->bOptimizeForComposition = a.bOptimizeForComposition;
     const LONG n = InterlockedIncrement(&w->Presents);
+    if (g_Cfg.ProfileDdi != 0 && (n == 20 || n == 100 || (n % 300) == 0)) { EpiWarpProfileDump(w, "present"); }
     if (n <= 4 || (FAILED(hr) && n <= 64))
     {
         EpiLog("warp present #%ld src 0x%X (primary %d%s) dst 0x%X -> 0x%08X", n, p->hSrcAllocation, src.Primary,
@@ -796,6 +847,7 @@ static void APIENTRY EpiWarpCreateResource(D3D10DDI_HDEVICE hDevice, const D3D11
                                            D3D10DDI_HRESOURCE hResource, D3D10DDI_HRTRESOURCE hRtResource)
 {
     EPI_WARP_DEVICE* w = EpiWarpByKey(hDevice.pDrvPrivate);
+    EpiWarpNoteFmt(w, (UINT)c->Format);
     EPI_WARP_CREATE cr = { c, hResource.pDrvPrivate };
     EPI_WARP_CREATE* const outerCreate = t_WarpCreate;
     t_WarpCreate = &cr;
@@ -871,6 +923,7 @@ static void APIENTRY EpiWarpOpenResource(D3D10DDI_HDEVICE hDevice, const D3D10DD
         return;
     }
     const HRESULT hrRes = EpiMakeResident(&w->D, oi.hAllocation);
+    EpiWarpNoteFmt(w, blob.Format);
     const EPI_WARP_ALLOC t = { NULL, oi.hAllocation, hRtResource.handle, hResource.pDrvPrivate, bytes, FALSE, TRUE, TRUE };
     if (!EpiWarpTrack(w, &t)) { w->D.Um->pfnSetErrorCb(w->D.hRtCoreLayer, E_OUTOFMEMORY); return; }
     const BOOL isKmdSurface = !(rd != NULL && o->PrivateDriverDataSize == sizeof(*rd) && rd->Magic == EPI_WARP_RES_MAGIC) && w->OwnKmd;
@@ -909,6 +962,7 @@ static void APIENTRY EpiWarpDestroyDevice(D3D10DDI_HDEVICE hDevice)
     EPI_WARP_DEVICE* w = EpiWarpByKey(hDevice.pDrvPrivate);
     if (w == NULL) { return; }
     EpiWarpWait(w);
+    EpiWarpProfileDump(w, "destroy");
     EpiLog("warp DestroyDevice outer allocations %ld (total %ld) presents %ld flushes %ld submits %ld waits %ld failed %ld",
            w->OuterAllocs, w->OuterTotal, w->Presents, w->Flushes, w->Submits, w->Waits, w->WaitFails);
     w->F.pfnDestroyDevice(hDevice);
@@ -1165,6 +1219,35 @@ static HRESULT EpiWarpCreateDevice(EPI_UMD_ADAPTER* a, D3D10DDIARG_CREATEDEVICE*
     f->pfnDestroyDevice = EpiWarpDestroyDevice;
     f->pfnCheckDirectFlipSupport = EpiCheckDirectFlipSupport;
     f->pfnSetMarkerMode = EpiWarpSetMarkerMode;
+    if (g_Cfg.ProfileDdi != 0)
+    {
+        if (f->pfnDraw) f->pfnDraw = EpiProfDraw;
+        if (f->pfnDrawIndexed) f->pfnDrawIndexed = EpiProfDrawIdx;
+        if (f->pfnDrawInstanced) f->pfnDrawInstanced = EpiProfDrawInst;
+        if (f->pfnDrawIndexedInstanced) f->pfnDrawIndexedInstanced = EpiProfDrawIdxInst;
+        if (f->pfnDispatch) f->pfnDispatch = EpiProfDispatch;
+        if (f->pfnClearRenderTargetView) f->pfnClearRenderTargetView = EpiProfClearRtv;
+        if (f->pfnClearDepthStencilView) f->pfnClearDepthStencilView = EpiProfClearDsv;
+        if (f->pfnClearView) f->pfnClearView = EpiProfClearView;
+        if (f->pfnResourceCopy) f->pfnResourceCopy = EpiProfCopy;
+        if (f->pfnResourceCopyRegion) f->pfnResourceCopyRegion = EpiProfCopyReg;
+        if (f->pfnResourceUpdateSubresourceUP) f->pfnResourceUpdateSubresourceUP = EpiProfUpdSub;
+        if (f->pfnResourceResolveSubresource) f->pfnResourceResolveSubresource = EpiProfResolve;
+        if (f->pfnCreateVertexShader) f->pfnCreateVertexShader = EpiProfVs;
+        if (f->pfnCreatePixelShader) f->pfnCreatePixelShader = EpiProfPs;
+        if (f->pfnCreateGeometryShader) f->pfnCreateGeometryShader = EpiProfGs;
+        if (f->pfnCreateHullShader) f->pfnCreateHullShader = EpiProfHs;
+        if (f->pfnCreateDomainShader) f->pfnCreateDomainShader = EpiProfDs;
+        if (f->pfnCreateComputeShader) f->pfnCreateComputeShader = EpiProfCs;
+        if (f->pfnCreateBlendState) f->pfnCreateBlendState = EpiProfBlend;
+        if (f->pfnCreateDepthStencilState) f->pfnCreateDepthStencilState = EpiProfDss;
+        if (f->pfnCreateRasterizerState) f->pfnCreateRasterizerState = EpiProfRast;
+        if (f->pfnCreateSampler) f->pfnCreateSampler = EpiProfSmp;
+        if (f->pfnCreateElementLayout) f->pfnCreateElementLayout = EpiProfIl;
+        if (f->pfnResourceMap) f->pfnResourceMap = EpiProfMapRes;
+        if (f->pfnDynamicResourceMapDiscard) f->pfnDynamicResourceMapDiscard = EpiProfMapDyn;
+        if (f->pfnStagingResourceMap) f->pfnStagingResourceMap = EpiProfMapStg;
+    }
     DXGI1_4_DDI_BASE_FUNCTIONS* x = p->DXGIBaseDDI.pDXGIDDIBaseFunctions5;
     w->X = *x;
     x->pfnSetDisplayMode = EpiWarpDxgiSetDisplayMode;

@@ -25,17 +25,37 @@ struct EPI_W5_JOB {
 };
 static_assert(sizeof(EPI_W5_JOB) == 64, "W-5a render IB job ABI");
 
+// Time from publishing a job to its completion event, in microseconds. Bucket n counts times below edge n that are not
+// below edge n - 1; the last bucket counts the rest.
+#define EPI_W5_LATENCY_BUCKETS 32UL
+static const ULONG EpiW5LatencyEdgeUs[EPI_W5_LATENCY_BUCKETS - 1] = {
+    250, 500, 750, 1000, 1250, 1500, 1750, 2000, 2500, 3000, 3500, 4000, 5000, 6000, 7000, 8000,
+    10000, 12000, 14000, 16000, 20000, 25000, 30000, 40000, 50000, 70000, 90000, 120000, 160000, 250000, 500000 };
+
+// What a context's render work came to. Dropped is the only sign of a lost command buffer: its fence completes
+// (see EpiWddmExecute). User mode reads it with EPI_ESCAPE_CONTEXT_STATUS.
+struct EPI_RENDER_STATE {
+    volatile LONG Dropped;     // command buffers that did not run, or not to the end
+    volatile LONG LastStatus;  // NTSTATUS of the last one
+};
+
 struct EPI_W5_WORKER_TRACE {
-    ULONG Version;     // 1
-    ULONG Bytes;       // 32
+    ULONG Version;     // 2
+    ULONG Bytes;       // 176
     ULONG Jobs;        // render IB jobs submitted to GPU owner
     ULONG Good;        // render IB jobs succeeded
     ULONG Failed;      // render IB jobs failed on GPU
     ULONG Skipped;     // non-empty render submits skipped (closed/disabled/bad args)
     ULONG MapFail;     // IB VA validation/cache-clean failures
     ULONG Disabled;    // 1 after first GPU render failure (fail-closed for session)
+    // Version 2
+    ULONG NotOpen;     // non-empty render submits before the mailbox first opened (not in Skipped)
+    ULONG LastDrop;    // NTSTATUS of the last render submit that did not run
+    ULONG LatencyMaxUs;
+    ULONG LatencyOver50Ms;
+    ULONG Latency[EPI_W5_LATENCY_BUCKETS];
 };
-static_assert(sizeof(EPI_W5_WORKER_TRACE) == 32, "W-5a worker trace ABI");
+static_assert(sizeof(EPI_W5_WORKER_TRACE) == 176, "W-5a worker trace ABI");
 
 struct GMU_W5_TRACE {
     ULONG     Version;       // 1
@@ -76,6 +96,7 @@ struct GMU_W5_WORK {
 // Mailbox owned by epi_w5_worker.inc; called by GMU owner at PASSIVE_LEVEL.
 VOID    EpiW5Open(VOID);
 BOOLEAN EpiW5Take(EPI_W5_JOB* Job);
+BOOLEAN EpiW5Waiting(VOID); // a request that Take would return
 VOID    EpiW5Complete(const EPI_W5_JOB* Job);
 VOID    EpiW5StopAccepting(VOID);
 VOID    EpiW5Close(VOID);

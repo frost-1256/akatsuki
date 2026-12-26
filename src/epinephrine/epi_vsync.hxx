@@ -47,6 +47,7 @@ typedef struct _EPI_VSYNC
     volatile LONG            Skipped;       // frame counter advanced by more than 1 between polls
     volatile LONG64          CrtcAddress;   // W-1 full mode: primary address reported with DXGK_INTERRUPT_CRTC_VSYNC
                                             // (set by the CPU scanout after it copied a flipped primary)
+    PVOID volatile           Flip;          // EPI_W4B_STATE while W-4b is open: a pending flip completes with a VSync
 
     // Hardware mode (INTF1 frame interrupt on IRQ 0x73)
     BOOLEAN                  HwMode;        // requested for this start (Device Parameters\EpiHwVsync)
@@ -64,6 +65,10 @@ typedef struct _EPI_VSYNC
                                             // previous boot or start), disabled and claimed by the ISR
     ULONG                    BootIntrEn;    // INTF INTR_EN found at start (before it is cleared)
 } EPI_VSYNC;
+
+// epi_w4b.inc, DIRQL: completes the pending flip when the hardware has latched it (sets *CrtcAddress).
+struct EPI_W4B_STATE;
+VOID EpiW4bVsync(_Inout_ EPI_W4B_STATE* S, _Inout_ volatile LONGLONG* CrtcAddress);
 
 // Driver-wide switch, read in DriverEntry from the service key (Services\Epinephrine\EpiSoftVsync, DWORD,
 // default 1). 0 = do not register DxgkDdiControlInterrupt / DxgkDdiGetScanLine (plain KMDOD behaviour,

@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: MIT
+// Epinephrine Vulkan-backed D3D11 UMD (epiumd_vk.dll) - Adapter DDI entry points & logging.
+
+#include "epiumd_vk_dev.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+
+static const WCHAR c_LogPath[] = L"C:\\ProgramData\\Epinephrine\\umd_vk.log";
+static const WCHAR c_OldLogPath[] = L"C:\\ProgramData\\Epinephrine\\umd_vk.log.1";
+static const LONGLONG c_LogMaxBytes = 512 * 1024;
+
+// Opens the log for one line. A full log becomes umd_vk.log.1, which replaces the previous one. INVALID_HANDLE_VALUE
+// when it is full and this process may not rename it; the line is dropped then, so the two files stay below 1 MB.
+static HANDLE OpenLog()
+{
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        HANDLE h = CreateFileW(c_LogPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        LARGE_INTEGER size = {};
+        if (h == INVALID_HANDLE_VALUE || !GetFileSizeEx(h, &size) || size.QuadPart < c_LogMaxBytes) return h;
+        CloseHandle(h);
+        if (attempt == 0 && !MoveFileExW(c_LogPath, c_OldLogPath, MOVEFILE_REPLACE_EXISTING)) break;
+    }
+    return INVALID_HANDLE_VALUE;
+}
+
+void EpiVkLog(const char* fmt, ...)
+{
+    char line[512];
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    WCHAR exeW[MAX_PATH] = L"?";
+    GetModuleFileNameW(nullptr, exeW, MAX_PATH);
+    const WCHAR* base = exeW;
+    for (const WCHAR* p = exeW; *p; ++p) { if (*p == L'\\') base = p + 1; }
+    char exe[64] = {};
+    WideCharToMultiByte(CP_UTF8, 0, base, -1, exe, sizeof(exe), nullptr, nullptr);
+
+    int n = snprintf(line, sizeof(line), "%02u:%02u:%02u.%03u %lu %s [vk] ",
+                     t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, GetCurrentProcessId(), exe);
+    if (n < 0) n = 0;
+    if ((size_t)n < sizeof(line) - 4) {
+        va_list ap;
+        va_start(ap, fmt);
+        int m = vsnprintf(line + n, sizeof(line) - (size_t)n - 3, fmt, ap);
+        va_end(ap);
+        if (m > 0) n += m;
+    }
+    if ((size_t)n > sizeof(line) - 3) n = (int)sizeof(line) - 3;
+    line[n++] = '\r';
+    line[n++] = '\n';
+    line[n] = '\0';
+
+    HANDLE h = OpenLog();
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD w = 0;
+        WriteFile(h, line, (DWORD)n, &w, nullptr);
+        CloseHandle(h);
+    }
+}
+
+static SIZE_T APIENTRY EpiVkCalcPrivateDeviceSize(D3D10DDI_HADAPTER, const D3D10DDIARG_CALCPRIVATEDEVICESIZE*)
+{
+    return sizeof(EpiVkDevice);
+}
+
+static HRESULT APIENTRY EpiVkCreateDevice(D3D10DDI_HADAPTER hAdapter, D3D10DDIARG_CREATEDEVICE* p)
+{
+    return EpiVkCreateDeviceImpl(static_cast<EpiVkAdapter*>(hAdapter.pDrvPrivate), p);
+}
+
+static HRESULT APIENTRY EpiVkCloseAdapter(D3D10DDI_HADAPTER hAdapter)
+{
+    EpiVkLog("CloseAdapter");
+    HeapFree(GetProcessHeap(), 0, hAdapter.pDrvPrivate);
+    return S_OK;
+}
+
+static HRESULT APIENTRY EpiVkGetSupportedVersions(D3D10DDI_HADAPTER, UINT32* puEntries, UINT64* pVersions)
+{
+    static const UINT64 c_Ver[] = { D3DWDDM2_0_DDI_SUPPORTED };
+    if (pVersions && *puEntries < 1u) return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    *puEntries = 1u;
+    if (pVersions) pVersions[0] = c_Ver[0];
+    return S_OK;
+}
+
+static HRESULT APIENTRY EpiVkGetCaps(D3D10DDI_HADAPTER, const D3D10_2DDIARG_GETCAPS* p)
+{
+    switch (p->Type) {
+    case D3D11DDICAPS_THREADING:
+        if (p->DataSize != sizeof(D3D11DDI_THREADING_CAPS)) return E_UNEXPECTED;
+        static_cast<D3D11DDI_THREADING_CAPS*>(p->pData)->Caps = 0;
+        return S_OK;
+    case D3D11DDICAPS_3DPIPELINESUPPORT:
+        if (p->DataSize != sizeof(D3D11DDI_3DPIPELINESUPPORT_CAPS)) return E_UNEXPECTED;
+        // Feature levels 9_1 through 11_1
+        static_cast<D3D11DDI_3DPIPELINESUPPORT_CAPS*>(p->pData)->Caps = 0x7Fu;
+        return S_OK;
+    case D3D11DDICAPS_SHADER:
+        if (p->DataSize != sizeof(D3D11DDI_SHADER_CAPS)) return E_UNEXPECTED;
+        static_cast<D3D11DDI_SHADER_CAPS*>(p->pData)->Caps = 0x7u;
+        return S_OK;
+    case D3D11_1DDICAPS_D3D11_OPTIONS: {
+        if (p->DataSize != sizeof(D3D11_1DDI_D3D11_OPTIONS_DATA)) return E_UNEXPECTED;
+        auto* o = static_cast<D3D11_1DDI_D3D11_OPTIONS_DATA*>(p->pData);
+        memset(o, 0, sizeof(*o));
+        o->OutputMergerLogicOp = TRUE;
+        o->AssignDebugBinarySupport = TRUE;
+        return S_OK;
+    }
+    case D3D11_1DDICAPS_ARCHITECTURE_INFO:
+        if (p->DataSize != sizeof(D3D11_1DDI_ARCHITECTURE_INFO_DATA)) return E_UNEXPECTED;
+        static_cast<D3D11_1DDI_ARCHITECTURE_INFO_DATA*>(p->pData)->TileBasedDeferredRenderer = TRUE;
+        return S_OK;
+    case D3D11_1DDICAPS_SHADER_MIN_PRECISION_SUPPORT:
+        if (p->DataSize != sizeof(D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA)) return E_UNEXPECTED;
+        memset(p->pData, 0, p->DataSize);
+        return S_OK;
+    case D3DWDDM2_0DDICAPS_GPUVA_CAPS:
+        if (p->DataSize != sizeof(D3DWDDM2_0DDI_GPUVA_CAPS_DATA)) return E_UNEXPECTED;
+        static_cast<D3DWDDM2_0DDI_GPUVA_CAPS_DATA*>(p->pData)->MaxGPUVirtualAddressBitsPerResource = 36;
+        return S_OK;
+    default:
+        if (p->pData && p->DataSize) memset(p->pData, 0, p->DataSize);
+        return S_OK;
+    }
+}
+
+extern "C" HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER* p)
+{
+    EpiVkAdapter* a = static_cast<EpiVkAdapter*>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*a)));
+    if (!a) return E_OUTOFMEMORY;
+    a->hRtAdapter = p->hRTAdapter;
+    a->Interface = p->Interface;
+    a->Version = p->Version;
+    a->Cb = p->pAdapterCallbacks;
+
+    D3DDDICB_QUERYADAPTERINFO q = {};
+    q.pPrivateDriverData = &a->Info;
+    q.PrivateDriverDataSize = sizeof(a->Info);
+    a->InfoHr = a->Cb->pfnQueryAdapterInfoCb(a->hRtAdapter.handle, &q);
+
+    EpiVkLog("OpenAdapter10_2 Interface=0x%08X Version=0x%08X InfoHr=0x%08X Magic=0x%08X VidMem=%u",
+             p->Interface, p->Version, (UINT)a->InfoHr, a->Info.Magic, a->Info.VidMemBytes);
+    if (FAILED(a->InfoHr) || a->Info.Magic != EPI_VK_INFO_MAGIC) {
+        EpiVkLog("OpenAdapter10_2 refused: not Epinephrine KMD (magic=0x%08X)", a->Info.Magic);
+        HeapFree(GetProcessHeap(), 0, a);
+        return E_FAIL;
+    }
+    // The runtime reads the caps before CreateDevice, so this is the last moment for the caller (epiumd.dll) to use
+    // its WARP adapter instead, for example when DWM starts before the GMU is up.
+    if (!EpiVkGpuUsable()) {
+        EpiVkLog("OpenAdapter10_2 refused: the GPU does not run jobs");
+        HeapFree(GetProcessHeap(), 0, a);
+        return E_FAIL;
+    }
+
+    const D3D10_2DDI_ADAPTERFUNCS f = {
+        EpiVkCalcPrivateDeviceSize,
+        EpiVkCreateDevice,
+        EpiVkCloseAdapter,
+        EpiVkGetSupportedVersions,
+        EpiVkGetCaps
+    };
+    *p->pAdapterFuncs_2 = f;
+    p->hAdapter.pDrvPrivate = a;
+    return S_OK;
+}
+
+BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reason, LPVOID)
+{
+    if (reason == DLL_PROCESS_ATTACH) DisableThreadLibraryCalls(hInst);
+    return TRUE;
+}

@@ -14,6 +14,7 @@ static_assert(sizeof(EPI_W2B_JOB)==64,"W-2b job/trace ABI");
 // GpuVa=0 denotes an ordered TLB-only transaction (no allocation write).
 VOID EpiW2bOpen();
 BOOLEAN EpiW2bTake(EPI_W2B_JOB* Job);
+BOOLEAN EpiW2bWaiting(VOID); // a request that Take would return
 VOID EpiW2bComplete(const EPI_W2B_JOB* Job);
 VOID EpiW2bStopAccepting(); // never wakes or releases a borrowed root
 VOID EpiW2bClose(); // only after no GPU reference to a borrowed root can remain

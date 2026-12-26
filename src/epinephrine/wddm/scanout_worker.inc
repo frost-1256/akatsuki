@@ -26,6 +26,7 @@ static VOID EpiW4aCleanVidMem(_In_ EPI_WDDM* W, _In_ PUCHAR Base, ULONG Bytes)
 // Scanout: try W-4a GPU 2D blit for VidMem primaries, falling back to CPU RtlCopyMemory to the UEFI framebuffer.
 static VOID EpiWddmScanout(_Inout_ EPI_WDDM* W)
 {
+    EpiW4bService(W);
     const LONG s1 = ReadAcquire(&W->FlipSeq);
     if ((s1 & 1) != 0) { return; }   // writer active: its DPC wakes us again
     const BOOLEAN force = (InterlockedExchange(&W->ScanForce, 0) != 0) ? TRUE : FALSE;
@@ -40,6 +41,7 @@ static VOID EpiWddmScanout(_Inout_ EPI_WDDM* W)
     W->ScanDoneSeq = s1;
 
     BOOLEAN copied = FALSE;
+    BOOLEAN directFlip = FALSE;
     const ULONGLONG bytes = (ULONGLONG)pitch * height;
     // Section 9.21.93: a shared CPU-visible primary lives in the aperture segment; map it through the PFN table.
     PMDL apMdl = NULL;
@@ -62,10 +64,9 @@ static VOID EpiWddmScanout(_Inout_ EPI_WDDM* W)
             ULONG rowBytes = min(width, m->DispInfo.Width) * 4;
             rowBytes = min(rowBytes, m->DispInfo.Pitch);
             PUCHAR dst = static_cast<PUCHAR>(m->FrameBuffer.Ptr);
-            BOOLEAN directFlip = FALSE;
             if (apSrc == NULL && segment == EPI_WDDM_SEG_VIDMEM && address >= 0 && (ULONGLONG)address <= MAXULONG)
             {
-                directFlip = EpiW4bScanout(W, (ULONG)address, width, height, pitch,
+                directFlip = EpiW4bScanout(W, address, width, height, pitch,
                                            dst, m->DispInfo.Width, m->DispInfo.Height, m->DispInfo.Pitch);
             }
             if (!directFlip)
@@ -102,7 +103,7 @@ static VOID EpiWddmScanout(_Inout_ EPI_WDDM* W)
     }
     EpiUnmapAperture(apMdl, apBase);
     if (copied) { EPI_COUNT(W, ScanCopies); } else { EPI_COUNT(W, ScanSkipped); }
-    InterlockedExchange64(&W->Vsync->CrtcAddress, address);
+    if (!directFlip) { InterlockedExchange64(&W->Vsync->CrtcAddress, address); }   // else the VSync that latches it
 }
 
 // Reads a grid of framebuffer pixels back (and the same grid of the primary) so that what is on the panel can be

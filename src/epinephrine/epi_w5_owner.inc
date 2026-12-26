@@ -3,7 +3,7 @@
 // under hardware CP_SET_PROTECTED_MODE(1), then flush CCU/UCHE and restore + verify the boot root.
 // Included by runtime/fences.inc after epi_w4a_owner.inc. PASSIVE_LEVEL, serialized by GMU owner.
 
-#define GMU_W5_TIMEOUT_100NS 2500000ULL // 250 ms per user IB1
+#define GMU_W5_TIMEOUT_100NS 18000000ULL // 1800 ms per user IB1 (under 2s WDDM TDR)
 
 static VOID GmuW5Diag(GMU_TEST* S, HANDLE Diag)
 {

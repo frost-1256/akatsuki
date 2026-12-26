@@ -390,11 +390,7 @@ static VOID EpiW2Transaction(EPI_WDDM* W,const EPI_DMA_SUB* S,ULONGLONG Va)
     request.Job.RootPa=S->RootOffset; request.Job.Generation=S->RootGeneration;
     request.Job.GpuVa=Va; request.Job.Pattern=saved^0x57324231UL;
     request.Job.Status=STATUS_PENDING;
-    KeAcquireSpinLock(&g_W2Lock,&irql);
-    const BOOLEAN queued=g_W2Open && g_W2Request==NULL;
-    if (queued) { g_W2Request=&request; g_W2Taken=FALSE; }
-    KeReleaseSpinLock(&g_W2Lock,irql);
-    if (queued)
+    if (EpiW2bPublish(&request))
     {
         EPI_COUNT(W,W2Attempts);
         // No timeout may release a root still referenced by hardware. The GPU

@@ -75,6 +75,7 @@
 #define EPI_ALLOC_SHARED    0x8
 #define EPI_ALLOC_CPUVIS    0x10          // UMD (section 9.21.91): CPU visible even if shared / primary (CPU-emulated UMD)
 #define EPI_ALLOC_CACHED    0x20          // with CPUVIS: cached system memory behind the aperture (read and written by the CPU only)
+#define EPI_ALLOC_APERTURE  0x40          // with CPUVIS: uncached aperture segment (GPU BOs without contiguous VidMem pressure)
 typedef struct _EPI_ALLOC_DESC
 {
     ULONG          Magic;
@@ -101,6 +102,18 @@ typedef struct _EPI_UMD_ADAPTER_INFO
     ULONG WddmVersion;
     ULONG VidMemBytes;
 } EPI_UMD_ADAPTER_INFO;
+
+// D3DKMTEscape (D3DKMT_ESCAPE_DRIVERPRIVATE, no flags) with hContext set: what the context's render work came to.
+// Also defined in Turnip's tu_knl_epinephrine.cc.
+#define EPI_ESCAPE_MAGIC 0x43534550u     // 'PESC'
+#define EPI_ESCAPE_CONTEXT_STATUS 1
+typedef struct _EPI_ESCAPE
+{
+    ULONG    Magic;                      // in
+    ULONG    Op;                         // in: EPI_ESCAPE_*
+    ULONG    Dropped;                    // out: command buffers whose fence completed although they did not run
+    NTSTATUS LastStatus;                 // out: why the last one did not run
+} EPI_ESCAPE;
 
 // DDI call counters in the WddmTrace diagnostic (index into EPI_WDDM_TRACE.Ddi).
 enum EPI_WDDM_DDI

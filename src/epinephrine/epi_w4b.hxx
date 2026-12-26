@@ -39,23 +39,40 @@
 #define EPI_W4B_PRE_NO_AUTOREF 0x80UL
 
 struct EPI_W4B_TRACE {
-    ULONG     Version;         // 1
-    ULONG     Bytes;           // 64
+    ULONG     Version;         // 2
+    ULONG     Bytes;           // 72 (version 1: 64, without the fields after SumUs)
     ULONG     State;           // 0=off, 1=open, 2=closed, 3=precond_fail
     ULONG     PrecondMask;     // EPI_W4B_PRE_*
     ULONG     BootFbPa;        // 0xE1000000
     ULONG     VidMemPaLow;
     ULONG     VidMemPaHigh;
     ULONG     Flips;           // flip attempts to VidMem
-    ULONG     Good;            // confirmed VidMem flips (flush cleared + frame advanced)
+    ULONG     Good;            // completed VidMem flips (a frame started after the flush)
     ULONG     Timeouts;        // failed/timed-out flips
     ULONG     Restores;        // flips back to BootFbPa (fallback or close)
     ULONG     RestoreOk;       // 1 if last restore confirmed >=2 frames away from VidMem
     ULONG     LastPa;          // last programmed SRC0_ADDR
-    ULONG     MaxUs;           // peak flip latency (us)
-    ULONGLONG SumUs;           // total flip latency (us)
+    ULONG     MaxUs;           // peak latency of the IsrGood flips, programmed to completed (us)
+    ULONGLONG SumUs;           // total latency of the IsrGood flips (us)
+    ULONG     IsrGood;         // flips of Good that the VSync report completed (the others: the worker)
+    ULONG     IsrSameFrame;    // VSync reports that found the frame counter unchanged
 };
-static_assert(sizeof(EPI_W4B_TRACE) == 64, "W-4b MDP flip trace ABI");
+static_assert(sizeof(EPI_W4B_TRACE) == 72, "W-4b MDP flip trace ABI");
+
+// The panel is a command mode panel with autorefresh (INTF_1 +0x2B4), and its frames start late: the tearing signal
+// advances the frame counter and raises the frame interrupt, and about 1.45 ms later (measured; START_POS = 2400) the
+// MDP starts to fetch and takes the flushed registers, which clears the flush bit. So a flip that was flushed before
+// the frame counter advanced is shown by that frame, and the frame before has been fetched completely: the interrupt
+// can report it although the flush bit is normally still set. To wait for the bit would report it one frame late.
+//
+// A programmed flip is pending until the frame counter has advanced. The VSync report completes it at DIRQL; a thread
+// that holds ScanLock does so when it needs the registers before that. Whoever changes PENDING to CLAIMED may use the
+// Pending* fields and the registers, so nothing touches them any more once the state is IDLE and no flip is started.
+#define EPI_W4B_IDLE           0L
+#define EPI_W4B_PENDING        1L
+#define EPI_W4B_CLAIMED        2L
+#define EPI_W4B_TIMEOUT_MS     60UL
+#define EPI_W4B_STUCK_FRAMES   4UL     // flush bit still set this many frames after the flip: it is not latched
 
 struct EPI_W4B_STATE {
     volatile ULONG* Vig0;
@@ -67,5 +84,9 @@ struct EPI_W4B_STATE {
     BOOLEAN         Active;
     BOOLEAN         Disabled;
     BOOLEAN         SafeToFreeVidMem;
+    volatile LONG   Pending;         // EPI_W4B_IDLE / PENDING / CLAIMED
+    ULONG           PendingFrame;    // frame counter just after the last flip was flushed
+    LONGLONG        PendingAddress;  // primary address to report with DXGK_INTERRUPT_CRTC_VSYNC
+    ULONGLONG       PendingAt;       // interrupt time (100 ns)
     EPI_W4B_TRACE   Trace;
 };

@@ -55,6 +55,9 @@ typedef struct _EPI_DMA_SUB
     UINT       RootSeg;          // root page table of the context (profile 2), copied at submission
     ULONGLONG  RootOffset;
     ULONGLONG  RootGeneration;
+    // In the submitting context, render only. dxgkrnl destroys a context after its command buffers have completed or
+    // after a reset, which waits for the worker.
+    EPI_RENDER_STATE* Render;
 } EPI_DMA_SUB;
 
 // Paging buffer records (written by EpiWddmBuildPagingBuffer, run by EpiWddmRunPaging). Bytes includes the
@@ -88,6 +91,7 @@ typedef struct _EPI_WDDM_CONTEXT
     ULONGLONG        RootOffset;
     UINT             RootEntries;
     ULONGLONG        RootGeneration;
+    EPI_RENDER_STATE Render;
 } EPI_WDDM_CONTEXT;
 
 typedef struct _EPI_PROCESS
@@ -209,53 +213,7 @@ struct _EPI_WDDM
     DECLSPEC_ALIGN(PAGE_SIZE) UCHAR ZeroPage[PAGE_SIZE];
 };
 
-// One serialized WDDM worker submits; the GPU owner polls in its P-1/P-2 loop.
-// Holding the worker keeps paging updates/fences behind this job until GPU detach.
-static KSPIN_LOCK g_W2Lock=0;
-static BOOLEAN g_W2Open=FALSE, g_W2Taken=FALSE;
-struct EPI_W2_REQUEST { EPI_W2B_JOB Job; KEVENT Done; };
-static EPI_W2_REQUEST* g_W2Request=NULL;
-VOID EpiW2bOpen()
-{
-    KIRQL irql; KeAcquireSpinLock(&g_W2Lock,&irql);
-    g_W2Open=TRUE; KeReleaseSpinLock(&g_W2Lock,irql);
-}
-BOOLEAN EpiW2bTake(EPI_W2B_JOB* Job)
-{
-    KIRQL irql; KeAcquireSpinLock(&g_W2Lock,&irql);
-    const BOOLEAN take=g_W2Open && g_W2Request!=NULL && !g_W2Taken;
-    if (take) { *Job=g_W2Request->Job; g_W2Taken=TRUE; }
-    KeReleaseSpinLock(&g_W2Lock,irql); return take;
-}
-VOID EpiW2bComplete(const EPI_W2B_JOB* Job)
-{
-    KIRQL irql; KeAcquireSpinLock(&g_W2Lock,&irql);
-    if (g_W2Request!=NULL && g_W2Taken)
-    {
-        g_W2Request->Job=*Job;
-        KeSetEvent(&g_W2Request->Done,0,FALSE);
-        g_W2Request=NULL; g_W2Taken=FALSE;
-    }
-    KeReleaseSpinLock(&g_W2Lock,irql);
-}
-VOID EpiW2bStopAccepting()
-{
-    KIRQL irql; KeAcquireSpinLock(&g_W2Lock,&irql);
-    g_W2Open=FALSE; // Complete/Close still own the current request until detach.
-    KeReleaseSpinLock(&g_W2Lock,irql);
-}
-VOID EpiW2bClose()
-{
-    KIRQL irql; KeAcquireSpinLock(&g_W2Lock,&irql);
-    g_W2Open=FALSE;
-    if (g_W2Request!=NULL)
-    {
-        g_W2Request->Job.Status=STATUS_DEVICE_NOT_READY;
-        KeSetEvent(&g_W2Request->Done,0,FALSE);
-        g_W2Request=NULL; g_W2Taken=FALSE;
-    }
-    KeReleaseSpinLock(&g_W2Lock,irql);
-}
+#include "epi_w2b_worker.inc"
 
 // ---- Section 9.21.97 W-3b-0: ISR dispatch records and EpiWddmSyncIsr ----
 
@@ -398,11 +356,15 @@ static __forceinline BOOLEAN EpiIs32bpp(D3DDDIFORMAT f)
 
 // DRIVERCAPS.WDDMVersion (sections 9.21.81 to 9.21.86). With 2.4 or later, dxgkrnl ends StartDevice with
 // STATUS_NOT_SUPPORTED after the monitor arrives, before GPU virtualization, with no DDI called and no triage reason
-// (v96 to v101). 2.3 with the 2.6 DDI table starts and publishes the adapter, so profiles 1 and 2 report 2.3 for now.
+// (v96 to v101). 2.3 with the 2.6 DDI table starts and publishes the adapter, but from 2.3 on dxgkrnl takes
+// DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3 for granted: ADAPTER_DISPLAY::ForcePlanesOff (a primary destroyed
+// while it is still on the plane) calls it without a NULL test, which was the bugcheck 0x3B of 2026-12-26 when DWM
+// restarted. Registering that DDI is not a small fix: with 2.2 or later it moves every flip to it and flip completion
+// to PresentIds in CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2. So profiles 1 and 2 report 2.2, where dxgkrnl never calls it.
 static DXGK_WDDMVERSION EpiWddmVersionFor(ULONG Profile)
 {
     if (g_EpiWddmVersionOverride != 0) { return (DXGK_WDDMVERSION)g_EpiWddmVersionOverride; }
-    return (Profile == EPI_WDDM_PROFILE_V13) ? DXGKDDI_WDDMv1_3 : DXGKDDI_WDDMv2_3;
+    return (Profile == EPI_WDDM_PROFILE_V13) ? DXGKDDI_WDDMv1_3 : DXGKDDI_WDDMv2_2;
 }
 
 // DDI interface version given to DxgkInitialize (section 9.21.75). v86/v87 gave the build's latest (WDDM 3.2)
@@ -467,10 +429,13 @@ DXGKDDI_SUBMITCOMMANDVIRTUAL           EpiWddmSubmitCommandVirtual;
 
 // ---- worker ----
 
+#include "wddm/fence_report.inc"
+
 static BOOLEAN EpiWddmNotifySync(_In_opt_ PVOID Context)   // DIRQL, synchronized with the ISR
 {
     EPI_WDDM* W = static_cast<EPI_WDDM*>(Context);
     if (W->ResetState) { return FALSE; }
+    EpiFenceFinalize(W);
     W->Dxgk->DxgkCbNotifyInterrupt(W->Dxgk->DeviceHandle, &W->Notify);
     return W->Dxgk->DxgkCbQueueDpc(W->Dxgk->DeviceHandle);
 }

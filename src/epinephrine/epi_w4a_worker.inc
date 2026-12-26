@@ -29,6 +29,15 @@ BOOLEAN EpiW4aTake(EPI_W4A_JOB* Job)
     return take;
 }
 
+BOOLEAN EpiW4aWaiting(VOID)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&g_W4aLock, &irql);
+    const BOOLEAN waiting = g_W4aVidMemSize != 0 && g_W4aRequest != NULL && !g_W4aTaken;
+    KeReleaseSpinLock(&g_W4aLock, irql);
+    return waiting;
+}
+
 VOID EpiW4aComplete(const EPI_W4A_JOB* Job)
 {
     KIRQL irql;

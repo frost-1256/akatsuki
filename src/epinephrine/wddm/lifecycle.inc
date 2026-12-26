@@ -62,7 +62,7 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW,
     W->T.Version = 19;
     W->W4a.Version = 1;
     W->W4a.Bytes = sizeof(W->W4a);
-    W->W5.Version = 1;
+    W->W5.Version = 2;
     W->W5.Bytes = sizeof(W->W5);
     W->T.Mode = g_EpiWddmMode;
     W->Profile = g_EpiWddmProfile;

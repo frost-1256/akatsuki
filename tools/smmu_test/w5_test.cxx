@@ -61,6 +61,7 @@ typedef struct { BOOLEAN Signaled; } KEVENT;
 
 static inline LONG InterlockedIncrement(volatile LONG* p) { return ++(*p); }
 static inline LONG InterlockedExchange(volatile LONG* p, LONG v) { LONG old = *p; *p = v; return old; }
+static ULONGLONG KeQueryInterruptTimePrecise(ULONGLONG* Qpc);
 static inline VOID KeAcquireSpinLock(KSPIN_LOCK*, KIRQL* irql) { *irql = 0; }
 static inline VOID KeReleaseSpinLock(KSPIN_LOCK*, KIRQL) {}
 static inline VOID KeInitializeEvent(KEVENT* e, int, BOOLEAN s) { e->Signaled = s; }
@@ -114,6 +115,8 @@ static NTSTATUS KeWaitForSingleObject(KEVENT* e, int, int, BOOLEAN, LARGE_INTEGE
 }
 
 #include "../../src/epinephrine/epi_w5_worker.inc"
+#include "../../src/epinephrine/epi_w2b.hxx"
+#include "../../src/epinephrine/epi_w2b_worker.inc"
 
 // ---- Owner mock state (tests PM4 construction + GmuW5Run + GmuW5Detached) ----
 static const ULONG GmuW3FenceIova = 0x70300000UL;
@@ -203,6 +206,7 @@ static VOID GmuW3cFlush(GMU_W3C_WORK* W)
 
 static ULONGLONG GmuW3Now(VOID) { g_MockNow += 100ULL; return g_MockNow; }
 static ULONGLONG KeQueryInterruptTime(VOID) { return g_MockNow; }
+static ULONGLONG KeQueryInterruptTimePrecise(ULONGLONG* Qpc) { *Qpc = g_MockNow; return g_MockNow; }
 static ULONG GmuA1Us(ULONGLONG ticks) { return static_cast<ULONG>(ticks / 10ULL); }
 static ULONG GmuW3PipeTail(GMU_P2_CTX* X) { return X->W->W2Extra % 4096; }
 static ULONG READ_REGISTER_ULONG(volatile ULONG* p) { return *p; }
@@ -299,11 +303,15 @@ static void ResetOwnerMock(GMU_TEST* S, GMU_P1_TRACE* G, GMU_H1_WORK* H, GMU_P2_
 }
 
 static GMU_P2_CTX* g_WakeCtx = NULL;
+static ULONG g_OwnerDelayUs = 0;
 static VOID OwnerWakeExecute(VOID)
 {
     EPI_W5_JOB job = {};
+    CHECK(EpiW5Waiting(), "published job is visible to the owner before Take");
+    g_MockNow += g_OwnerDelayUs * 10ULL;
     if (EpiW5Take(&job))
     {
+        CHECK(!EpiW5Waiting(), "taken job no longer waits");
         g_WakeCtx->S->W5.Pending = TRUE;
         NTSTATUS st = GmuW5Run(g_WakeCtx, &job);
         job.Status = st;
@@ -313,8 +321,65 @@ static VOID OwnerWakeExecute(VOID)
     }
 }
 
+// The owner thread after a W-2b wake: it finds the request, runs it and completes it.
+static ULONG g_W2bWakes = 0, g_W2bTaken = 0;
+static VOID OwnerWakeW2b(VOID)
+{
+    ++g_W2bWakes;
+    EPI_W2B_JOB job = {};
+    if (!EpiW2bWaiting() || !EpiW2bTake(&job)) { return; }
+    ++g_W2bTaken;
+    CHECK(!EpiW2bWaiting() && !EpiW2bTake(&job), "a request is taken once");
+    job.Status = STATUS_SUCCESS;
+    EpiW2bComplete(&job);
+}
+
+static VOID W2bPublishTests(VOID)
+{
+    // Publishing wakes the owner when the request is already visible. Without the wake an idle owner found it only
+    // after its idle wait (100 ms), and all fences behind the paging job waited with it.
+    g_OnWake = OwnerWakeW2b;
+    EpiW2bOpen();
+    EPI_W2_REQUEST request = {};
+    request.Job.RootPa = 0x22334000ULL;
+    request.Job.Status = STATUS_PENDING;
+    CHECK(EpiW2bPublish(&request) == TRUE, "W-2b request queued");
+    CHECK(g_W2bWakes == 1 && g_W2bTaken == 1, "the owner is woken and finds the request");
+    CHECK(request.Done.Signaled && request.Job.Status == STATUS_SUCCESS, "the worker's wait ends");
+
+    // One request at a time; a rejected one does not wake the owner.
+    g_OnWake = NULL;
+    EPI_W2_REQUEST first = {}, second = {};
+    CHECK(EpiW2bPublish(&first) == TRUE, "owner busy: request stays queued");
+    g_OnWake = OwnerWakeW2b;
+    CHECK(EpiW2bPublish(&second) == FALSE && g_W2bWakes == 1, "mailbox in use: rejected without a wake");
+    CHECK(EpiW2bWaiting(), "the first request is still there");
+    EpiW2bClose();
+    CHECK(first.Done.Signaled && first.Job.Status == STATUS_DEVICE_NOT_READY, "close ends the wait");
+    CHECK(!second.Done.Signaled, "the rejected request was never touched");
+    CHECK(EpiW2bPublish(&second) == FALSE && g_W2bWakes == 1, "closed: rejected without a wake");
+    g_OnWake = NULL;
+}
+
 int main(void)
 {
+    W2bPublishTests();
+    // 0. Before the first open: not executed, counted apart from Skipped.
+    {
+        EPI_WDDM W = {};
+        EPI_DMA_SUB sub = {};
+        sub.DmaVa = 0x1000ULL; sub.End = 16; sub.Kind = EPI_DMA_RENDER;
+        CHECK(!EpiW5Waiting() && EpiW5Execute(&W, &sub) == STATUS_DEVICE_NOT_READY, "closed mailbox is not ready");
+        CHECK(W.W5.NotOpen == 1 && W.W5.Skipped == 0 && W.W5.Jobs == 0, "submit before the first open is counted");
+        EPI_RENDER_STATE state = {};
+        EpiRenderDropped(&W, &state, STATUS_DEVICE_NOT_READY);
+        EpiRenderDropped(&W, &state, STATUS_ACCESS_VIOLATION);
+        CHECK(state.Dropped == 2 && state.LastStatus == STATUS_ACCESS_VIOLATION &&
+              W.W5.LastDrop == static_cast<ULONG>(STATUS_ACCESS_VIOLATION), "context keeps the drop count and last status");
+        EpiRenderDropped(&W, NULL, STATUS_IO_TIMEOUT);
+        CHECK(state.Dropped == 2 && W.W5.LastDrop == static_cast<ULONG>(STATUS_IO_TIMEOUT), "drop without a context");
+    }
+
     // 1. Happy path: worker -> mailbox -> owner PM4 emission -> boot root restore -> worker success.
     {
         GMU_TEST S; GMU_P1_TRACE G; GMU_H1_WORK H; GMU_P2_CTX X = {};
@@ -324,7 +389,7 @@ int main(void)
         EpiW5Open();
 
         EPI_WDDM W = {};
-        W.W5.Version = 1; W.W5.Bytes = sizeof(W.W5);
+        W.W5.Version = 2; W.W5.Bytes = sizeof(W.W5);
         EPI_DMA_SUB sub = {};
         sub.DmaVa = 0x0000000100000F00ULL; // spans 2 pages (0xF00..0x1100)
         sub.End = 512;                     // 128 dwords
@@ -339,7 +404,7 @@ int main(void)
         g_CacheCleanCalls = 0;
         g_UnmapCalls = 0;
 
-        CHECK(EpiW5Execute(&W, &sub) == TRUE, "happy path execute succeeds");
+        CHECK(EpiW5Execute(&W, &sub) == STATUS_SUCCESS, "happy path execute succeeds");
         CHECK(g_CacheCleanCalls == 2 && g_CacheCleanBytes == 512 && g_UnmapCalls == 2, "2-page IB cache cleaned & unmapped");
         CHECK(W.W5.Jobs == 1 && W.W5.Good == 1 && W.W5.Failed == 0 && W.W5.Disabled == 0, "worker trace counts");
         CHECK(S.W5.Trace.Jobs == 1 && S.W5.Trace.Good == 1 && S.W5.Trace.Stage == 3 && S.W5.Trace.TotalDwords == 128, "owner trace counts");
@@ -371,6 +436,23 @@ int main(void)
               g_CapturedPkts[1][1] == static_cast<ULONG>(g_MockBootRoot) &&
               g_CapturedPkts[1][2] == static_cast<ULONG>(g_MockBootRoot >> 32),
               "packet 2 restores boot TTBR0");
+
+        // Latency histogram: one fast job above, then one that the owner takes after 60 ms and one after 1 s.
+        CHECK(W.W5.Latency[0] == 1 && W.W5.LatencyOver50Ms == 0, "fast job in the first bucket");
+        g_CapturedPktCount = 0; g_OwnerDelayUs = 60000;
+        CHECK(EpiW5Execute(&W, &sub) == STATUS_SUCCESS, "slow job succeeds");
+        g_CapturedPktCount = 0; g_OwnerDelayUs = 1000000;
+        CHECK(EpiW5Execute(&W, &sub) == STATUS_SUCCESS, "very slow job succeeds");
+        g_OwnerDelayUs = 0;
+        ULONG total = 0, at60 = 0;
+        while (EpiW5LatencyEdgeUs[at60] <= 60000) { ++at60; }
+        for (ULONG i = 0; i < EPI_W5_LATENCY_BUCKETS; ++i) { total += W.W5.Latency[i]; }
+        CHECK(total == 3 && W.W5.Latency[at60] == 1 && W.W5.Latency[EPI_W5_LATENCY_BUCKETS - 1] == 1, "latency buckets");
+        CHECK(W.W5.LatencyOver50Ms == 2 && W.W5.LatencyMaxUs >= 1000000, "latency maximum and slow count");
+        for (ULONG i = 1; i < EPI_W5_LATENCY_BUCKETS - 1; ++i)
+        {
+            CHECK(EpiW5LatencyEdgeUs[i] > EpiW5LatencyEdgeUs[i - 1], "latency edges ascend");
+        }
         EpiW5Close();
     }
 
@@ -387,16 +469,16 @@ int main(void)
 
         // Unaligned VA -> Skipped
         sub.DmaVa = 0x1002ULL; sub.End = 16;
-        CHECK(EpiW5Execute(&W, &sub) == FALSE && W.W5.Skipped == 1, "unaligned VA skipped");
+        CHECK(EpiW5Execute(&W, &sub) == STATUS_INVALID_PARAMETER && W.W5.Skipped == 1, "unaligned VA skipped");
 
         // Oversized IB -> Skipped
         sub.DmaVa = 0x1000ULL; sub.End = EPI_W5_MAX_IB_BYTES + 4;
-        CHECK(EpiW5Execute(&W, &sub) == FALSE && W.W5.Skipped == 2, "oversized IB skipped");
+        CHECK(EpiW5Execute(&W, &sub) == STATUS_INVALID_PARAMETER && W.W5.Skipped == 2, "oversized IB skipped");
 
         // Unmapped IB page -> MapFail
         sub.DmaVa = 0x2000ULL; sub.End = 64;
         g_MapShouldFail = TRUE; g_MapFailVa = 0x2000ULL;
-        CHECK(EpiW5Execute(&W, &sub) == FALSE && W.W5.MapFail == 1 && W.W5.Disabled == 0, "unmapped IB counted as MapFail without disabling");
+        CHECK(EpiW5Execute(&W, &sub) == STATUS_ACCESS_VIOLATION && W.W5.MapFail == 1 && W.W5.Disabled == 0, "unmapped IB counted as MapFail without disabling");
         g_MapShouldFail = FALSE;
         EpiW5Close();
     }
@@ -414,12 +496,12 @@ int main(void)
         EPI_DMA_SUB sub = {};
         sub.DmaVa = 0x4000ULL; sub.End = 16; sub.Kind = EPI_DMA_RENDER; sub.RootOffset = 0x22334000ULL;
 
-        CHECK(EpiW5Execute(&W, &sub) == FALSE, "protected mode violation returns FALSE");
+        CHECK(EpiW5Execute(&W, &sub) == STATUS_ACCESS_VIOLATION, "protected mode violation returns its status");
         CHECK(S.W5.Trace.LastStatus == STATUS_ACCESS_VIOLATION && S.W5.Trace.LastCpProtect == 0x800UL, "access violation & CpProtect recorded");
         CHECK(W.W5.Failed == 1 && W.W5.Disabled == 1, "worker disabled after protection violation");
         // Subsequent valid submit is skipped while disabled.
         g_MockCpProtectOnWptr = 0;
-        CHECK(EpiW5Execute(&W, &sub) == FALSE && W.W5.Skipped == 1, "subsequent submit skipped after disable");
+        CHECK(EpiW5Execute(&W, &sub) == STATUS_DEVICE_NOT_READY && W.W5.Skipped == 1, "subsequent submit skipped after disable");
         EpiW5Close();
     }
 

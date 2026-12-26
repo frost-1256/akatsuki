@@ -413,6 +413,11 @@ struct W3PipePacket { ULONG Target,Seq; };
 static std::vector<W3PipePacket> w3PipePackets;
 static ULONG w3PipePosted=0,w3PipeAutoEvery=0,w3PipePartial=0;
 static void W3PipeComplete(ULONG through);
+// Delayed CP: a packet completes w3PipeDelayUs after its WPTR write, then RBBM_STATUS stays busy for w3PipeBusyUs.
+static bool w3PipeTimed=false;
+static ULONG w3PipeDelayUs=0,w3PipeBusyUs=0;
+static ULONGLONG w3PipeDue=0,w3PipeIdleAt=0;
+static void W3PipeTick();
 static void (*w3IrqNotify)(ULONG)=nullptr;
 static bool w3Active=false,w3Hang=false,w3WrongFence=false;
 static volatile ULONG* w3Fence=nullptr;
@@ -584,6 +589,13 @@ static void W3PipeComplete(ULONG through) {
     }
     if(seen && w3IrqNotify) w3IrqNotify(seen);
 }
+static void W3PipeTick() {
+    if(w3PipeDue && testInterruptTime>=w3PipeDue) {
+        const ULONGLONG at=w3PipeDue; w3PipeDue=0; W3PipeComplete(0xFFFFFFFF);
+        if(w3PipeBusyUs) {*GmuCfgReg(0x210)=3; w3PipeIdleAt=at+static_cast<ULONGLONG>(w3PipeBusyUs)*10;}
+    }
+    if(w3PipeIdleAt && testInterruptTime>=w3PipeIdleAt) {w3PipeIdleAt=0; *GmuCfgReg(0x210)=1;}
+}
 static ULONG& W3cMemory(ULONGLONG va) {
     assert(!(va&3) && va>=w3cMemoryBase && va-w3cMemoryBase<w3cMemory.size()*4);
     return w3cMemory[static_cast<size_t>((va-w3cMemoryBase)/4)];
@@ -663,6 +675,7 @@ inline ULONG GmuMmioRead(volatile ULONG* p) {
     if(t1Pending && testInterruptTime>=t1Due) T1PeerComplete();
     if(h1Active) H1Drain();
     if(b1Active) B1Drain();
+    if(w3PipeTimed) W3PipeTick();
     if(q1Pending && testInterruptTime>=q1Due) Q1PeerComplete(q1PendingFrame);
     if(m1Pending && testInterruptTime>=m1Due) M1PeerComplete();
     if(w1Pending && testInterruptTime>=w1Due) W1PeerComplete(w1PendingPub,w1PendingTarget,w1PendingLast);
@@ -698,6 +711,7 @@ inline void GmuMmioWrite(volatile ULONG* p,ULONG v) {
             w3Fence[1]=seq; *GmuCfgReg(0x806)=v; *g2Shadow=v; return;
         }
         w3PipePackets.push_back({v,seq}); ++w3PipePosted;
+        if(w3PipeTimed) {w3PipeDue=testInterruptTime+static_cast<ULONGLONG>(w3PipeDelayUs)*10; return;}
         if(w3PipeAutoEvery && w3PipePosted%w3PipeAutoEvery==0) W3PipeComplete(w3PipePartial ? w3PipePartial : seq);
         return;
     }

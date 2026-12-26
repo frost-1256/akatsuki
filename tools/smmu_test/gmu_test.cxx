@@ -20,12 +20,23 @@ NTSTATUS EpiGpuIrqWaitDelivery(EPI_GPU_IRQ_TRACE* t,ULONG) {
     ++irqWaits; if (!w3b1Events) return STATUS_IO_TIMEOUT;
     t->TrialDone=1; return STATUS_SUCCESS;
 }
+// Serial ring user under test (1: W-5a, 2: W-3c, 3: W-4a). It is published once, when the first W-3b-2 fence packet is on
+// the ring. Take records the time and hands out no job, so only the owner's scheduling is tested.
+static ULONG raceUser=0,raceTakes=0;
+static ULONGLONG raceAt=0,raceTakenAt=0;
+static bool RaceWaiting(ULONG user) { return raceUser==user && raceAt && !raceTakenAt; }
+static bool RaceTake(ULONG user) {
+    if(!RaceWaiting(user)) return false;
+    raceTakenAt=testInterruptTime; ++raceTakes; return true;
+}
 static ULONG w3cOpenOps=0,w3cOpens=0,w3cCompletes=0,w3cCloses=0;
 static ULONG w3cRepeatUntil=0;
 static bool w3cQueued=false,w3cTaken=false;
 static EPI_W3C_JOB w3cRequest={};
 VOID EpiW3cOpen(ULONG ops); // defined after W-3 mailbox state below
+BOOLEAN EpiW3cWaiting() { return RaceWaiting(2) || (w3cOpenOps && w3cQueued && !w3cTaken); }
 BOOLEAN EpiW3cTake(EPI_W3C_JOB* j) {
+    if(RaceTake(2)) return false;
     if(!w3cOpenOps || !w3cQueued || w3cTaken) return false;
     *j=w3cRequest; w3cTaken=true; w3cPeer=true; return true;
 }
@@ -63,7 +74,9 @@ static ULONG w4aOpenSize=0,w4aOpens=0,w4aCompletes=0,w4aCloses=0;
 static bool w4aStopped=false,w4aQueued=false,w4aTaken=false;
 static EPI_W4A_JOB w4aRequest={};
 VOID EpiW4aOpen(ULONG sz) { w4aStopped=false; assert(w3Open); w4aOpenSize=sz; ++w4aOpens; }
+BOOLEAN EpiW4aWaiting() { return RaceWaiting(3) || (w4aOpenSize && w4aQueued && !w4aTaken); }
 BOOLEAN EpiW4aTake(EPI_W4A_JOB* j) {
+    if(RaceTake(3)) return false;
     if (!w4aOpenSize || !w4aQueued || w4aTaken) return false;
     *j=w4aRequest; w4aTaken=true; return true;
 }
@@ -77,7 +90,9 @@ static bool w5Open=false,w5Stopped=false,w5Queued=false,w5Taken=false;
 static ULONG w5Opens=0,w5Completes=0,w5Closes=0;
 static EPI_W5_JOB w5Request={};
 VOID EpiW5Open() { w5Stopped=false; assert(w3Open); w5Open=true; ++w5Opens; }
+BOOLEAN EpiW5Waiting() { return RaceWaiting(1) || (w5Open && w5Queued && !w5Taken); }
 BOOLEAN EpiW5Take(EPI_W5_JOB* j) {
+    if(RaceTake(1)) return false;
     if (!w5Open || !w5Queued || w5Taken) return false;
     *j=w5Request; w5Taken=true; return true;
 }
@@ -158,6 +173,7 @@ VOID EpiP2Stats(EPI_P2_STATS* Stats)
 ULONG EpiGpuSessionWaitRequest(ULONG Milliseconds)
 {
     assert(p2IsOpen); // the real wait uses the request event, which only exists while the mailbox is open
+    if(raceUser && !raceAt && w3PipePosted) { raceAt=testInterruptTime; EpiGpuSessionWake(); }
     if(w3PipePeer && w3Open) {
         ULONG busy=0;
         for(auto r:w3PipeMailbox) if(!r->Done || !r->Taken) ++busy;
@@ -208,6 +224,7 @@ NTSTATUS EpiSmmuVerifyWddmBoot(EPI_SMMU*) { return (w2VerifyFail || (w3cPeer && 
 static bool w2MailboxOpen=false;
 static ULONG w2MailboxOpens=0;
 VOID EpiW2bOpen() { assert(p2IsOpen); w2MailboxOpen=true; ++w2MailboxOpens; }
+BOOLEAN EpiW2bWaiting() { return FALSE; }
 BOOLEAN EpiW2bTake(EPI_W2B_JOB*) { return FALSE; }
 VOID EpiW2bComplete(const EPI_W2B_JOB*) {}
 VOID EpiW2bStopAccepting() { w2MailboxOpen=false; }
@@ -3424,7 +3441,45 @@ int main(int argc,char** argv) {
                 for(ULONG i=0;i<count;++i) if(jobs[i].Taken) assert(jobs[i].Done);
                 endPipe(); w3Script.clear(); w3Mailbox=nullptr;
             }
-            std::puts("W-3b-2 owner tests passed: pipeline, oldest deadline, partial/cumulative fences, wrap/space, drain, failure, stop, legacy coexistence");
+            // v175 regression: a serial request that is published while a fence packet is still on the ring uses up its
+            // wake at once. The owner must serve it when the ring drains and not at the next timer wake (10 ms with ring
+            // words outstanding, 100 ms when only RBBM_STATUS was still busy: the 110 ms stall of v174).
+            for(ULONG user=1;user<=3;++user) for(ULONG mode=0;mode<4;++mode) {
+                probe.W3=nullptr; w3Active=false; cpSmmu.wddm=false; testFaultFsr=2;
+                prepP2(true); attachW3(); probe.W3=&z3; probe.W3b0=probe.W3b1=probe.W3b2=true;
+                probe.Pipe={}; probe.W3Irq={}; probe.Irq={}; cpSmmu.wddm=true; testFaultFsr=0;
+                w3PipePeer=w3b1Events=true; w3PipePackets.clear(); w3PipeMailbox.clear();
+                w3PipeAutoEvery=w3PipePartial=w3PipePosted=w3PipeFailSeq=w3PipeCloseDrained=0;
+                w3IrqNotify=ModelW3PipeIrq; w3Open=w3WakePending=false; w3Completed=0;
+                w3Mailbox=nullptr; w3Script.clear(); irqDisarms=0; p1StopAfter=40;
+                probe.W5.Enabled=(user==1); probe.W3c.Ops=(user==2 ? 3UL : 0UL); probe.W4a.Enabled=(user==3);
+                w3PipeTimed=true; w3PipeDue=w3PipeIdleAt=0;
+                // 0: packet still running. 1: fence and ring done, only the busy bit left. 2: longer than one bounded
+                // drain. 3: never idle.
+                w3PipeDelayUs=(mode==0 ? 60UL : 0UL);
+                w3PipeBusyUs=(mode==0 ? 0UL : (mode==1 ? 40UL : (mode==2 ? 6000UL : 10000000UL)));
+                raceUser=user; raceAt=raceTakenAt=0; raceTakes=0;
+                W3ReqRec fenceReq={}; fenceReq.AtWait=1; fenceReq.Job=fenceJob(1); w3Script.push_back(&fenceReq);
+                const NTSTATUS result=runP2();
+                assert(raceAt && fenceReq.Taken && w3PipePosted==1);
+                if(mode==3) {
+                    assert(result==STATUS_IO_TIMEOUT && p1Cause==4 && !raceTakes && probe.Pipe.T.DrainTimeouts==1);
+                    assert(testInterruptTime-raceAt<1100000 && probe.Pipe.T.SerialRetries>=1);
+                } else {
+                    const ULONGLONG latency=raceTakenAt-raceAt;
+                    assert(result==0 && raceTakes==1 && fenceReq.Done && z3.Good==1);
+                    assert(latency<(mode==2 ? 80000ULL : 1000ULL)); // 8 ms (6 ms busy) or 100 us
+                    assert(mode==2 ? probe.Pipe.T.SerialRetries>=1 : (probe.Pipe.T.SerialRetries==0 && probe.Pipe.T.SerialDrains==1));
+                    assert(probe.Pipe.T.SerialDrainMaxUs>=(mode==0 ? 50UL : 30UL) && probe.Pipe.T.SerialDrainMaxUs<=4100);
+                    assert(!probe.Pipe.T.Watchdogs && !probe.Pipe.T.DrainTimeouts);
+                }
+                finalP2(NT_SUCCESS(result) ? EPI_GMU_OK : EPI_GMU_E_CP,false);
+                EpiW3Close(); endPipe(); w3Script.clear(); w3Mailbox=nullptr;
+                w3PipeTimed=false; w3PipeDelayUs=w3PipeBusyUs=0; w3PipeDue=w3PipeIdleAt=0; raceUser=0;
+                probe.W5.Enabled=false; probe.W3c.Ops=0; probe.W4a.Enabled=false;
+                w5Open=false; w3cOpenOps=0; w4aOpenSize=0;
+            }
+            std::puts("W-3b-2 owner tests passed: pipeline, oldest deadline, partial/cumulative fences, wrap/space, drain, failure, stop, legacy coexistence, serial user wake race");
             // W-3c: real PM4 encoder + independent r2d memory/ordering peer.
             const auto resetBlitPeer=[&]() {
                 w3cPeer=w3cDetached=w3cDirty=w3cCpError=false; w3cIdle=true;

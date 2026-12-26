@@ -141,7 +141,9 @@ static VOID EpiReportVsync(_In_ EPI_VSYNC* v)   // at DIRQL (ISR or synchronize 
     DXGKARGCB_NOTIFY_INTERRUPT_DATA n = {};
     if (g_EpiWddmMode != 0)
     {
-        // Full driver: the flip whose primary is at CrtcAddress is on the screen (epi_wddm.cxx CPU scanout).
+        // Full driver: the flip whose primary is at CrtcAddress is on the screen (W-4b flip or CPU scanout).
+        EPI_W4B_STATE* const flip = static_cast<EPI_W4B_STATE*>(ReadPointerAcquire(&v->Flip));
+        if (flip != NULL) { EpiW4bVsync(flip, &v->CrtcAddress); }
         n.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
         n.CrtcVsync.VidPnTargetId = v->TargetId;
         n.CrtcVsync.PhysicalAddress.QuadPart = InterlockedCompareExchange64(&v->CrtcAddress, 0, 0);

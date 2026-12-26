@@ -156,8 +156,10 @@ struct GMU_W3_PIPE_SLOT { EPI_W3_JOB Job; ULONGLONG Begin; };
 struct GMU_W3_PIPE_TRACE {
     ULONG Version,Bytes,MaxInFlight,InFlight,Watchdogs,LastSeq,FenceSeen;
     ULONG RingHead,RingTail,RingUsed,MaxRingUsed,RingWaits,DrainTimeouts;
+    // Version 2: a serial ring user (W-3c, W-4a, W-5a, W-2b, P-2) had to wait for the pipeline
+    ULONG SerialDrains,SerialDrainMaxUs,SerialRetries; // Retries: still busy after GmuW3DrainLimit
 };
-static_assert(sizeof(GMU_W3_PIPE_TRACE)==52,"W-3b-2 owner trace ABI v1");
+static_assert(sizeof(GMU_W3_PIPE_TRACE)==64,"W-3b-2 owner trace ABI v2");
 struct GMU_W3_PIPE {
     GMU_W3_PIPE_TRACE T;
     GMU_W3_PIPE_SLOT Slots[8];
@@ -474,7 +476,7 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
     s->W5.Enabled=W5Ib;
     s->W5.Trace.Version=1; s->W5.Trace.Bytes=sizeof(s->W5.Trace);
     s->W5.Trace.LastStatus=STATUS_NOT_FOUND;
-    s->W3b2=W3b2; s->Pipe.T.Version=1; s->Pipe.T.Bytes=sizeof(s->Pipe.T);
+    s->W3b2=W3b2; s->Pipe.T.Version=2; s->Pipe.T.Bytes=sizeof(s->Pipe.T);
     s->W3b1=W3b1; s->W3Irq.Version=1; s->W3Irq.Bytes=sizeof(s->W3Irq);
     s->W3b0=W3b0; s->Irq.Version=1; s->Irq.Bytes=sizeof(s->Irq);
     s->Irq.ArmStatus=s->Irq.DisarmStatus=s->Irq.TrialStatus=STATUS_NOT_FOUND;

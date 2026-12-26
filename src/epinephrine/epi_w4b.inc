@@ -22,16 +22,94 @@ static ULONG EpiW4bCheckHwPrecond(volatile ULONG* Vig0, volatile ULONG* Ctl0, vo
     return mask;
 }
 
-// Program VIG0 SRC0_ADDR + CTL0_FLUSH(VIG0) and wait until flush clears AND frame count advances by >= MinFrames.
-static BOOLEAN EpiW4bProgramAndWait(EPI_W4B_STATE* S, ULONG TargetPa, ULONG MinFrames, ULONG TimeoutMs, ULONG* OutDelta)
+// Program VIG0 SRC0_ADDR + CTL0_FLUSH(VIG0). Returns the frame counter from before the write.
+static ULONG EpiW4bProgram(EPI_W4B_STATE* S, ULONG TargetPa)
 {
-    if (OutDelta != NULL) { *OutDelta = 0; }
     const ULONG f0 = EpiW4bRd(S->Intf1, EPI_W4B_INTF1_FRAME);
     EpiW4bWr(S->Vig0, EPI_W4B_VIG0_SRC0_ADDR, TargetPa);
     KeMemoryBarrier();
     EpiW4bWr(S->Ctl0, EPI_W4B_CTL0_FLUSH, EPI_W4B_CTL_FLUSH_VIG0);
     KeMemoryBarrier();
     S->Trace.LastPa = TargetPa;
+    return f0;
+}
+
+// Starts a flip without waiting for it: the WDDM worker also feeds the GPU, so it must not sleep until the next frame.
+// The worker holds ScanLock and nothing is pending. The frame counter is read after the flush: a frame that starts
+// later shows the flip. Pending is set last, so that a VSync report in between leaves the flip to the next one.
+static VOID EpiW4bBeginFlip(EPI_W4B_STATE* S, ULONG TargetPa, LONGLONG Address)
+{
+    ULONGLONG qpc = 0;
+    S->PendingAddress = Address;
+    S->PendingAt = KeQueryInterruptTimePrecise(&qpc);
+    EpiW4bProgram(S, TargetPa);
+    S->PendingFrame = EpiW4bRd(S->Intf1, EPI_W4B_INTF1_FRAME);
+    S->CurrentPa = TargetPa;
+    InterlockedExchange(&S->Pending, EPI_W4B_PENDING);
+}
+
+// Completes the pending flip when a frame has started since (epi_w4b.hxx), or in any case with Force (no register
+// access). CrtcAddress is what the VSync reports to dxgkrnl. TRUE: nothing is pending.
+// Called by the VSync report at DIRQL (ByIsr) and by threads that hold ScanLock.
+static BOOLEAN EpiW4bTryComplete(EPI_W4B_STATE* S, volatile LONGLONG* CrtcAddress, BOOLEAN ByIsr, BOOLEAN Force)
+{
+    for (;;)
+    {
+        const LONG old = InterlockedCompareExchange(&S->Pending, EPI_W4B_CLAIMED, EPI_W4B_PENDING);
+        if (old == EPI_W4B_IDLE) { return TRUE; }
+        if (old == EPI_W4B_PENDING) { break; }
+        if (ByIsr) { return FALSE; }   // a thread is looking at it right now
+        YieldProcessor();              // the VSync report, on another processor
+    }
+    if (!Force)
+    {
+        if (EpiW4bRd(S->Intf1, EPI_W4B_INTF1_FRAME) == S->PendingFrame)
+        {
+            if (ByIsr) { S->Trace.IsrSameFrame++; }
+            InterlockedExchange(&S->Pending, EPI_W4B_PENDING);
+            return FALSE;
+        }
+        S->Trace.Good++;
+        if (ByIsr)
+        {
+            ULONGLONG qpc = 0;
+            const ULONG us = static_cast<ULONG>((KeQueryInterruptTimePrecise(&qpc) - S->PendingAt) / 10);
+            S->Trace.SumUs += us;
+            if (us > S->Trace.MaxUs) { S->Trace.MaxUs = us; }
+            S->Trace.IsrGood++;
+        }
+    }
+    InterlockedExchange64(CrtcAddress, S->PendingAddress);
+    InterlockedExchange(&S->Pending, EPI_W4B_IDLE);
+    return TRUE;
+}
+
+// The hardware does not latch the last flip. The counter is read first: the bit is then at least that old.
+static BOOLEAN EpiW4bStuck(const EPI_W4B_STATE* S)
+{
+    if (S->CurrentPa == S->BootFbPa ||
+        EpiW4bRd(S->Intf1, EPI_W4B_INTF1_FRAME) - S->PendingFrame < EPI_W4B_STUCK_FRAMES) { return FALSE; }
+    return (EpiW4bRd(S->Ctl0, EPI_W4B_CTL0_FLUSH) & EPI_W4B_CTL_FLUSH_VIG0) != 0;
+}
+
+// Worker: waits for a flip that is still pending. FALSE: no frame started in time.
+static BOOLEAN EpiW4bFinishFlip(EPI_W4B_STATE* S, volatile LONGLONG* CrtcAddress, ULONG TimeoutMs)
+{
+    for (ULONG ms = 0; !EpiW4bTryComplete(S, CrtcAddress, FALSE, FALSE); ++ms)
+    {
+        if (ms >= TimeoutMs) { return FALSE; }
+        LARGE_INTEGER delay;
+        delay.QuadPart = -10000LL; // 1 ms
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
+    return TRUE;
+}
+
+// Program and wait until flush clears AND frame count advances by >= MinFrames.
+static BOOLEAN EpiW4bProgramAndWait(EPI_W4B_STATE* S, ULONG TargetPa, ULONG MinFrames, ULONG TimeoutMs, ULONG* OutDelta)
+{
+    if (OutDelta != NULL) { *OutDelta = 0; }
+    const ULONG f0 = EpiW4bProgram(S, TargetPa);
 
     BOOLEAN ok = FALSE;
     ULONG delta = 0;
@@ -59,11 +137,23 @@ static BOOLEAN EpiW4bProgramAndWait(EPI_W4B_STATE* S, ULONG TargetPa, ULONG MinF
 
 #ifndef EPI_W4B_HOST_TEST
 
+// DIRQL, from the VSync report (epi_vsync.cxx), before it reads CrtcAddress.
+VOID EpiW4bVsync(_Inout_ EPI_W4B_STATE* S, _Inout_ volatile LONGLONG* CrtcAddress)
+{
+    EpiW4bTryComplete(S, CrtcAddress, TRUE, FALSE);
+}
+
+static BOOLEAN EpiW4bFlushIsr(_In_opt_ PVOID Context)
+{
+    UNREFERENCED_PARAMETER(Context);
+    return TRUE;
+}
+
 static VOID EpiW4bOpen(_Inout_ EPI_WDDM* W, _In_opt_ const EPI_HW_RESOURCES* Res, BOOLEAN Enabled)
 {
     EPI_W4B_STATE* s = &W->W4b;
     RtlZeroMemory(s, sizeof(*s));
-    s->Trace.Version = 1;
+    s->Trace.Version = 2;
     s->Trace.Bytes = sizeof(s->Trace);
     s->Trace.BootFbPa = EPI_W4B_BOOT_FB_PA;
     s->Trace.VidMemPaLow = W->VidMemPa.LowPart;
@@ -120,12 +210,14 @@ static VOID EpiW4bOpen(_Inout_ EPI_WDDM* W, _In_opt_ const EPI_HW_RESOURCES* Res
     s->CurrentPa = EPI_W4B_BOOT_FB_PA;
     s->Active = TRUE;
     s->Trace.State = 1;
+    InterlockedExchangePointer(&W->Vsync->Flip, s);
 }
 
 static BOOLEAN EpiW4bRestoreBootFb(_Inout_ EPI_WDDM* W, _In_opt_ PUCHAR BootFbVa, ULONG MinFrames)
 {
     EPI_W4B_STATE* s = &W->W4b;
     if (!s->Active) { return TRUE; }
+    EpiW4bTryComplete(s, &W->Vsync->CrtcAddress, FALSE, TRUE);   // replaced by the restore
     if (s->CurrentPa == s->BootFbPa)
     {
         s->SafeToFreeVidMem = TRUE;
@@ -144,8 +236,33 @@ static BOOLEAN EpiW4bRestoreBootFb(_Inout_ EPI_WDDM* W, _In_opt_ PUCHAR BootFbVa
     return ok;
 }
 
-// Attempt zero-copy MDP VIG0 flip to VidMem+SrcOffset. Caller holds ScanLock at PASSIVE_LEVEL.
-static BOOLEAN EpiW4bScanout(_Inout_ EPI_WDDM* W, ULONG SrcOffset, ULONG Width, ULONG Height, ULONG Pitch,
+static VOID EpiW4bFlipFailed(_Inout_ EPI_W4B_STATE* S)
+{
+    S->Trace.Timeouts++;
+    S->Disabled = TRUE;
+}
+
+// Worker, every loop (at least once a second): a flip that the hardware never shows, with no other flip behind it.
+// The rescan copies the primary to the boot framebuffer and restores it. VSync off: nobody waits for the flip, and the
+// display may be powered down.
+static VOID EpiW4bService(_Inout_ EPI_WDDM* W)
+{
+    EPI_W4B_STATE* s = &W->W4b;
+    if (!s->Active || s->Disabled || s->CurrentPa == s->BootFbPa || !W->Vsync->Enabled) { return; }
+    ULONGLONG qpc = 0;
+    if (KeQueryInterruptTimePrecise(&qpc) - s->PendingAt < EPI_W4B_TIMEOUT_MS * 10000ULL) { return; }
+    KeWaitForSingleObject(&W->ScanLock, Executive, KernelMode, FALSE, NULL);
+    if (!EpiW4bTryComplete(s, &W->Vsync->CrtcAddress, FALSE, FALSE) || EpiW4bStuck(s))
+    {
+        EpiW4bFlipFailed(s);
+        InterlockedExchange(&W->ScanForce, 1);
+    }
+    KeSetEvent(&W->ScanLock, 0, FALSE);
+}
+
+// Attempt zero-copy MDP VIG0 flip to VidMem+SrcOffset. Caller holds ScanLock at PASSIVE_LEVEL. TRUE: the flip is
+// pending, and its completion sets CrtcAddress to Address.
+static BOOLEAN EpiW4bScanout(_Inout_ EPI_WDDM* W, LONGLONG Address, ULONG Width, ULONG Height, ULONG Pitch,
                              _In_opt_ PUCHAR BootFbVa, ULONG FbWidth, ULONG FbHeight, ULONG FbPitch)
 {
     EPI_W4B_STATE* s = &W->W4b;
@@ -155,10 +272,19 @@ static BOOLEAN EpiW4bScanout(_Inout_ EPI_WDDM* W, ULONG SrcOffset, ULONG Width, 
     {
         return FALSE;
     }
+    const ULONG SrcOffset = static_cast<ULONG>(Address);
     const ULONGLONG pa = static_cast<ULONGLONG>(W->VidMemPa.QuadPart) + SrcOffset;
     if ((pa & 0xFFULL) != 0 || (ULONGLONG)SrcOffset + EPI_W4B_WANT_BYTES > W->VidMemSize ||
         pa + EPI_W4B_WANT_BYTES > 0x100000000ULL)
     {
+        return FALSE;
+    }
+
+    // dxgkrnl sends the next flip after it has seen the previous one complete, so this normally does not wait.
+    if (!EpiW4bFinishFlip(s, &W->Vsync->CrtcAddress, EPI_W4B_TIMEOUT_MS) || EpiW4bStuck(s))
+    {
+        EpiW4bFlipFailed(s);
+        EpiW4bRestoreBootFb(W, BootFbVa, 2);
         return FALSE;
     }
 
@@ -170,25 +296,11 @@ static BOOLEAN EpiW4bScanout(_Inout_ EPI_WDDM* W, ULONG SrcOffset, ULONG Width, 
     KeMemoryBarrier();
 #endif
 
-    LARGE_INTEGER freq;
-    const LONGLONG t0 = KeQueryPerformanceCounter(&freq).QuadPart;
     s->Trace.Flips++;
     s->SafeToFreeVidMem = FALSE;
-    const BOOLEAN ok = EpiW4bProgramAndWait(s, static_cast<ULONG>(pa), 1, 60, NULL);
-    const LONGLONG t1 = KeQueryPerformanceCounter(NULL).QuadPart;
-    const ULONG us = freq.QuadPart ? static_cast<ULONG>((t1 - t0) * 1000000ULL / static_cast<ULONGLONG>(freq.QuadPart)) : 0;
-    s->Trace.SumUs += us;
-    if (us > s->Trace.MaxUs) { s->Trace.MaxUs = us; }
-    if (ok)
-    {
-        s->CurrentOffset = SrcOffset;
-        s->Trace.Good++;
-        return TRUE;
-    }
-    s->Trace.Timeouts++;
-    s->Disabled = TRUE;
-    EpiW4bRestoreBootFb(W, BootFbVa, 2);
-    return FALSE;
+    s->CurrentOffset = SrcOffset;
+    EpiW4bBeginFlip(s, static_cast<ULONG>(pa), Address);
+    return TRUE;
 }
 
 static VOID EpiW4bClose(_Inout_ EPI_WDDM* W)
@@ -205,6 +317,11 @@ static VOID EpiW4bClose(_Inout_ EPI_WDDM* W)
     }
     // Wait >= 2 VSync frames after restoring 0xE1000000 before VidMem can be freed.
     EpiW4bRestoreBootFb(W, fbVa, 2);
+    // VSyncs go on until EpiVsyncStop: no report may use this state or the registers any more. When the call fails the
+    // interrupt object is gone and there are no reports.
+    BOOLEAN ret = FALSE;
+    InterlockedExchangePointer(&W->Vsync->Flip, NULL);
+    W->Dxgk->DxgkCbSynchronizeExecution(W->Dxgk->DeviceHandle, EpiW4bFlushIsr, NULL, 0, &ret);
     if (s->Vig0 != NULL) { MmUnmapIoSpace(const_cast<ULONG*>(s->Vig0), EPI_W4B_VIG0_SIZE); s->Vig0 = NULL; }
     if (s->Ctl0 != NULL) { MmUnmapIoSpace(const_cast<ULONG*>(s->Ctl0), EPI_W4B_CTL0_SIZE); s->Ctl0 = NULL; }
     if (s->Intf1 != NULL) { MmUnmapIoSpace(const_cast<ULONG*>(s->Intf1), EPI_W4B_INTF1_SIZE); s->Intf1 = NULL; }

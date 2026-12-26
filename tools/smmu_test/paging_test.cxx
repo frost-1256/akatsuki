@@ -60,15 +60,37 @@ static void testStore()
     assert(claim(0x100000000ULL,48)==c);
     EpiFinishRange(c,0,48,false);
     assert(!put(1,65528,48) && !put(1,1,48) && !put(1,0,0));
-    for (ULONG i=1;i<=8;++i) { assert(put(i,i*48,48)); }
-    assert(!put(9,0,48));
-    for (ULONG i=1;i<=8;++i) {
+    for (ULONG i=1;i<=EPI_PAGING_SLOTS;++i) { assert(put(i,i*48,48)); }
+    assert(!put(EPI_PAGING_SLOTS+1,0,48));
+    for (ULONG i=1;i<=EPI_PAGING_SLOTS;++i) {
         auto* slot=claim(i*48,48);
         assert(slot && slot->Source==i);
         EpiFinishRange(slot,i*48,i*48+48,false);
     }
-    assert(put(9,65488,48) && claim(65488,48));
-    puts("v141: fence 20, snapshot, retry, retirement, ambiguity, gaps, nonzero VA and saturation passed");
+    assert(put(9,65488,48));
+    auto* tail=claim(65488,48);
+    assert(tail && tail->Source==9);
+    EpiFinishRange(tail,65488,65536,false);
+
+    // Two processes with records at the same VA, in both build orders: every claim by VA is refused, whichever slot is
+    // older and whether or not one of them starts exactly at the VA. Nothing is claimed, and the owner of each slot can
+    // still claim its own records.
+    const auto collide=[&](ULONG_PTR p,ULONG pOff,ULONG_PTR q,ULONG qOff,ULONGLONG va) {
+        assert(put(p,pOff,48,va-pOff) && put(q,qOff,48,va-qOff));
+        for (int retry=0;retry<2;++retry) { assert(!claim(va,48) && matches==2); }
+        auto* second=claim(qOff,48,q);
+        assert(second && second->Source==q && start==qOff && matches==1);
+        // The submit of one process has claimed its slot; the other one is unique again.
+        auto* rest=claim(va,48);
+        assert(rest && rest!=second && rest->Source==p && start==pOff && matches==1);
+        EpiFinishRange(second,qOff,qOff+48,false); EpiFinishRange(rest,pOff,pOff+48,false);
+        assert(!claim(va,48) && matches==0);
+    };
+    collide(101,48,102,0,0x100030ULL);
+    collide(102,0,101,48,0x100030ULL);
+    collide(201,0,202,0,0x200000ULL);
+    collide(202,0,201,0,0x200000ULL);
+    puts("Paging store: fence 20, snapshot, retry, retirement, slot saturation, refused VA collisions passed");
 }
 
 int main()

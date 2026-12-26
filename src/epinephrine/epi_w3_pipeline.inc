@@ -85,6 +85,38 @@ static NTSTATUS GmuW3PipeService(GMU_P2_CTX* X)
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN GmuW3PipeBusy(const GMU_P2_CTX* X)
+{
+    const GMU_W3_PIPE_TRACE* q=&X->S->Pipe.T;
+    return q->InFlight!=0 || q->RingUsed!=0 ||
+        READ_REGISTER_ULONG(X->Cp+0x12A)!=0 || (READ_REGISTER_ULONG(X->Gpu+0x210)&~1UL)!=0;
+}
+
+// W-3c, W-4a, W-5a, W-2b and P-2 build their own packets and need an idle ring. A fence packet drains within
+// microseconds, but nothing wakes the owner when it does: the fence interrupt wakes the WDDM worker. Going back to
+// the event wait here cost such a request one timer period (GmuFencePollMs, or GmuIdleWaitMs when only the busy bit
+// was left), so wait for the pipeline on the CPU, like the packets of these users do. The owner is the only
+// submitter, so the ring cannot refill meanwhile. Bounded; the watchdogs of GmuW3PipeService keep running.
+static const ULONG GmuW3DrainStepUs=10;
+static const ULONGLONG GmuW3DrainLimit=40000; // 4 ms
+static NTSTATUS GmuW3PipeDrain(GMU_P2_CTX* X,BOOLEAN* Busy)
+{
+    GMU_W3_PIPE_TRACE* q=&X->S->Pipe.T;
+    const ULONGLONG begin=GmuW3Now();
+    ULONGLONG spent=0;
+    do
+    {
+        KeStallExecutionProcessor(GmuW3DrainStepUs);
+        const NTSTATUS st=GmuW3PipeService(X); if (!NT_SUCCESS(st)) { return st; }
+        *Busy=GmuW3PipeBusy(X);
+        spent=GmuW3Now()-begin;
+    } while (*Busy && spent<GmuW3DrainLimit);
+    const ULONG us=static_cast<ULONG>(spent/10);
+    ++q->SerialDrains; if (*Busy) { ++q->SerialRetries; }
+    if (us>q->SerialDrainMaxUs) { q->SerialDrainMaxUs=us; }
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS GmuW3PipePost(GMU_P2_CTX* X,const EPI_W3_JOB* J)
 {
     GMU_TEST* s=X->S; GMU_W3_PIPE* p=&s->Pipe; GMU_W3_PIPE_TRACE* q=&p->T;

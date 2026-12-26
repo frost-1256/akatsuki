@@ -38,6 +38,9 @@ typedef LONG NTSTATUS;
 #ifndef STATUS_PENDING
 #define STATUS_PENDING ((NTSTATUS)0x00000103L)
 #endif
+#ifndef STATUS_DEVICE_REMOVED
+#define STATUS_DEVICE_REMOVED ((NTSTATUS)0xC00002B6L)
+#endif
 #pragma warning(push)
 #pragma warning(disable : 4201)
 #include <d3dkmthk.h>
@@ -47,6 +50,24 @@ typedef LONG NTSTATUS;
 #define EPI_UMD_ADAPTER_MAGIC 0x4D555045u /* 'EPUM' */
 #define EPI_ALLOC_MAGIC       0x43415045u /* 'EPAC' */
 #define EPI_ALLOC_CPUVIS      0x10u
+#define EPI_ALLOC_APERTURE    0x40u
+/* Must match src/epinephrine/epi_w5.hxx. The KMD drops larger IB1s but still
+ * signals their fence, so they must never be submitted. It only sees the first
+ * IB1 of a chain, and the CP takes the size of the others from the chain packet,
+ * so all of them have to be checked here.
+ */
+#define EPI_W5_MAX_IB_BYTES   65536u
+
+#define EPI_ESCAPE_MAGIC          0x43534550u /* 'PESC' */
+#define EPI_ESCAPE_CONTEXT_STATUS 1u
+
+/* EPI_ESCAPE in epi_wddm.hxx */
+struct epi_escape {
+   uint32_t magic;
+   uint32_t op;
+   uint32_t dropped;     /* IB1s that did not run although their fence signals */
+   uint32_t last_status; /* NTSTATUS of the last one */
+};
 
 struct epi_adapter_private_info {
    uint32_t magic;
@@ -94,6 +115,7 @@ struct epi_submit_entry {
 
 struct epi_queue_submit {
    struct util_dynarray entries;
+   uint32_t max_ib_bytes; /* including the chained IB1s, which are not in entries */
 };
 
 struct vk_epi_syncobj {
@@ -126,6 +148,44 @@ epi_wait_fence_val(struct epi_device *edev, uint64_t val, uint64_t abs_timeout_n
          return VK_SUCCESS;
       }
       return VK_TIMEOUT;
+   }
+
+   /* Finite deadline: use an async KEVENT so a GPU hang never blocks DWM indefinitely. */
+   if (abs_timeout_ns != UINT64_MAX) {
+      int64_t now = os_time_get_nano();
+      if (now >= (int64_t)abs_timeout_ns) {
+         if (edev->render_fence_cpu && *edev->render_fence_cpu >= val) {
+            epi_memory_barrier();
+            return VK_SUCCESS;
+         }
+         return VK_TIMEOUT;
+      }
+      uint64_t rem_ms = ((uint64_t)((int64_t)abs_timeout_ns - now) + 999999ULL) / 1000000ULL;
+      if (rem_ms > 0xFFFFFFFEULL)
+         rem_ms = 0xFFFFFFFEULL;
+
+      HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+      if (ev != NULL) {
+         D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU w = {};
+         w.hDevice = edev->hDevice;
+         w.ObjectCount = 1;
+         w.ObjectHandleArray = &edev->hRenderFence;
+         w.FenceValueArray = &val;
+         w.hAsyncEvent = ev;
+         NTSTATUS st = D3DKMTWaitForSynchronizationObjectFromCpu(&w);
+         if (!NT_SUCCESS(st)) {
+            CloseHandle(ev);
+            return VK_ERROR_DEVICE_LOST;
+         }
+         DWORD wr = WaitForSingleObject(ev, (DWORD)rem_ms);
+         CloseHandle(ev);
+         epi_memory_barrier();
+         if (wr == WAIT_OBJECT_0 || (edev->render_fence_cpu && *edev->render_fence_cpu >= val))
+            return VK_SUCCESS;
+         if (wr == WAIT_TIMEOUT)
+            return VK_TIMEOUT;
+         return VK_ERROR_DEVICE_LOST;
+      }
    }
 
    D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU w = {};
@@ -453,9 +513,37 @@ epi_device_get_suspend_count(struct tu_device *dev, uint64_t *suspend_count)
    return 0;
 }
 
+/* The KMD completes the fence of an IB1 that it could not run, or that failed on
+ * the GPU, because it cannot recover from a GPU timeout before the next boot. The
+ * runtime calls this after every fence wait, so ask the KMD whether everything
+ * that the context submitted has run.
+ */
 static VkResult
 epi_device_check_status(struct tu_device *dev)
 {
+   struct epi_device *edev = static_cast<struct epi_device *>(dev->epi_dev);
+   if (!edev)
+      return VK_SUCCESS;
+
+   struct epi_escape status = {};
+   status.magic = EPI_ESCAPE_MAGIC;
+   status.op = EPI_ESCAPE_CONTEXT_STATUS;
+
+   D3DKMT_ESCAPE esc = {};
+   esc.hAdapter = edev->hAdapter;
+   esc.hDevice = edev->hDevice;
+   esc.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
+   esc.pPrivateDriverData = &status;
+   esc.PrivateDriverDataSize = sizeof(status);
+   esc.hContext = edev->hContext;
+   NTSTATUS st = D3DKMTEscape(&esc);
+   if (st == STATUS_DEVICE_REMOVED)
+      return vk_device_set_lost(&dev->vk, "the KMD device was removed");
+   if (!NT_SUCCESS(st))
+      return VK_SUCCESS; /* KMD before v20.0.2.175 */
+   if (status.dropped)
+      return vk_device_set_lost(&dev->vk, "the KMD dropped %u IB1s, the last one with 0x%08x",
+                                status.dropped, status.last_status);
    return VK_SUCCESS;
 }
 
@@ -502,7 +590,8 @@ epi_bo_init(struct tu_device *dev, struct vk_object_base *base,
 
    struct epi_alloc_desc desc = {};
    desc.magic = EPI_ALLOC_MAGIC;
-   desc.flags = EPI_ALLOC_CPUVIS;
+   /* Uncached WC Aperture (256 MB) so 128 MB contiguous VidMem stays free for scanout primaries. */
+   desc.flags = EPI_ALLOC_CPUVIS | EPI_ALLOC_APERTURE;
    desc.width = 1024;
    desc.height = (uint32_t)(alloc_size / 4096ull);
    desc.pitch = 4096;
@@ -584,6 +673,38 @@ epi_bo_init(struct tu_device *dev, struct vk_object_base *base,
    return VK_SUCCESS;
 }
 
+VkResult
+tu_epi_bo_init_import_gpuva(struct tu_device *dev,
+                            struct vk_object_base *base,
+                            struct tu_bo **out_bo,
+                            uint64_t gpu_va,
+                            uint64_t size_bytes,
+                            void *cpu_ptr)
+{
+   if (!gpu_va || !size_bytes)
+      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+   struct tu_bo *bo = static_cast<struct tu_bo *>(
+      vk_zalloc(&dev->vk.alloc, sizeof(*bo), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE));
+   if (!bo)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   /* External allocation owned by epiumd_vk's WDDM device in the same process GpuMmu space.
+    * gem_handle=0 ensures epi_bo_finish does not unlock/evict/destroy the caller's handle. */
+   bo->gem_handle = 0;
+   bo->size = (size_bytes + 4095ull) & ~4095ull;
+   bo->iova = gpu_va;
+   bo->map = cpu_ptr;
+   bo->name = "epi_ext_gpuva";
+   bo->refcnt = 1;
+   bo->never_unmap = true;
+   bo->base = base;
+   bo->unique_id = (uint32_t)((gpu_va >> 12) ^ (gpu_va >> 32));
+
+   *out_bo = bo;
+   return VK_SUCCESS;
+}
+
 static VkResult
 epi_bo_init_dmabuf(struct tu_device *dev, struct tu_bo **out_bo,
                    uint64_t size, uint64_t align,
@@ -606,6 +727,8 @@ epi_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
    (void)placed_addr;
    if (bo->map)
       return VK_SUCCESS;
+   if (!bo->gem_handle)
+      return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
 
    struct epi_device *edev = static_cast<struct epi_device *>(dev->epi_dev);
    if (!edev)
@@ -689,14 +812,42 @@ epi_submit_add_entries(struct tu_device *device, void *_submit,
 {
    (void)device;
    struct epi_queue_submit *sub = static_cast<struct epi_queue_submit *>(_submit);
-   for (unsigned i = 0; i < num_entries; ++i) {
-      if (entries[i].size == 0 || !entries[i].bo)
+   const uint32_t chain_bytes = TU_CS_IB1_CHAIN_DWORDS * sizeof(uint32_t);
+   uint32_t *tail = NULL; /* chain packet of the previous entry */
+
+   /* Every D3DKMTSubmitCommand is scheduled on its own, so an IB1 of another
+    * process can run in between and clobber the register state that a command
+    * buffer carries from one entry to the next. Chain the entries of a command
+    * buffer, so that the KMD sees only one IB1. Resubmitting a command buffer
+    * writes the same chain packets again.
+    */
+   for (unsigned i = 0, next; i < num_entries; i = next) {
+      const struct tu_cs_entry *entry = &entries[i];
+      next = i + 1;
+      if (!entry->bo || entry->size == 0)
          continue;
-      struct epi_submit_entry e = {
-         .gpuva = entries[i].bo->iova + entries[i].offset,
-         .size = entries[i].size,
-      };
-      util_dynarray_append(&sub->entries, e);
+      while (next < num_entries && (!entries[next].bo || entries[next].size == 0))
+         ++next;
+
+      const bool chain = entry->chain && entry->bo->map && next < num_entries;
+      const uint64_t gpuva = entry->bo->iova + entry->offset;
+      const uint32_t size = entry->size + (chain ? chain_bytes : 0);
+
+      sub->max_ib_bytes = MAX2(sub->max_ib_bytes, size);
+      if (tail) {
+         tail[0] = pm4_pkt7_hdr(CP_INDIRECT_BUFFER_CHAIN, 3);
+         tail[1] = (uint32_t)gpuva;
+         tail[2] = (uint32_t)(gpuva >> 32);
+         tail[3] = size / sizeof(uint32_t);
+      } else {
+         struct epi_submit_entry e = {
+            .gpuva = gpuva,
+            .size = size,
+         };
+         util_dynarray_append(&sub->entries, e);
+      }
+
+      tail = chain ? (uint32_t *)((char *)entry->bo->map + entry->offset + entry->size) : NULL;
    }
 }
 
@@ -722,6 +873,9 @@ epi_queue_submit(struct tu_queue *queue, void *_submit,
    if (!edev)
       return vk_error(dev, VK_ERROR_DEVICE_LOST);
 
+   if (sub->max_ib_bytes > EPI_W5_MAX_IB_BYTES)
+      return vk_device_set_lost(&dev->vk, "IB1 of %u bytes exceeds the KMD limit", sub->max_ib_bytes);
+
    if (wait_count > 0) {
       VkResult wr = vk_epi_sync_wait_many(&dev->vk, wait_count, waits, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
       if (wr != VK_SUCCESS)
@@ -736,9 +890,6 @@ epi_queue_submit(struct tu_queue *queue, void *_submit,
       static_cast<struct epi_submit_entry *>(sub->entries.data);
 
    for (unsigned i = 0; i < count; ++i) {
-      if (entries[i].size > 65536u) {
-         mesa_loge("epinephrine: IB1 entry %u size=%u exceeds KMD 64KiB limit!", i, entries[i].size);
-      }
       D3DKMT_SUBMITCOMMAND sc = {};
       sc.Commands = entries[i].gpuva;
       sc.CommandLength = entries[i].size;
@@ -808,6 +959,7 @@ epi_sparse_vma_finish(struct tu_device *device, struct tu_sparse_vma *vma)
 
 static const struct tu_knl epi_knl_funcs = {
    .name = "epinephrine",
+   .ib1_max_dwords = EPI_W5_MAX_IB_BYTES / sizeof(uint32_t),
    .device_init = epi_device_init,
    .device_finish = epi_device_finish,
    .device_get_gpu_timestamp = epi_device_get_gpu_timestamp,
@@ -916,7 +1068,7 @@ tu_knl_epinephrine_load(struct tu_instance *instance)
    device->sync_types[1] = &device->timeline_type.sync;
    device->sync_types[2] = NULL;
 
-   device->heap.size = found_info.vidmem_bytes ? (uint64_t)found_info.vidmem_bytes : (128ull * 1024 * 1024);
+   device->heap.size = 256ull * 1024 * 1024;
    device->heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
 
    device->has_set_iova = false;

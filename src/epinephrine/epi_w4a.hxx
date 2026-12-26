@@ -64,6 +64,7 @@ struct GMU_W4A_WORK {
 // Mailbox owned by epi_w4a_worker.inc; called by GMU owner at PASSIVE_LEVEL.
 VOID    EpiW4aOpen(ULONG VidMemSize);
 BOOLEAN EpiW4aTake(EPI_W4A_JOB* Job);
+BOOLEAN EpiW4aWaiting(VOID); // a request that Take would return
 VOID    EpiW4aComplete(const EPI_W4A_JOB* Job);
 VOID    EpiW4aStopAccepting(VOID);
 VOID    EpiW4aClose(VOID);

@@ -26,6 +26,7 @@ static_assert(sizeof(EPI_W3C_JOB)==64,"W-3c job/trace ABI");
 // EpiGpuSessionWake (epi_w3.hxx) at PASSIVE_LEVEL after publishing a job, outside any lock.
 VOID EpiW3cOpen(ULONG Ops);
 BOOLEAN EpiW3cTake(EPI_W3C_JOB* Job);
+BOOLEAN EpiW3cWaiting(VOID); // a request that Take would return
 VOID EpiW3cComplete(const EPI_W3C_JOB* Job);
 VOID EpiW3cStopAccepting(); // pending request stays pinned until detach
 VOID EpiW3cClose();

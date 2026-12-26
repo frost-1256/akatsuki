@@ -35,10 +35,24 @@ static ULONG g_Intf1[0x300 / 4];
 static ULONG g_AutoClearAfterMs = 2;
 static ULONG g_FrameEveryMs = 2;
 static ULONG g_MsElapsed = 0;
+static ULONGLONG g_Now = 0;                // interrupt time, 100 ns
+static VOID (*g_OnAccess)(VOID) = nullptr; // a VSync report between two steps of a thread
 
-static ULONG READ_REGISTER_ULONG(volatile ULONG* Reg) { return *Reg; }
-static VOID WRITE_REGISTER_ULONG(volatile ULONG* Reg, ULONG Val) { *Reg = Val; }
+static VOID Interleave(VOID)
+{
+    VOID (*const hook)(VOID) = g_OnAccess;
+    g_OnAccess = nullptr;                  // not from inside the report itself
+    if (hook != nullptr) { hook(); }
+    g_OnAccess = hook;
+}
+static ULONG READ_REGISTER_ULONG(volatile ULONG* Reg) { Interleave(); return *Reg; }
+static VOID WRITE_REGISTER_ULONG(volatile ULONG* Reg, ULONG Val) { *Reg = Val; Interleave(); }
 static VOID KeMemoryBarrier(VOID) {}
+static VOID YieldProcessor(VOID) {}
+static ULONGLONG KeQueryInterruptTimePrecise(ULONGLONG* Qpc) { *Qpc = g_Now; return g_Now; }
+static LONG InterlockedExchange(volatile LONG* P, LONG V) { const LONG old = *P; *P = V; return old; }
+static LONG InterlockedCompareExchange(volatile LONG* P, LONG V, LONG C) { const LONG old = *P; if (old == C) { *P = V; } return old; }
+static LONGLONG InterlockedExchange64(volatile LONGLONG* P, LONGLONG V) { const LONGLONG old = *P; *P = V; return old; }
 static VOID KeDelayExecutionThread(int, BOOLEAN, LARGE_INTEGER*)
 {
     ++g_MsElapsed;
@@ -73,6 +87,121 @@ static VOID ResetHw(VOID)
     g_AutoClearAfterMs = 2;
     g_FrameEveryMs = 2;
     g_MsElapsed = 0;
+    g_OnAccess = nullptr;
+}
+
+static EPI_W4B_STATE g_S;
+static volatile LONGLONG g_Crtc = 0;
+static ULONG g_Reports = 0, g_EarlyReports = 0;
+
+static VOID ResetFlip(VOID)
+{
+    ResetHw();
+    g_S = {};
+    g_S.Vig0 = g_Vig0; g_S.Ctl0 = g_Ctl0; g_S.Intf1 = g_Intf1;
+    g_S.BootFbPa = EPI_W4B_BOOT_FB_PA; g_S.CurrentPa = EPI_W4B_BOOT_FB_PA;
+    g_Crtc = 0x1000;
+    g_Reports = 0; g_EarlyReports = 0;
+}
+// The frame starts (counter, interrupt); 1.45 ms later the hardware takes the address and clears the flush bit.
+static VOID HwFrame(VOID) { g_Intf1[EPI_W4B_INTF1_FRAME / 4] += 1; }
+static VOID HwLatch(VOID) { g_Ctl0[EPI_W4B_CTL0_FLUSH / 4] &= ~EPI_W4B_CTL_FLUSH_VIG0; }
+static VOID VsyncReport(VOID)
+{
+    ++g_Reports;
+    EpiW4bTryComplete(&g_S, &g_Crtc, TRUE, FALSE);
+    if (g_Crtc != 0x1000) { ++g_EarlyReports; }
+}
+
+// Flips that the VSync report completes: the worker programs them and goes on.
+static VOID AsyncFlipTests(VOID)
+{
+    const ULONG pa1 = 0x90000000UL, pa2 = 0x90800000UL;
+
+    // The worker does not wait, and a report before the frame start does not show the new address.
+    ResetFlip();
+    g_Now = 1000000;
+    EpiW4bBeginFlip(&g_S, pa1, 0x2000);
+    CHECK(g_MsElapsed == 0, "programming a flip does not wait");
+    CHECK(g_S.Pending == EPI_W4B_PENDING && g_S.CurrentPa == pa1, "flip pending");
+    CHECK(g_Vig0[EPI_W4B_VIG0_SRC0_ADDR / 4] == pa1, "async flip: address written");
+    CHECK((g_Ctl0[EPI_W4B_CTL0_FLUSH / 4] & 1UL) == 1, "async flip: flush written");
+    CHECK(EpiW4bTryComplete(&g_S, &g_Crtc, TRUE, FALSE) == FALSE, "report before the frame start");
+    CHECK(g_Crtc == 0x1000 && g_S.Pending == EPI_W4B_PENDING, "old address still reported");
+    CHECK(g_S.Trace.IsrSameFrame == 1, "early report counted");
+
+    // The report of the next frame shows the new address, once, although the hardware latches it only 1.45 ms later:
+    // waiting for the flush bit halves the frame rate.
+    HwFrame();
+    CHECK((g_Ctl0[EPI_W4B_CTL0_FLUSH / 4] & 1UL) == 1, "not latched yet at the frame interrupt");
+    g_Now += 80000;   // 8 ms
+    CHECK(EpiW4bTryComplete(&g_S, &g_Crtc, TRUE, FALSE) == TRUE, "report after the frame start");
+    CHECK(g_Crtc == 0x2000 && g_S.Pending == EPI_W4B_IDLE, "new address reported");
+    CHECK(g_S.Trace.Good == 1 && g_S.Trace.IsrGood == 1, "flip counted once");
+    CHECK(g_S.Trace.MaxUs == 8000 && g_S.Trace.SumUs == 8000, "flip latency");
+    HwLatch();
+    HwFrame();
+    CHECK(EpiW4bTryComplete(&g_S, &g_Crtc, TRUE, FALSE) == TRUE && g_S.Trace.Good == 1, "idle report does nothing");
+
+    // Flushed after the interrupt but before the latch: shown by the current frame, whose report is over.
+    ResetFlip();
+    EpiW4bBeginFlip(&g_S, pa1, 0x2000);
+    HwLatch();
+    CHECK(EpiW4bTryComplete(&g_S, &g_Crtc, TRUE, FALSE) == FALSE && g_Crtc == 0x1000, "same frame");
+
+    // A frame that starts while the flip is programmed may have latched before the flush: only the next one counts.
+    ResetFlip();
+    g_OnAccess = HwFrame;
+    EpiW4bBeginFlip(&g_S, pa1, 0x2000);
+    g_OnAccess = nullptr;
+    CHECK(EpiW4bTryComplete(&g_S, &g_Crtc, TRUE, FALSE) == FALSE && g_Crtc == 0x1000, "frame during programming");
+    HwFrame();
+    CHECK(EpiW4bTryComplete(&g_S, &g_Crtc, TRUE, FALSE) == TRUE && g_Crtc == 0x2000, "frame after programming");
+
+    // A report at any point while the flip is programmed does not see it (the flush bit may not be written yet).
+    ResetFlip();
+    g_OnAccess = VsyncReport;
+    EpiW4bBeginFlip(&g_S, pa1, 0x2000);
+    g_OnAccess = nullptr;
+    CHECK(g_Reports >= 3 && g_EarlyReports == 0, "report during programming");
+    CHECK(g_S.Pending == EPI_W4B_PENDING, "still pending after reports during programming");
+
+    // A report while the worker checks the flip leaves it alone, and does not spin.
+    HwFrame();
+    g_Reports = 0;
+    g_OnAccess = VsyncReport;
+    CHECK(EpiW4bTryComplete(&g_S, &g_Crtc, FALSE, FALSE) == TRUE, "worker completes a latched flip");
+    g_OnAccess = nullptr;
+    CHECK(g_Reports >= 1 && g_EarlyReports == 0, "report while the worker holds the flip");
+    CHECK(g_Crtc == 0x2000 && g_S.Trace.Good == 1 && g_S.Trace.IsrGood == 0, "completed once, by the worker");
+
+    // The next flip waits for the previous one.
+    ResetFlip();
+    EpiW4bBeginFlip(&g_S, pa1, 0x2000);
+    CHECK(EpiW4bFinishFlip(&g_S, &g_Crtc, 60) == TRUE && g_MsElapsed != 0, "finish waits for the frame start");
+    CHECK(g_Crtc == 0x2000 && g_S.Pending == EPI_W4B_IDLE, "previous flip completed first");
+    EpiW4bBeginFlip(&g_S, pa2, 0x3000);
+    CHECK(g_Crtc == 0x2000 && g_S.CurrentPa == pa2, "second flip pending");
+
+    // Frames start but the hardware never latches the flip.
+    ResetFlip();
+    CHECK(!EpiW4bStuck(&g_S), "boot framebuffer: nothing to latch");
+    EpiW4bBeginFlip(&g_S, pa1, 0x2000);
+    for (ULONG i = 1; i < EPI_W4B_STUCK_FRAMES; ++i) { HwFrame(); CHECK(!EpiW4bStuck(&g_S), "not stuck yet"); }
+    HwFrame();
+    CHECK(EpiW4bStuck(&g_S), "stuck flush found");
+    HwLatch();
+    CHECK(!EpiW4bStuck(&g_S), "latched flip is not stuck, however old");
+
+    // No frame starts: bounded wait, still pending; the restore then completes it without the hardware, so dxgkrnl
+    // does not wait for it forever.
+    ResetFlip();
+    g_FrameEveryMs = 0;
+    EpiW4bBeginFlip(&g_S, pa1, 0x2000);
+    CHECK(EpiW4bFinishFlip(&g_S, &g_Crtc, 60) == FALSE && g_MsElapsed == 60, "finish is bounded");
+    CHECK(g_S.Pending == EPI_W4B_PENDING && g_Crtc == 0x1000, "not reported as shown");
+    CHECK(EpiW4bTryComplete(&g_S, &g_Crtc, FALSE, TRUE) == TRUE, "forced completion");
+    CHECK(g_Crtc == 0x2000 && g_S.Pending == EPI_W4B_IDLE && g_S.Trace.Good == 0, "forced flip is not counted as good");
 }
 
 int main()
@@ -127,6 +256,9 @@ int main()
     g_FrameEveryMs = 0; // frame count frozen
     s.CurrentPa = EPI_W4B_BOOT_FB_PA;
     CHECK(EpiW4bProgramAndWait(&s, targetPa, 1, 10, &delta) == FALSE, "timeout when frame stalled");
+
+    // 6. Asynchronous flips
+    AsyncFlipTests();
 
     if (g_Fail == 0) { std::printf("w4b_test: PASS (all checks)\n"); }
     return g_Fail ? 1 : 0;

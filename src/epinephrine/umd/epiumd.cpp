@@ -41,6 +41,10 @@ struct EPI_UMD_ADAPTER
     D3D10DDI_HADAPTER hWarp;
     D3D10_2DDI_ADAPTERFUNCS WarpFuncs;
     D3DDDI_ADAPTERCALLBACKS WarpCb;
+    // umd.cfg VkApps: epiumd_vk.dll. While VkOpen is set, all calls go to it and no WARP adapter is open.
+    BOOL VkOpen;
+    D3D10DDI_HADAPTER hVk;
+    D3D10_2DDI_ADAPTERFUNCS VkFuncs;
 };
 
 static void EpiLog(_In_z_ _Printf_format_string_ const char* Fmt, ...)
@@ -87,10 +91,11 @@ static void EpiLog(_In_z_ _Printf_format_string_ const char* Fmt, ...)
 // (D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X); W-1c-2 starts on the WDDM 1.3 DDI.
 struct EPI_UMD_CFG
 {
-    UINT Shader, Threading, Pipeline, Versions, Options, GpuRender, Gpu3d;
+    UINT Shader, Threading, Pipeline, Versions, Options, GpuRender, Gpu3d, ProfileDdi;
+    WCHAR VkApps[256];
 };
 static const UINT EPI_UMD_VERSIONS_WARP = 4;
-static EPI_UMD_CFG g_Cfg = { 0x7, 0, 0x7F, EPI_UMD_VERSIONS_WARP, 0x3, 0, 0 };
+static EPI_UMD_CFG g_Cfg = { 0x7, 0, 0x7F, EPI_UMD_VERSIONS_WARP, 0x3, 0, 0, 0, L"" };
 
 static UINT EpiCfgValue(const WCHAR* Key, UINT Default)
 {
@@ -100,16 +105,54 @@ static UINT EpiCfgValue(const WCHAR* Key, UINT Default)
     return (UINT)wcstoul(s, NULL, 0);
 }
 
+static BOOL EpiProcessMatchesList(const WCHAR* List)
+{
+    if (List == NULL || List[0] == 0) { return FALSE; }
+    WCHAR exeW[MAX_PATH] = {};
+    GetModuleFileNameW(NULL, exeW, ARRAYSIZE(exeW));
+    const WCHAR* base = exeW;
+    for (const WCHAR* p = exeW; *p; ++p) { if (*p == L'\\') { base = p + 1; } }
+    const WCHAR* cur = List;
+    while (*cur)
+    {
+        while (*cur == L' ' || *cur == L'\t' || *cur == L';' || *cur == L',') { ++cur; }
+        if (*cur == 0) { break; }
+        const WCHAR* start = cur;
+        while (*cur && *cur != L';' && *cur != L',') { ++cur; }
+        const WCHAR* end = cur;
+        while (end > start && (end[-1] == L' ' || end[-1] == L'\t')) { --end; }
+        const size_t len = (size_t)(end - start);
+        if (len == 1 && start[0] == L'*') { return TRUE; }
+        if (len > 0 && len < 128)
+        {
+            WCHAR item[128];
+            memcpy(item, start, len * sizeof(WCHAR));
+            item[len] = 0;
+            if (_wcsicmp(base, item) == 0) { return TRUE; }
+        }
+    }
+    return FALSE;
+}
+
+static SRWLOCK g_CfgLock = SRWLOCK_INIT;
+static HMODULE g_VkMod = NULL;
+
 static void EpiCfgRead()
 {
-    g_Cfg.Shader = EpiCfgValue(L"Shader", 0x7);
-    g_Cfg.Options = EpiCfgValue(L"Options", 0x3);
-    g_Cfg.Threading = EpiCfgValue(L"Threading", 0);
-    g_Cfg.Pipeline = EpiCfgValue(L"Pipeline", 0x7F);
-    g_Cfg.Versions = EpiCfgValue(L"Versions", EPI_UMD_VERSIONS_WARP);
-    g_Cfg.GpuRender = EpiCfgValue(L"GpuRender", 0);
-    g_Cfg.Gpu3d = EpiCfgValue(L"Gpu3d", 0);
-    if (g_Cfg.Versions == EPI_UMD_VERSIONS_WARP) { g_Cfg.GpuRender = g_Cfg.Gpu3d = 0; }   // PM4 of the CPU device only
+    EPI_UMD_CFG c = {};
+    c.Shader = EpiCfgValue(L"Shader", 0x7);
+    c.Options = EpiCfgValue(L"Options", 0x3);
+    c.Threading = EpiCfgValue(L"Threading", 0);
+    c.Pipeline = EpiCfgValue(L"Pipeline", 0x7F);
+    c.Versions = EpiCfgValue(L"Versions", EPI_UMD_VERSIONS_WARP);
+    c.GpuRender = EpiCfgValue(L"GpuRender", 0);
+    c.Gpu3d = EpiCfgValue(L"Gpu3d", 0);
+    c.ProfileDdi = EpiCfgValue(L"ProfileDdi", 0);
+    GetPrivateProfileStringW(L"umd", L"VkApps", L"", c.VkApps, ARRAYSIZE(c.VkApps), EPI_UMD_DIR L"umd.cfg");
+    if (c.Versions == EPI_UMD_VERSIONS_WARP) { c.GpuRender = c.Gpu3d = 0; }
+    AcquireSRWLockExclusive(&g_CfgLock);
+    g_Cfg = c;
+    ReleaseSRWLockExclusive(&g_CfgLock);
 }
 
 static EPI_UMD_ADAPTER* EpiAdapter(D3D10DDI_HADAPTER h) { return static_cast<EPI_UMD_ADAPTER*>(h.pDrvPrivate); }
@@ -265,6 +308,7 @@ static void APIENTRY EpiDestroyDevice(D3D10DDI_HDEVICE hDevice)
 static SIZE_T APIENTRY EpiCalcPrivateDeviceSize(D3D10DDI_HADAPTER hAdapter, const D3D10DDIARG_CALCPRIVATEDEVICESIZE* p)
 {
     EPI_UMD_ADAPTER* a = EpiAdapter(hAdapter);
+    if (a->VkOpen) { return a->VkFuncs.pfnCalcPrivateDeviceSize(a->hVk, p); }
     if (a->WarpOpen) { return a->WarpFuncs.pfnCalcPrivateDeviceSize(a->hWarp, p); }
     EpiLog("CalcPrivateDeviceSize Interface=0x%08X Version=0x%08X Flags=0x%08X", p->Interface, p->Version,
            *reinterpret_cast<const UINT*>(&p->Flags));
@@ -274,6 +318,16 @@ static SIZE_T APIENTRY EpiCalcPrivateDeviceSize(D3D10DDI_HADAPTER hAdapter, cons
 static HRESULT APIENTRY EpiCreateDevice(D3D10DDI_HADAPTER hAdapter, D3D10DDIARG_CREATEDEVICE* p)
 {
     const BOOL wddm20 = (p->Interface == D3DWDDM2_0_DDI_INTERFACE_VERSION) ? TRUE : FALSE;
+    if (EpiAdapter(hAdapter)->VkOpen)
+    {
+        // No WARP device here: the runtime has already set itself up for the caps of the Vulkan device, and DWM crashed
+        // (0xC0000005 in D3D10Warp.dll or dwmcore.dll) with a WARP device behind them. The caller sees the failure and
+        // opens the adapter again, which then is WARP if the GPU does not work (EpiVkOpen).
+        const EPI_UMD_ADAPTER* a = EpiAdapter(hAdapter);
+        const HRESULT hr = a->VkFuncs.pfnCreateDevice(a->hVk, p);
+        EpiLog("CreateDevice epiumd_vk.dll -> 0x%08X", (UINT)hr);
+        return hr;
+    }
     if (EpiAdapter(hAdapter)->WarpOpen) { return wddm20 ? EpiWarpCreateDevice(EpiAdapter(hAdapter), p) : E_NOTIMPL; }
     if (p->Interface != D3DWDDM1_3_DDI_INTERFACE_VERSION && !wddm20)
     {
@@ -322,13 +376,15 @@ static HRESULT APIENTRY EpiCreateDevice(D3D10DDI_HADAPTER hAdapter, D3D10DDIARG_
 
 static HRESULT APIENTRY EpiCloseAdapter(D3D10DDI_HADAPTER hAdapter)
 {
-    if (EpiAdapter(hAdapter)->WarpOpen) { EpiWarpClose(EpiAdapter(hAdapter)); }
+    EPI_UMD_ADAPTER* a = EpiAdapter(hAdapter);
+    if (a->VkOpen) { (void)a->VkFuncs.pfnCloseAdapter(a->hVk); }
+    if (a->WarpOpen) { EpiWarpClose(a); }
     else { EpiLog("CloseAdapter"); }
-    HeapFree(GetProcessHeap(), 0, EpiAdapter(hAdapter));
+    HeapFree(GetProcessHeap(), 0, a);
     return S_OK;
 }
 
-// Section 9.21.87: the KMD reports WDDM 2.3 in profiles 1 and 2 (9.21.86). v94 to v102 listed WDDM 2.6, 1.3,
+// Section 9.21.87: the KMD reported WDDM 2.3 in profiles 1 and 2 (9.21.86) until v175, and 2.2 since v176. v94 to v102 listed WDDM 2.6, 1.3,
 // D3D11.1 and D3D11.0, and the runtime closed the adapter after GetCaps without CalcPrivateDeviceSize: no entry
 // matched a WDDM 2.3 kernel driver. List the WDDM 2.x DDIs up to 2.3 first; CalcPrivateDeviceSize and CreateDevice
 // log the Interface / Version the runtime picks.
@@ -341,7 +397,9 @@ static const UINT64 c_Versions3[] = { D3DWDDM2_0_DDI_SUPPORTED };
 
 static HRESULT APIENTRY EpiGetSupportedVersions(D3D10DDI_HADAPTER hAdapter, UINT32* puEntries, UINT64* pVersions)
 {
-    if (!EpiAdapter(hAdapter)->WarpOpen)
+    const EPI_UMD_ADAPTER* a = EpiAdapter(hAdapter);
+    if (a->VkOpen) { return a->VkFuncs.pfnGetSupportedVersions(a->hVk, puEntries, pVersions); }
+    if (!a->WarpOpen)
     {
         EpiLog("GetSupportedVersions entries=%u buffer=%s", *puEntries, pVersions ? "yes" : "no");
     }
@@ -364,6 +422,7 @@ static HRESULT APIENTRY EpiGetSupportedVersions(D3D10DDI_HADAPTER hAdapter, UINT
 static HRESULT APIENTRY EpiGetCaps(D3D10DDI_HADAPTER hAdapter, const D3D10_2DDIARG_GETCAPS* p)
 {
     const EPI_UMD_ADAPTER* a = EpiAdapter(hAdapter);
+    if (a->VkOpen) { return a->VkFuncs.pfnGetCaps(a->hVk, p); }
     if (a->WarpOpen) { return a->WarpFuncs.pfnGetCaps(a->hWarp, p); }
     HRESULT hr = S_OK;
     switch (p->Type)
@@ -415,11 +474,50 @@ static HRESULT APIENTRY EpiGetCaps(D3D10DDI_HADAPTER hAdapter, const D3D10_2DDIA
     return hr;
 }
 
+// Opens epiumd_vk.dll instead of WARP for the processes in VkApps. It runs a job on the GPU first and refuses when that
+// does not work, for example when DWM starts before the GMU is up. The adapter is WARP then, with the caps of WARP.
+static void EpiVkOpen(EPI_UMD_ADAPTER* a, const D3D10DDIARG_OPENADAPTER* p)
+{
+    WCHAR vkApps[256] = {};
+    AcquireSRWLockShared(&g_CfgLock);
+    memcpy(vkApps, g_Cfg.VkApps, sizeof(vkApps));
+    ReleaseSRWLockShared(&g_CfgLock);
+    if (vkApps[0] == 0 || !EpiProcessMatchesList(vkApps)) { return; }
+
+    typedef HRESULT(APIENTRY * OPEN_VK)(D3D10DDIARG_OPENADAPTER*);
+    HMODULE m = static_cast<HMODULE>(InterlockedCompareExchangePointer(reinterpret_cast<PVOID*>(&g_VkMod), NULL, NULL));
+    if (m == NULL)
+    {
+        HMODULE loaded = LoadLibraryExW(L"epiumd_vk.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (loaded == NULL) { loaded = LoadLibraryW(L"C:\\epinephrine\\turnip\\epiumd_vk.dll"); }
+        if (loaded != NULL)
+        {
+            HMODULE prev = static_cast<HMODULE>(InterlockedCompareExchangePointer(reinterpret_cast<PVOID*>(&g_VkMod), loaded, NULL));
+            if (prev != NULL) { FreeLibrary(loaded); m = prev; }
+            else { m = loaded; }
+        }
+    }
+    OPEN_VK fn = (m != NULL) ? reinterpret_cast<OPEN_VK>(GetProcAddress(m, "OpenAdapter10_2")) : NULL;
+    if (fn == NULL)
+    {
+        EpiLog("OpenAdapter10_2 epiumd_vk.dll load/export failed (mod=%p err=%lu)", m, GetLastError());
+        return;
+    }
+    D3D10DDIARG_OPENADAPTER q = *p;
+    q.pAdapterFuncs_2 = &a->VkFuncs;
+    q.hAdapter.pDrvPrivate = NULL;
+    const HRESULT hr = fn(&q);
+    EpiLog("OpenAdapter10_2 epiumd_vk.dll -> 0x%08X", (UINT)hr);
+    if (FAILED(hr)) { return; }
+    a->hVk = q.hAdapter;
+    a->VkOpen = TRUE;
+}
+
 extern "C" HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER* p)
 {
+    EpiCfgRead();
     EPI_UMD_ADAPTER* a = static_cast<EPI_UMD_ADAPTER*>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*a)));
     if (a == NULL) { EpiLog("OpenAdapter10_2 out of memory"); return E_OUTOFMEMORY; }
-    EpiCfgRead();
     a->hRtAdapter = p->hRTAdapter;
     a->Interface = p->Interface;
     a->Version = p->Version;
@@ -433,7 +531,8 @@ extern "C" HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER* p)
            p->Interface, p->Version, (UINT)a->InfoHr, a->Info.Magic, a->Info.Version,
            a->Info.WddmVersion, a->Info.VidMemBytes, g_Cfg.Shader, g_Cfg.Threading, g_Cfg.Pipeline, g_Cfg.Versions,
            g_Cfg.Options, g_Cfg.GpuRender, g_Cfg.Gpu3d);
-    if (g_Cfg.Versions == EPI_UMD_VERSIONS_WARP)
+    EpiVkOpen(a, p);
+    if (g_Cfg.Versions == EPI_UMD_VERSIONS_WARP && !a->VkOpen)
     {
         const HRESULT hr = EpiWarpOpen(a, p);
         if (FAILED(hr)) { HeapFree(GetProcessHeap(), 0, a); return hr; }

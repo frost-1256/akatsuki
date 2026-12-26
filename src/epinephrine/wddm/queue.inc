@@ -66,7 +66,19 @@ static VOID EpiWddmExecute(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
 {
     if (S->Paging) { EpiWddmRunPaging(W, S); return; }
     if (S->Kind == EPI_DMA_PRESENT) { EpiWddmRunPresent(W, S); EPI_COUNT(W, PresentDone); return; }
-    if (S->DmaVa != 0 && S->End != 0) { (void)EpiW5Execute(W, S); }
+    // The fence of a render command buffer that did not run still completes, and the failure goes to its context,
+    // where user mode reads it (EPI_ESCAPE_CONTEXT_STATUS) and reports a lost device. The other two ways that WDDM
+    // offers are worse here:
+    //   - Not completing the fence makes dxgkrnl time out and call ResetEngine / ResetFromTimeout. That powers the GPU
+    //     down until the next cold boot, so every later submission would time out as well, and dxgkrnl bugchecks at
+    //     TdrLimitCount (5) timeouts in TdrLimitTime (60 s).
+    //   - SubmitCommandVirtual may refuse malformed data with STATUS_INVALID_PARAMETER, but it runs before the
+    //     mapping, mailbox and GPU results are known, and any other error status is a bugcheck.
+    if (S->DmaVa != 0 && S->End != 0)
+    {
+        const NTSTATUS st = EpiW5Execute(W, S);
+        if (!NT_SUCCESS(st)) { EpiRenderDropped(W, S->Render, st); }
+    }
     EPI_COUNT(W, RenderDone);
 }
 
@@ -118,15 +130,12 @@ static VOID EpiWddmRunQueue(_Inout_ EPI_WDDM* W)
         if (W->PreemptPending)
         {
             // Everything still queued was dropped by EpiWddmPreemptCommand; the buffer that was running (if any)
-            // has completed and been reported, so LastDoneFence is the last completed fence.
+            // has completed. LastCompletedFenceId is filled in by EpiFenceFinalize, after any ISR report.
             const UINT fence = W->PreemptFence;
             W->PreemptPending = FALSE;
             KeReleaseSpinLock(&W->QueueLock, irql);
             EpiW3Drain(W);   // W-3b-2: in-flight jobs are executed (CPU) work; report them before the preemption
-            RtlZeroMemory(&W->Notify, sizeof(W->Notify));
-            W->Notify.InterruptType = DXGK_INTERRUPT_DMA_PREEMPTED;
-            W->Notify.DmaPreempted.PreemptionFenceId = fence;
-            W->Notify.DmaPreempted.LastCompletedFenceId = (UINT)W->LastDoneFence;
+            EpiFencePrepare(W, DXGK_INTERRUPT_DMA_PREEMPTED, fence);
             EpiWddmNotify(W);
             EPI_COUNT(W, Preempted);
             continue;
@@ -150,15 +159,10 @@ static VOID EpiWddmRunQueue(_Inout_ EPI_WDDM* W)
         const UINT fence = s->Fence;
         EpiFinishRange(s->Slot,s->Start,s->End,false);
         InsertTailList(&W->Free, &s->Entry);
-        if (report && !byIsr) { InterlockedExchange(&W->LastDoneFence, (LONG)fence); }
         KeReleaseSpinLock(&W->QueueLock, irql);
         if (report && !byIsr)
         {
-            RtlZeroMemory(&W->Notify, sizeof(W->Notify));
-            W->Notify.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
-            W->Notify.DmaCompleted.SubmissionFenceId = fence;
-            W->Notify.DmaCompleted.NodeOrdinal = 0;
-            W->Notify.DmaCompleted.EngineOrdinal = 0;
+            EpiFencePrepare(W, DXGK_INTERRUPT_DMA_COMPLETED, fence);
             EpiWddmNotify(W);
             InterlockedExchange(&EPI_T(W, LastDoneFence), (LONG)fence);
             EPI_COUNT(W, DmaCompleted);

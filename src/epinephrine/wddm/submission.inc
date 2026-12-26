@@ -80,7 +80,7 @@ static NTSTATUS EpiWddmQueue(_Inout_ EPI_WDDM* W, _In_opt_ HANDLE hContext, _In_
 {
     const EPI_DMABUF_INFO* info = static_cast<const EPI_DMABUF_INFO*>(Priv);
     const BOOLEAN infoOk = (info != NULL && PrivSize >= sizeof(*info) && info->Magic == EPI_DMABUF_MAGIC) ? TRUE : FALSE;
-    const EPI_WDDM_CONTEXT* c = EpiCtx(hContext);
+    EPI_WDDM_CONTEXT* c = EpiCtx(hContext);
     InterlockedExchange(&EPI_T(W, SubmitPrivSize), (LONG)PrivSize);
     if (!infoOk && !(Ddi==EpiDdiSubmitCommandVirtual && (Paging || PrivSize==0))) { EPI_COUNT(W, SubmitPrivBad); }
 
@@ -142,6 +142,7 @@ static NTSTATUS EpiWddmQueue(_Inout_ EPI_WDDM* W, _In_opt_ HANDLE hContext, _In_
     s->RootSeg = (c != NULL) ? c->RootSeg : 0;
     s->RootOffset = (c != NULL) ? c->RootOffset : 0;
     s->RootGeneration = (c != NULL) ? c->RootGeneration : 0;
+    s->Render = (c != NULL && !Paging) ? &c->Render : NULL;
     InsertTailList(&W->Queue, &s->Entry);
     InterlockedExchange(&EPI_T(W, LastSubmitFence), (LONG)Fence);
     KeReleaseSpinLock(&W->QueueLock, irql);
