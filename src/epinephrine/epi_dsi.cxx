@@ -6,28 +6,14 @@
 #include "BDD.hxx"
 #include "epi_hw.hxx"
 #include "epi_dsi.hxx"
+#include "epi_dsi_regs.hxx"
+#include "epi_dsi_boost.hxx"
 
 #pragma code_seg("PAGE")
 
-// DSI0 controller, offsets from MDP_REGS (6G layout, already shifted by 4).
-#define EPI_DSI0_OFF            0x94000
-#define EPI_DSI0_SIZE           0x400
-#define DSI_CTRL                0x004
-#define DSI_STATUS0             0x008
-#define DSI_DMA_BASE            0x048
-#define DSI_DMA_LEN             0x04C
-#define DSI_TRIG_CTRL           0x084
-#define DSI_TRIG_DMA            0x090
-#define DSI_INTR_CTRL           0x110
-
-#define DSI_CTRL_ENABLE         0x00000001u
-#define DSI_CTRL_CMD_MODE_EN    0x00000004u
-#define DSI_STATUS0_DMA_BUSY    0x00000002u
-#define DSI_STATUS0_MDP_BUSY    0x00000004u
-#define DSI_IRQ_CMD_DMA_DONE    0x00000001u
-#define DSI_IRQ_MASK_BITS       0x02220202u     // MASK_* bits (read-write); the even status bits are write-1-to-clear
-#define DSI_TRIG_DMA_MASK       0x7u
-#define DSI_TRIGGER_SW          4u
+// Tear check: SYNC_CONFIG_VSYNC only.
+#define EPI_INTF1_TE_CFG_OFF    (EPI_INTF1_REG_OFF + INTF_TE_CONFIG)
+#define EPI_INTF1_TE_CFG_SIZE   4
 
 static ULONG Rd(volatile ULONG* b, ULONG off) { return READ_REGISTER_ULONG(b + off / 4); }
 static VOID Wr(volatile ULONG* b, ULONG off, ULONG v) { WRITE_REGISTER_ULONG(b + off / 4, v); }
@@ -88,24 +74,6 @@ NTSTATUS EpiDsiStart(_Out_ EPI_DSI* pDsi, _In_ const EPI_HW_RESOURCES* pRes)
     return STATUS_SUCCESS;
 }
 
-VOID EpiDsiStop(_Inout_ EPI_DSI* pDsi)
-{
-    PAGED_CODE();
-    if (pDsi->Regs == NULL && pDsi->Buf == NULL) { return; }
-    ExAcquireFastMutex(&pDsi->Lock);
-    pDsi->Ready = FALSE;
-    pDsi->Enabled = FALSE;
-    // After a DMA timeout the engine may still own the page: leak it rather than free memory under DMA.
-    if (pDsi->Buf != NULL && pDsi->LastStatus != STATUS_IO_TIMEOUT)
-    {
-        MmFreeContiguousMemorySpecifyCache(pDsi->Buf, PAGE_SIZE, MmNonCached);
-    }
-    pDsi->Buf = NULL;
-    if (pDsi->Regs != NULL) { MmUnmapIoSpace((PVOID)pDsi->Regs, EPI_DSI0_SIZE); }
-    pDsi->Regs = NULL;
-    ExReleaseFastMutex(&pDsi->Lock);
-}
-
 static VOID EpiDsiDelayMs(ULONG Ms)
 {
     PAGED_CODE();
@@ -142,7 +110,147 @@ static NTSTATUS EpiDsiCommitDmaLocked(_Inout_ EPI_DSI* pDsi, ULONG Len)
         return STATUS_SUCCESS;
     }
     pDsi->Ready = FALSE;
+    pDsi->DmaTimedOut = TRUE;
     return STATUS_IO_TIMEOUT;
+}
+
+#include "epi_dsi_refresh.inc"
+
+static VOID EpiDsiStallUs(ULONG Us)
+{
+    PAGED_CODE();
+    KeStallExecutionProcessor(Us);
+}
+
+static ULONGLONG EpiDsiNowUs(VOID)
+{
+    PAGED_CODE();
+    ULONGLONG qpc = 0;
+    return KeQueryInterruptTimePrecise(&qpc) / 10;
+}
+
+#include "epi_dsi_boost.inc"
+
+// MDP core clock. DISP_CC was not read by earlier versions: Device Parameters\EpiDispCcRead is 1 on disk while the first
+// read runs and 2 after it, so an access that takes the machine down is not repeated at the next boot.
+static VOID EpiDsiReadMdpClock(_Inout_ EPI_DSI* pDsi, _In_ HANDLE hParams, _In_ HANDLE hDiag)
+{
+    PAGED_CODE();
+    pDsi->MdpKhz = 0;
+    const ULONG seen = EpiQueryDword(hParams, L"EpiDispCcRead", 0);
+    if (seen == 1) { return; }
+    if (seen != 2 && (!NT_SUCCESS(EpiSetDword(hParams, L"EpiDispCcRead", 1)) || !NT_SUCCESS(ZwFlushKey(hParams))))
+    {
+        EpiSetDword(hParams, L"EpiDispCcRead", 0);
+        return;
+    }
+    PHYSICAL_ADDRESS pa;
+    pa.QuadPart = EPI_DISPCC_PA;
+    PVOID map = MmMapIoSpaceEx(pa, EPI_DISPCC_SIZE, PAGE_READONLY | PAGE_NOCACHE);
+    if (map != NULL)
+    {
+        volatile ULONG* const r = static_cast<volatile ULONG*>(map);
+        const ULONG cfg = Rd(r, DISPCC_MDP_CFG);
+        const ULONG mode = Rd(r, DISPCC_PLL0_MODE), l = Rd(r, DISPCC_PLL0_L), alpha = Rd(r, DISPCC_PLL0_ALPHA);
+        MmUnmapIoSpace(map, EPI_DISPCC_SIZE);
+        pDsi->MdpKhz = EpiMdpClockKhz(mode, l, alpha, cfg);
+        EpiSetDword(hDiag, L"DispCcMdpCfg", cfg);
+        EpiSetDword(hDiag, L"DispCcPll0Mode", mode);
+        EpiSetDword(hDiag, L"DispCcPll0L", l);
+        EpiSetDword(hDiag, L"DispCcPll0Alpha", alpha);
+    }
+    if (seen != 2)
+    {
+        EpiSetDword(hParams, L"EpiDispCcRead", map != NULL ? 2 : 0);
+        ZwFlushKey(hParams);
+    }
+}
+
+VOID EpiDsiAuditLink(_Inout_ EPI_DSI* pDsi, _In_ const EPI_HW_RESOURCES* pRes, _In_ HANDLE hParams, _In_ HANDLE hDiag)
+{
+    PAGED_CODE();
+    if (!pDsi->Ready || pRes->MdpLength < EPI_DSI0_PHY_OFF + EPI_DSI0_PHY_SIZE) { return; }
+    EpiDsiReadMdpClock(pDsi, hParams, hDiag);
+    ULONG status = EPI_BOOST_NOT_REQUESTED;
+    const BOOLEAN boost = EpiDsiBoostTakeRequest(hParams, &status);
+    const ULONG access = (boost ? PAGE_READWRITE : PAGE_READONLY) | PAGE_NOCACHE;
+    PHYSICAL_ADDRESS pa;
+    pa.QuadPart = pRes->MdpBase.QuadPart + EPI_DSI0_PHY_OFF;
+    PVOID phy = MmMapIoSpaceEx(pa, EPI_DSI0_PHY_SIZE, access);
+    pa.QuadPart = pRes->MdpBase.QuadPart + EPI_INTF1_REG_OFF;
+    PVOID intf = MmMapIoSpaceEx(pa, EPI_INTF1_REG_SIZE, access);
+    if (phy == NULL || intf == NULL)
+    {
+        if (boost) { status = EPI_BOOST_R_MAP; }
+    }
+    else
+    {
+        EPI_DSI_IO io;
+        io.Phy = static_cast<volatile ULONG*>(phy);
+        io.Pll = io.Phy + EPI_DSI0_PLL_REL / 4;
+        io.Intf = static_cast<volatile ULONG*>(intf);
+        ExAcquireFastMutex(&pDsi->Lock);
+        EpiDsiReadLink(pDsi, io.Phy, io.Pll);
+        if (boost)
+        {
+            EpiDsiBoostLocked(pDsi, &io);
+            status = pDsi->BoostStatus;
+            EpiDsiReadLink(pDsi, io.Phy, io.Pll);
+        }
+        // Measured, not calculated: a link that is slower than its clocks say does not get the higher rates.
+        EpiDsiWatchFrames(pDsi, &io, 4, 100, &pDsi->PeriodUs, &pDsi->MeasuredUs);
+        pDsi->PllOutDiv = Rd(io.Pll, DSI_PLL_OUTDIV);
+        UCHAR timing[DSI_PHY_TIMINGS];
+        for (ULONG i = 0; i < DSI_PHY_TIMINGS; ++i) { timing[i] = (UCHAR)Rd(io.Phy, DSI_PHY_TIMING0 + 4 * i); }
+        ExReleaseFastMutex(&pDsi->Lock);
+        EpiSetValue(hDiag, L"DsiPhyTiming", REG_BINARY, timing, sizeof(timing));
+        if (pDsi->TransferUs != 0)
+        {
+            const ULONG mdpUs = EpiMdpFrameUs(pDsi->Lines, pDsi->MdpKhz);
+            pDsi->LinkMask = EpiRefreshLinkMask(max(pDsi->TransferUs, max(pDsi->MeasuredUs, mdpUs)));
+        }
+    }
+    if (intf != NULL) { MmUnmapIoSpace(intf, EPI_INTF1_REG_SIZE); }
+    if (phy != NULL) { MmUnmapIoSpace(phy, EPI_DSI0_PHY_SIZE); }
+    pDsi->BoostStatus = status;
+    if (boost) { EpiDsiBoostEnd(hParams, status); }
+}
+
+VOID EpiDsiStartRefresh(_Inout_ EPI_DSI* pDsi, _In_ const EPI_HW_RESOURCES* pRes, ULONG Mode)
+{
+    PAGED_CODE();
+    pDsi->ActiveRefreshHz = EPI_REFRESH_DEFAULT_HZ;
+    pDsi->PanelRefreshHz = EPI_REFRESH_DEFAULT_HZ;
+    if (Mode == 0 || !pDsi->Ready || pRes->MdpLength < EPI_INTF1_REG_OFF + EPI_INTF1_REG_SIZE) { return; }
+    PHYSICAL_ADDRESS pa;
+    pa.QuadPart = pRes->MdpBase.QuadPart + EPI_INTF1_TE_CFG_OFF;
+    pDsi->Tear = static_cast<volatile ULONG*>(MmMapIoSpaceEx(pa, EPI_INTF1_TE_CFG_SIZE, PAGE_READWRITE | PAGE_NOCACHE));
+    if (pDsi->Tear != NULL) { pDsi->TeConfig = Rd(pDsi->Tear, 0); }
+    pDsi->RefreshMask = (Mode == 2) ? EPI_REFRESH_ALL : (pDsi->LinkMask | EPI_REFRESH_60);
+    pDsi->RefreshMode = Mode;
+}
+
+VOID EpiDsiStop(_Inout_ EPI_DSI* pDsi)
+{
+    PAGED_CODE();
+    if (pDsi->Regs == NULL && pDsi->Buf == NULL) { return; }
+    ExAcquireFastMutex(&pDsi->Lock);
+    EpiDsiStopRefreshLocked(pDsi);
+    pDsi->RefreshMode = 0;
+    pDsi->RefreshMask = 0;
+    pDsi->Ready = FALSE;
+    pDsi->Enabled = FALSE;
+    if (pDsi->Tear != NULL) { MmUnmapIoSpace((PVOID)pDsi->Tear, EPI_INTF1_TE_CFG_SIZE); }
+    pDsi->Tear = NULL;
+    // After a DMA timeout the engine may still own the page: leak it rather than free memory under DMA.
+    if (pDsi->Buf != NULL && !pDsi->DmaTimedOut)
+    {
+        MmFreeContiguousMemorySpecifyCache(pDsi->Buf, PAGE_SIZE, MmNonCached);
+    }
+    pDsi->Buf = NULL;
+    if (pDsi->Regs != NULL) { MmUnmapIoSpace((PVOID)pDsi->Regs, EPI_DSI0_SIZE); }
+    pDsi->Regs = NULL;
+    ExReleaseFastMutex(&pDsi->Lock);
 }
 
 // DCS short write, 0 parameters (DT=0x05, VC0, flags=0x80 last short packet). Caller holds pDsi->Lock.
@@ -188,6 +296,8 @@ NTSTATUS EpiDsiSendBrightness(_Inout_ EPI_DSI* pDsi, ULONG Level)
         st = STATUS_SUCCESS;
         goto out;
     }
+    st = EpiDsiUserPageLocked(pDsi);
+    if (!NT_SUCCESS(st)) { goto out; }
     st = EpiDsiSendBrightnessLocked(pDsi, Level);
 
 out:
@@ -225,6 +335,8 @@ NTSTATUS EpiDsiSetPanelPower(_Inout_ EPI_DSI* pDsi, BOOLEAN On)
     if (!On)
     {
         if (pDsi->PanelOff) { goto out; }
+        st = EpiDsiUserPageLocked(pDsi);
+        if (!NT_SUCCESS(st)) { goto out; }
         // RM692E5 DSITermSequence: DCS 0x28 DISPLAY_OFF -> 20 ms -> DCS 0x10 SLEEP_IN -> 120 ms.
         st = EpiDsiSendDcsShortLocked(pDsi, 0x28);
         if (!NT_SUCCESS(st)) { goto out; }
@@ -238,11 +350,15 @@ NTSTATUS EpiDsiSetPanelPower(_Inout_ EPI_DSI* pDsi, BOOLEAN On)
     else
     {
         if (!pDsi->PanelOff) { goto out; }
-        // RM692E5 wake: DCS 0x11 SLEEP_OUT -> 60 ms (PCFG 0x32=50ms + margin) -> restore brightness -> DCS 0x29 DISPLAY_ON.
+        // RM692E5 wake: DCS 0x11 SLEEP_OUT -> 60 ms (PCFG 0x32=50ms + margin) -> refresh rate (if not 60 Hz)
+        // -> restore brightness -> DCS 0x29 DISPLAY_ON.
+        st = EpiDsiUserPageLocked(pDsi);
+        if (!NT_SUCCESS(st)) { goto out; }
         st = EpiDsiSendDcsShortLocked(pDsi, 0x11);
         if (!NT_SUCCESS(st)) { goto out; }
         EpiDsiDelayMs(60);
-        (void)EpiDsiSendBrightnessLocked(pDsi, pDsi->Level);
+        EpiDsiWakeRefreshLocked(pDsi);
+        if (NT_SUCCESS(EpiDsiUserPageLocked(pDsi))) { (void)EpiDsiSendBrightnessLocked(pDsi, pDsi->Level); }
         st = EpiDsiSendDcsShortLocked(pDsi, 0x29);
         if (!NT_SUCCESS(st)) { goto out; }
         EpiDsiDelayMs(20);

@@ -204,6 +204,34 @@ static VOID AsyncFlipTests(VOID)
     CHECK(g_Crtc == 0x2000 && g_S.Pending == EPI_W4B_IDLE && g_S.Trace.Good == 0, "forced flip is not counted as good");
 }
 
+// One flip per frame at 60, 90 and 120 Hz and across live rate changes: every VSync report completes the flip before it,
+// and a pause of the worker (CommitVidPn holds ScanLock while the panel switches) is not taken for a stuck flip.
+static VOID RefreshRateTests(VOID)
+{
+    ResetFlip();
+    const ULONG periods[] = { 166667, 111111, 83333, 166667, 83333 };   // 100 ns
+    ULONG n = 0;
+    for (const ULONG period : periods)
+    {
+        for (ULONG i = 0; i < 6; ++i) { HwFrame(); VsyncReport(); HwLatch(); g_Now += period; }   // the switch, about 100 ms
+        CHECK(!EpiW4bStuck(&g_S), "pause is not a stuck flip");
+        for (ULONG i = 0; i < 300; ++i, ++n)
+        {
+            const LONGLONG address = 0x2000 + n;
+            CHECK(g_S.Pending == EPI_W4B_IDLE, "previous flip complete");
+            CHECK(!EpiW4bStuck(&g_S), "no stuck flip");
+            g_Now += 20000;                                             // the worker starts the flip 2 ms into the frame
+            EpiW4bBeginFlip(&g_S, 0x90000000UL + (n % 3) * 0x9E3400UL, address);
+            g_Now += period - 20000;
+            HwFrame(); VsyncReport();
+            CHECK(g_Crtc == address, "flip reported with the next frame");
+            HwLatch();
+        }
+    }
+    CHECK(g_S.Trace.IsrGood == n && g_S.Trace.Good == n && g_S.Trace.IsrSameFrame == 0, "one flip per frame");
+    CHECK(g_S.Trace.MaxUs <= 16667, "flip latency within one 60 Hz frame");
+}
+
 int main()
 {
     // 1. Preconditions clean vs each individual failure bit
@@ -259,6 +287,7 @@ int main()
 
     // 6. Asynchronous flips
     AsyncFlipTests();
+    RefreshRateTests();
 
     if (g_Fail == 0) { std::printf("w4b_test: PASS (all checks)\n"); }
     return g_Fail ? 1 : 0;

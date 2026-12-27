@@ -409,8 +409,9 @@ private:
                                   CONST D3DKMDT_VIDPN_PRESENT_PATH* pPath);
 
 
-    // Add the current mode to the given monitor source mode set
-    NTSTATUS AddSingleMonitorMode(_In_ CONST DXGKARG_RECOMMENDMONITORMODES* CONST pRecommendMonitorModes);
+    // Add the current mode to the given monitor source mode set. Hz: 60 is the panel's own mode (preferred), 90 / 120 the
+    // same mode at a higher refresh rate.
+    NTSTATUS AddSingleMonitorMode(_In_ CONST DXGKARG_RECOMMENDMONITORMODES* CONST pRecommendMonitorModes, ULONG Hz);
 
 
     // Add the current mode to the given VidPn source mode set
@@ -422,7 +423,11 @@ private:
     NTSTATUS AddSingleTargetMode(_In_ CONST DXGK_VIDPNTARGETMODESET_INTERFACE* pVidPnTargetModeSetInterface,
                                  D3DKMDT_HVIDPNTARGETMODESET hVidPnTargetModeSet,
                                  _In_opt_ CONST D3DKMDT_VIDPN_SOURCE_MODE* pVidPnPinnedSourceModeInfo,
-                                 D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId);
+                                 D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId,
+                                 ULONG Hz);
+
+    // Epinephrine: switch the panel to the refresh rate of the target mode pinned in a VidPn that is being committed.
+    VOID EpiCommitRefreshRate(D3DKMDT_HVIDPN hVidPn, D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId);
 
     // Check that the hardware the driver is running on is hardware it is capable of driving.
     NTSTATUS CheckHardware();

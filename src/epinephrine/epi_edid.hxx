@@ -28,3 +28,8 @@ enum
 // MissingTag receives the index of the first missing required tag (or -1).
 int EpiEdidFromPanelXml(const char* Xml, unsigned int XmlLen,
                         unsigned char Edid[EPI_EDID_SIZE], EPI_PANEL_TIMING* Timing, int* MissingTag);
+
+// Adds the refresh rates of RateMask (EPI_REFRESH_*, epi_refresh.hxx) to an EDID made by EpiEdidFromPanelXml: 120 Hz in
+// the second and 90 Hz in the fourth descriptor, same timing as DTD1 with a higher pixel clock. DTD1 (60 Hz, preferred)
+// and the product name stay, no extension block. Returns the rates now in the EDID; 0 = EDID not touched (DTD1 is not 60 Hz).
+unsigned int EpiEdidAddRefreshRates(unsigned char Edid[EPI_EDID_SIZE], const EPI_PANEL_TIMING* Timing, unsigned int RateMask);

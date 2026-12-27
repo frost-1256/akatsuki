@@ -3,7 +3,9 @@
 // Layout follows what qcdxkm7325 produced on spacewar (golden EDID of monitor SHP1C70, 2026-11-07):
 //   base block EDID 1.x, header/vendor/chromaticity straight from the 'EDID Configuration' group,
 //   no established/standard timings, DTD1 = panel active timing, DTD2 dummy, DTD3 = name (0xFC), DTD4 dummy.
+//   EpiEdidAddRefreshRates replaces the dummies with the 120 Hz and 90 Hz timings.
 #include "epi_edid.hxx"
+#include "epi_refresh.hxx"
 
 #ifdef _KERNEL_MODE
 #pragma code_seg("PAGE")
@@ -113,6 +115,21 @@ void DummyDescriptor(unsigned char* d)
     d[3] = 0x10;
 }
 
+// Pixel clock in 10 kHz units (truncated) for a refresh rate in 16.16 fixed point.
+unsigned long long PixelClock10kHz(const EPI_PANEL_TIMING* t, unsigned int refreshQ16)
+{
+    const unsigned long long htotal = t->HActive + t->HFrontPorch + t->HBackPorch + t->HSyncPulse;
+    const unsigned long long vtotal = t->VActive + t->VFrontPorch + t->VBackPorch + t->VSyncPulse;
+    return ((htotal * vtotal * refreshQ16) >> 16) / 10000ull;
+}
+
+void SetChecksum(unsigned char* e)
+{
+    unsigned int sum = 0;
+    for (int i = 0; i < 127; ++i) { sum += e[i]; }
+    e[127] = (unsigned char)((256 - (sum & 0xFF)) & 0xFF);
+}
+
 } // namespace
 
 int EpiEdidFromPanelXml(const char* Xml, unsigned int XmlLen,
@@ -144,9 +161,7 @@ int EpiEdidFromPanelXml(const char* Xml, unsigned int XmlLen,
 
     const unsigned int hblank = Timing->HFrontPorch + Timing->HBackPorch + Timing->HSyncPulse;
     const unsigned int vblank = Timing->VFrontPorch + Timing->VBackPorch + Timing->VSyncPulse;
-    const unsigned long long htotal = Timing->HActive + hblank;
-    const unsigned long long vtotal = Timing->VActive + vblank;
-    const unsigned long long pclk10k = ((htotal * vtotal * Timing->RefreshQ16) >> 16) / 10000ull;
+    const unsigned long long pclk10k = PixelClock10kHz(Timing, Timing->RefreshQ16);
     const unsigned int hmm = v[T_HSizeCm] * 10, vmm = v[T_VSizeCm] * 10;
     if (Timing->HActive == 0 || Timing->VActive == 0 || Timing->RefreshQ16 == 0 ||
         Timing->HActive > 0xFFF || hblank > 0xFFF || Timing->VActive > 0xFFF || vblank > 0xFFF ||
@@ -203,8 +218,25 @@ int EpiEdidFromPanelXml(const char* Xml, unsigned int XmlLen,
     DummyDescriptor(e + 108);
 
     e[126] = 0;                                                   // no extension blocks
-    unsigned int sum = 0;
-    for (int i = 0; i < 127; ++i) { sum += e[i]; }
-    e[127] = (unsigned char)((256 - (sum & 0xFF)) & 0xFF);
+    SetChecksum(e);
     return EPI_EDID_OK;
+}
+
+unsigned int EpiEdidAddRefreshRates(unsigned char Edid[EPI_EDID_SIZE], const EPI_PANEL_TIMING* Timing, unsigned int RateMask)
+{
+    if (Timing->RefreshQ16 != EPI_REFRESH_DEFAULT_HZ << 16) { return 0; }
+    static const struct { unsigned int Bit, Hz, Offset; } slots[] = { { EPI_REFRESH_120, 120, 72 }, { EPI_REFRESH_90, 90, 108 } };
+    unsigned int added = EPI_REFRESH_60;
+    for (const auto& s : slots)
+    {
+        const unsigned long long pclk10k = PixelClock10kHz(Timing, s.Hz << 16);
+        if ((RateMask & s.Bit) == 0 || pclk10k == 0 || pclk10k > 0xFFFF) { continue; }
+        unsigned char* d = Edid + s.Offset;
+        for (unsigned int i = 2; i < 18; ++i) { d[i] = Edid[54 + i]; }
+        d[0] = (unsigned char)(pclk10k & 0xFF);
+        d[1] = (unsigned char)(pclk10k >> 8);
+        added |= s.Bit;
+    }
+    SetChecksum(Edid);
+    return added;
 }

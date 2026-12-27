@@ -24,7 +24,8 @@
 #define EPI_VSYNC_WATCH_100NS    200000     // hardware mode while armed: watchdog every 20 ms
 
 // Hardware-mode guards.
-#define EPI_HWVSYNC_STORM_LIMIT  200        // frame interrupts per second; above it the enable is cleared in the ISR
+#define EPI_HWVSYNC_STORM_LIMIT  260        // frame interrupts per second (panel: up to 120); above it the enable is
+                                            // cleared in the ISR
 #define EPI_HWVSYNC_WATCH_FRAMES 5          // frames after arming with no interrupt -> disarm (line not delivered)
 
 // HwFailed reasons (recorded in EpiDiag)

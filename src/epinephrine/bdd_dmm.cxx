@@ -104,7 +104,16 @@ NTSTATUS BASIC_DISPLAY_DRIVER::RecommendMonitorModes(_In_ CONST DXGKARG_RECOMMEN
     // This is always called to recommend modes for the monitor. The sample driver doesn't provide EDID for a monitor, so 
     // the OS prefills the list with default monitor modes. Since the required mode might not be in the list, it should 
     // be provided as a recommended mode.
-    return AddSingleMonitorMode(pRecommendMonitorModes);
+    const NTSTATUS Status = AddSingleMonitorMode(pRecommendMonitorModes, EPI_REFRESH_DEFAULT_HZ);
+    // Epinephrine: the higher rates are optional, a rejected one must not take the 60 Hz mode with it.
+    for (UINT i = 1; NT_SUCCESS(Status) && i < EPI_REFRESH_COUNT; ++i)
+    {
+        if (m_Dsi.RefreshMask & g_EpiRefreshRates[i].Bit)
+        {
+            (void)AddSingleMonitorMode(pRecommendMonitorModes, g_EpiRefreshRates[i].Hz);
+        }
+    }
+    return Status;
 }
 
 // Tell DMM about all the modes, etc. that are supported
@@ -279,11 +288,20 @@ NTSTATUS BASIC_DISPLAY_DRIVER::EnumVidPnCofuncModality(_In_ CONST DXGKARG_ENUMVI
                     break;
                 }
 
-                Status = AddSingleTargetMode(pVidPnTargetModeSetInterface, hVidPnTargetModeSet, pVidPnPinnedSourceModeInfo, pVidPnPresentPath->VidPnSourceId);
+                Status = AddSingleTargetMode(pVidPnTargetModeSetInterface, hVidPnTargetModeSet, pVidPnPinnedSourceModeInfo, pVidPnPresentPath->VidPnSourceId, EPI_REFRESH_DEFAULT_HZ);
 
                 if (!NT_SUCCESS(Status))
                 {
                     break;
+                }
+
+                // Epinephrine: the higher rates are optional, a rejected one must not take the 60 Hz mode with it.
+                for (UINT i = 1; i < EPI_REFRESH_COUNT; ++i)
+                {
+                    if (m_Dsi.RefreshMask & g_EpiRefreshRates[i].Bit)
+                    {
+                        (void)AddSingleTargetMode(pVidPnTargetModeSetInterface, hVidPnTargetModeSet, pVidPnPinnedSourceModeInfo, pVidPnPresentPath->VidPnSourceId, g_EpiRefreshRates[i].Hz);
+                    }
                 }
 
                 // Give DMM back the source modes just populated
@@ -525,6 +543,11 @@ NTSTATUS BASIC_DISPLAY_DRIVER::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN* CONST
     if (pCommitVidPn->Flags.PathPoweredOff)
     {
         // Ignore the commitVidPn call for the mode change notification when monitor is in power off state.
+        // Epinephrine: except for the refresh rate, which the wake sequence of the panel sends (nothing is sent now).
+        if (m_Dsi.PanelOff)
+        {
+            EpiCommitRefreshRate(pCommitVidPn->hFunctionalVidPn, pCommitVidPn->AffectedVidPnSourceId);
+        }
         Status = STATUS_SUCCESS;
         goto CommitVidPnExit;
     }
@@ -660,6 +683,9 @@ NTSTATUS BASIC_DISPLAY_DRIVER::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN* CONST
         pVidPnPresentPath = NULL; // Successfully released it
     }
 
+    // A failed switch leaves a working picture at the old rate: it is recorded (RefreshFails), not returned.
+    EpiCommitRefreshRate(pCommitVidPn->hFunctionalVidPn, pCommitVidPn->AffectedVidPnSourceId);
+
 CommitVidPnExit:
 
     NTSTATUS TempStatus;
@@ -714,6 +740,55 @@ NTSTATUS BASIC_DISPLAY_DRIVER::UpdateActiveVidPnPresentPath(_In_ CONST DXGKARG_U
 //
 // Private BDD DMM functions
 //
+
+VOID BASIC_DISPLAY_DRIVER::EpiCommitRefreshRate(D3DKMDT_HVIDPN hVidPn, D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId)
+{
+    PAGED_CODE();
+
+    if (m_Dsi.RefreshMode == 0) { return; }
+
+    CONST DXGK_VIDPN_INTERFACE* pVidPn = NULL;
+    CONST DXGK_VIDPNTOPOLOGY_INTERFACE* pTopology = NULL;
+    CONST DXGK_VIDPNTARGETMODESET_INTERFACE* pModeSet = NULL;
+    CONST D3DKMDT_VIDPN_TARGET_MODE* pMode = NULL;
+    D3DKMDT_HVIDPNTOPOLOGY hTopology = 0;
+    D3DKMDT_HVIDPNTARGETMODESET hModeSet = 0;
+    D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId = D3DDDI_ID_UNINITIALIZED;
+
+    NTSTATUS Status = m_DxgkInterface.DxgkCbQueryVidPnInterface(hVidPn, DXGK_VIDPN_INTERFACE_VERSION_V1, &pVidPn);
+    if (NT_SUCCESS(Status)) { Status = pVidPn->pfnGetTopology(hVidPn, &hTopology, &pTopology); }
+    if (NT_SUCCESS(Status)) { Status = pTopology->pfnEnumPathTargetsFromSource(hTopology, SourceId, 0, &TargetId); }
+    if (NT_SUCCESS(Status)) { Status = pVidPn->pfnAcquireTargetModeSet(hVidPn, TargetId, &hModeSet, &pModeSet); }
+    if (!NT_SUCCESS(Status))
+    {
+        EpiTrace(L"Rate vidpn st%X", (ULONG)Status);
+        return;
+    }
+
+    UINT Num = 0, Den = 0;
+    Status = pModeSet->pfnAcquirePinnedModeInfo(hModeSet, &pMode);   // success without a mode: none is pinned
+    if (NT_SUCCESS(Status) && pMode != NULL)
+    {
+        Num = pMode->VideoSignalInfo.VSyncFreq.Numerator;
+        Den = pMode->VideoSignalInfo.VSyncFreq.Denominator;
+        (void)pModeSet->pfnReleaseModeInfo(hModeSet, pMode);
+    }
+    (void)pVidPn->pfnReleaseTargetModeSet(hVidPn, hModeSet);
+
+    const ULONG Hz = EpiRefreshFromFrequency(Num, Den);
+    const ULONG Old = m_Dsi.ActiveRefreshHz;
+    if (Hz == 0)
+    {
+        EpiTrace(L"Rate v%u/%u keep%u st%X", Num, Den, Old, (ULONG)Status);
+        return;
+    }
+    Status = EpiDsiSetRefreshRate(&m_Dsi, Hz);
+    if (Hz != Old || !NT_SUCCESS(Status))
+    {
+        EpiTrace(L"Rate %u->%u st%X off%u te%X idle%u done%u", Old, Hz, (ULONG)Status, (ULONG)m_Dsi.PanelOff,
+                 m_Dsi.TeConfig, m_Dsi.LastIdleUs, m_Dsi.LastDoneUs);
+    }
+}
 
 NTSTATUS BASIC_DISPLAY_DRIVER::SetSourceModeAndPath(CONST D3DKMDT_VIDPN_SOURCE_MODE* pSourceMode,
                                                     CONST D3DKMDT_VIDPN_PRESENT_PATH* pPath)
@@ -975,8 +1050,9 @@ NTSTATUS BASIC_DISPLAY_DRIVER::AddSingleSourceMode(_In_ CONST DXGK_VIDPNSOURCEMO
 // - Frequencies: only with VSync control (g_EpiSoftVsync). A display-only driver without it must leave
 //   VSyncFreq / HSyncFreq / PixelRate D3DKMDT_FREQUENCY_NOTSPECIFIED (pfnAddMode rejects any of them with
 //   STATUS_GRAPHICS_INVALID_FREQUENCY, black screen; bisected 2026-11-07), and one with it must specify them.
-//   Refresh is the PCFG DSIRefreshRate (60 Hz on spacewar), or 60 Hz when the panel is unknown.
-static VOID EpiApplyPanelSignal(_In_ const EPI_PANEL* pPanel, _In_ const DXGK_DISPLAY_INFORMATION* pDispInfo,
+//   Refresh is the PCFG DSIRefreshRate (60 Hz on spacewar), or 60 Hz when the panel is unknown. Hz other than 60 is
+//   one of the rates in m_Dsi.RefreshMask: same timing, higher clocks.
+static VOID EpiApplyPanelSignal(_In_ const EPI_PANEL* pPanel, _In_ const DXGK_DISPLAY_INFORMATION* pDispInfo, ULONG Hz,
                                 _Inout_ D3DKMDT_VIDEO_SIGNAL_INFO* pSignal)
 {
     PAGED_CODE();
@@ -997,7 +1073,8 @@ static VOID EpiApplyPanelSignal(_In_ const EPI_PANEL* pPanel, _In_ const DXGK_DI
     {
         return;
     }
-    const UINT vsyncMilliHz = (panel && t.RefreshQ16 != 0) ? (UINT)(((UINT64)t.RefreshQ16 * 1000) >> 16) : 60000;
+    const UINT vsyncMilliHz = (Hz != EPI_REFRESH_DEFAULT_HZ) ? Hz * 1000 :
+                              (panel && t.RefreshQ16 != 0) ? (UINT)(((UINT64)t.RefreshQ16 * 1000) >> 16) : 60000;
     pSignal->VSyncFreq.Numerator = vsyncMilliHz;
     pSignal->VSyncFreq.Denominator = 1000;
     pSignal->HSyncFreq.Numerator = vtotal * vsyncMilliHz;
@@ -1009,7 +1086,8 @@ static VOID EpiApplyPanelSignal(_In_ const EPI_PANEL* pPanel, _In_ const DXGK_DI
 NTSTATUS BASIC_DISPLAY_DRIVER::AddSingleTargetMode(_In_ CONST DXGK_VIDPNTARGETMODESET_INTERFACE* pVidPnTargetModeSetInterface,
                                                    D3DKMDT_HVIDPNTARGETMODESET hVidPnTargetModeSet,
                                                    _In_opt_ CONST D3DKMDT_VIDPN_SOURCE_MODE* pVidPnPinnedSourceModeInfo,
-                                                   D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId)
+                                                   D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId,
+                                                   ULONG Hz)
 {
     PAGED_CODE();
 
@@ -1033,9 +1111,9 @@ NTSTATUS BASIC_DISPLAY_DRIVER::AddSingleTargetMode(_In_ CONST DXGK_VIDPNTARGETMO
     pVidPnTargetModeInfo->VideoSignalInfo.HSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
     pVidPnTargetModeInfo->VideoSignalInfo.PixelRate = D3DKMDT_FREQUENCY_NOTSPECIFIED;
     pVidPnTargetModeInfo->VideoSignalInfo.ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
-    EpiApplyPanelSignal(&m_Panel, &m_CurrentModes[SourceId].DispInfo, &pVidPnTargetModeInfo->VideoSignalInfo);
-    // We add this as PREFERRED since it is the only supported target
-    pVidPnTargetModeInfo->Preference = D3DKMDT_MP_PREFERRED;
+    EpiApplyPanelSignal(&m_Panel, &m_CurrentModes[SourceId].DispInfo, Hz, &pVidPnTargetModeInfo->VideoSignalInfo);
+    // The 60 Hz mode is what UEFI set up and what a cold boot starts with
+    pVidPnTargetModeInfo->Preference = (Hz == EPI_REFRESH_DEFAULT_HZ) ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
 
     Status = pVidPnTargetModeSetInterface->pfnAddMode(hVidPnTargetModeSet, pVidPnTargetModeInfo);
     EpiTrace(L"AddTgt tot%ux%u act%ux%u v%u/%u h%u/%u pr%I64u st%X",
@@ -1069,7 +1147,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::AddSingleTargetMode(_In_ CONST DXGK_VIDPNTARGETMO
 }
 
 
-NTSTATUS BASIC_DISPLAY_DRIVER::AddSingleMonitorMode(_In_ CONST DXGKARG_RECOMMENDMONITORMODES* CONST pRecommendMonitorModes)
+NTSTATUS BASIC_DISPLAY_DRIVER::AddSingleMonitorMode(_In_ CONST DXGKARG_RECOMMENDMONITORMODES* CONST pRecommendMonitorModes, ULONG Hz)
 {
     PAGED_CODE();
 
@@ -1095,11 +1173,11 @@ NTSTATUS BASIC_DISPLAY_DRIVER::AddSingleMonitorMode(_In_ CONST DXGKARG_RECOMMEND
     pMonitorSourceMode->VideoSignalInfo.HSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
     pMonitorSourceMode->VideoSignalInfo.PixelRate = D3DKMDT_FREQUENCY_NOTSPECIFIED;
     pMonitorSourceMode->VideoSignalInfo.ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
-    EpiApplyPanelSignal(&m_Panel, &m_CurrentModes[CorrespondingSourceId].DispInfo, &pMonitorSourceMode->VideoSignalInfo);
+    EpiApplyPanelSignal(&m_Panel, &m_CurrentModes[CorrespondingSourceId].DispInfo, Hz, &pMonitorSourceMode->VideoSignalInfo);
 
-    // We set the preference to PREFERRED since this is the only supported mode
+    // PREFERRED: the 60 Hz mode only
     pMonitorSourceMode->Origin = D3DKMDT_MCO_DRIVER;
-    pMonitorSourceMode->Preference = D3DKMDT_MP_PREFERRED;
+    pMonitorSourceMode->Preference = (Hz == EPI_REFRESH_DEFAULT_HZ) ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
     pMonitorSourceMode->ColorBasis = D3DKMDT_CB_SRGB;
     pMonitorSourceMode->ColorCoeffDynamicRanges.FirstChannel = 8;
     pMonitorSourceMode->ColorCoeffDynamicRanges.SecondChannel = 8;

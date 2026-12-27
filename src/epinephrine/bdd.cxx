@@ -211,24 +211,65 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
         ULONG mode = 0;
         ULONG level = 0;
         ULONG panelPwr = 1;
+        // EpiDynamicRefresh: 0 = 60 Hz only, 1 = also offer 90 / 120 Hz if the DSI link can carry them (default),
+        // 2 = offer all three whatever the link can carry, this start only (test).
+        ULONG refresh = 0;
         if (NT_SUCCESS(EpiOpenDiag(m_DeviceInfo.PhysicalDeviceObject, &hParams, &hDiag)))
         {
             mode = EpiQueryDword(hParams, L"EpiBrightness", 0);
             level = EpiQueryDword(hParams, L"EpiBrightTest", 0);
             panelPwr = EpiQueryDword(hParams, L"EpiPanelPower", 1);
+            refresh = EpiQueryDword(hParams, L"EpiDynamicRefresh", 1);
+            if (refresh == 2)
+            {
+                // One shot: only when the reset is on disk, so that a bad mode cannot come back at the next boot.
+                if (!NT_SUCCESS(EpiSetDword(hParams, L"EpiDynamicRefresh", 1)) || !NT_SUCCESS(ZwFlushKey(hParams))) { refresh = 1; }
+            }
+            else if (refresh != 0) { refresh = 1; }
             if (mode == 2) { EpiSetDword(hParams, L"EpiBrightness", 0); }
             if (level != 0) { EpiSetDword(hParams, L"EpiBrightTest", 0); }
             if (mode == 2 || level != 0) { ZwFlushKey(hParams); }
             ZwClose(hDiag);
             ZwClose(hParams);
         }
-        if (mode == 1 || mode == 2 || panelPwr != 0 || (level != 0 && level <= EPI_BL_MAX_LEVEL))
+        // Several rates need VSync control (real frequencies in the modes) and the 60 Hz panel timing of the POST mode.
+        if (!g_EpiSoftVsync || !m_Panel.Valid || m_Panel.Timing.RefreshQ16 != EPI_REFRESH_DEFAULT_HZ << 16 ||
+            m_Panel.Timing.HActive != m_CurrentModes[0].DispInfo.Width ||
+            m_Panel.Timing.VActive != m_CurrentModes[0].DispInfo.Height)
+        {
+            refresh = 0;
+        }
+        if (mode == 1 || mode == 2 || panelPwr != 0 || refresh != 0 || (level != 0 && level <= EPI_BL_MAX_LEVEL))
         {
             NTSTATUS dst = EpiDsiStart(&m_Dsi, &m_EpiRes);
             m_Dsi.Enabled = (m_Dsi.Ready && (mode == 1 || mode == 2)) ? TRUE : FALSE;
             m_Dsi.PanelPowerEnabled = (m_Dsi.Ready && panelPwr != 0) ? TRUE : FALSE;
             EpiTrace(L"DsiStart st%X ready%u bl%u pp%u", (ULONG)dst, (ULONG)m_Dsi.Ready,
                      (ULONG)m_Dsi.Enabled, (ULONG)m_Dsi.PanelPowerEnabled);
+            if (NT_SUCCESS(dst))
+            {
+                if (refresh != 0 && NT_SUCCESS(EpiOpenDiag(m_DeviceInfo.PhysicalDeviceObject, &hParams, &hDiag)))
+                {
+                    EpiDsiAuditLink(&m_Dsi, &m_EpiRes, hParams, hDiag);
+                    ZwClose(hDiag);
+                    ZwClose(hParams);
+                }
+                EpiDsiStartRefresh(&m_Dsi, &m_EpiRes, refresh);
+                EpiTrace(L"Link boost%X step%u det%X mdp%u kHz div%u sent%u us of %u", m_Dsi.BoostStatus, m_Dsi.BoostStep,
+                         m_Dsi.BoostDetail, m_Dsi.MdpKhz, m_Dsi.PllOutDiv, m_Dsi.MeasuredUs, m_Dsi.PeriodUs);
+            }
+            if (m_Panel.Valid && (m_Dsi.RefreshMask & ~EPI_REFRESH_60) != 0)
+            {
+                EpiEdidAddRefreshRates(m_Panel.Edid, &m_Panel.Timing, m_Dsi.RefreshMask);
+                if (NT_SUCCESS(EpiOpenDiag(m_DeviceInfo.PhysicalDeviceObject, &hParams, &hDiag)))
+                {
+                    EpiSetValue(hDiag, L"Edid", REG_BINARY, m_Panel.Edid, EPI_EDID_SIZE);
+                    ZwClose(hDiag);
+                    ZwClose(hParams);
+                }
+            }
+            EpiTrace(L"Refresh mode%u mask%X link%u kHz frame%u us te%X", m_Dsi.RefreshMode, m_Dsi.RefreshMask,
+                     m_Dsi.LinkKhz, m_Dsi.TransferUs, m_Dsi.TeConfig);
             if (m_Dsi.Ready && level != 0 && level <= EPI_BL_MAX_LEVEL)
             {
                 NTSTATUS bst = EpiDsiSendBrightness(&m_Dsi, level);
@@ -278,6 +319,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
             return wst;
         }
     }
+    m_Flags.EDID_Attempted = FALSE;   // m_Panel.Edid was made again above
     m_Flags.DriverStarted = TRUE;
     EpiWddmSetIsrInterface(&m_DxgkInterface);   // W-3b: EpiWddmSyncIsr from here until StopDevice
     *pNumberOfViews = MAX_VIEWS;

@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <vector>
 #include "../../src/epinephrine/epi_edid.hxx"
+#include "../../src/epinephrine/epi_refresh.hxx"
 
 static std::vector<char> ReadAll(const char* path)
 {
@@ -12,6 +13,52 @@ static std::vector<char> ReadAll(const char* path)
     char tmp[4096]; size_t n;
     while ((n = fread(tmp, 1, sizeof(tmp), f)) > 0) { b.insert(b.end(), tmp, tmp + n); }
     fclose(f); return b;
+}
+
+// Multi-rate EDID: DTD1 60, DTD2 120, DTD3 name, DTD4 90 Hz.
+static int TestRates(const unsigned char* base, const EPI_PANEL_TIMING& t)
+{
+    int bad = 0;
+    auto check = [&bad](bool ok, const char* what) { if (!ok) { printf("  FAIL %s\n", what); ++bad; } };
+    auto clock = [](const unsigned char* d) { return (unsigned int)(d[0] | (d[1] << 8)); };
+    auto same = [](const unsigned char* a, const unsigned char* b, int from, int to)
+    { for (int i = from; i < to; ++i) { if (a[i] != b[i]) { return false; } } return true; };
+    const unsigned int total = 1181 * 2453;
+    for (unsigned int mask = 0; mask <= EPI_REFRESH_ALL; ++mask)
+    {
+        unsigned char e[EPI_EDID_SIZE];
+        for (int i = 0; i < EPI_EDID_SIZE; ++i) { e[i] = base[i]; }
+        check(EpiEdidAddRefreshRates(e, &t, mask) == (mask | EPI_REFRESH_60), "returned rates");
+        unsigned int sum = 0;
+        for (unsigned char b : e) { sum += b; }
+        check((sum & 0xFF) == 0, "checksum");
+        check(same(e, base, 0, 72), "header and DTD1 unchanged");
+        check(clock(e + 54) == total * 60ull / 10000, "60 Hz clock");
+        check(same(e, base, 90, 108) && e[93] == 0xFC, "product name unchanged");
+        check(e[126] == 0, "no extension block");
+        const struct { unsigned int Bit, Hz, Offset; } slot[] = { { EPI_REFRESH_120, 120, 72 }, { EPI_REFRESH_90, 90, 108 } };
+        for (const auto& s : slot)
+        {
+            if (mask & s.Bit)
+            {
+                const unsigned int c = clock(e + s.Offset);
+                check(c == (unsigned long long)total * s.Hz / 10000, "pixel clock");
+                check(same(e + 56, e + s.Offset + 2, 0, 16), "same timing as DTD1");
+                check(EpiRefreshFromFrequency(c * 10000u, total) == s.Hz, "decoded rate");
+                if (mask == EPI_REFRESH_ALL) { printf("  %u Hz: pclk10k=%u (%.3f Hz)\n", s.Hz, c, c * 10000.0 / total); }
+            }
+            else { check(same(e + s.Offset, base + s.Offset, 0, 18), "dummy descriptor kept"); }
+        }
+        if ((mask & ~EPI_REFRESH_60) == 0) { check(same(e, base, 0, 128), "60 Hz only = old EDID"); }
+    }
+    unsigned char e[EPI_EDID_SIZE];
+    for (int i = 0; i < EPI_EDID_SIZE; ++i) { e[i] = base[i]; }
+    EPI_PANEL_TIMING other = t; other.RefreshQ16 = 120u << 16;
+    check(EpiEdidAddRefreshRates(e, &other, EPI_REFRESH_ALL) == 0 && same(e, base, 0, 128), "other base rate: not touched");
+    other = t; other.HActive = 0xFFF; other.VActive = 0xFFF;   // 120 Hz clock does not fit into a DTD
+    check((EpiEdidAddRefreshRates(e, &other, EPI_REFRESH_ALL) & EPI_REFRESH_120) == 0 && same(e + 72, base + 72, 0, 18), "clock overflow");
+    printf("rates: %s\n", bad == 0 ? "PASS" : "FAIL");
+    return bad;
 }
 
 int main(int argc, char** argv)
@@ -36,5 +83,5 @@ int main(int argc, char** argv)
     int diffs = 0;
     for (int i = 0; i < EPI_EDID_SIZE; ++i) { if (edid[i] != golden[i]) { printf("  diff @%3d syn=%02X gold=%02X\n", i, edid[i], golden[i]); ++diffs; } }
     printf("diffs=%d\n", diffs);
-    return diffs == 0 ? 0 : 1;
+    return diffs == 0 && TestRates(edid, t) == 0 ? 0 : 1;
 }
