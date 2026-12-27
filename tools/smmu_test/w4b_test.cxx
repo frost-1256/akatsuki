@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 
 typedef uint8_t  BOOLEAN;
 typedef uint32_t ULONG;
@@ -48,7 +49,9 @@ static VOID Interleave(VOID)
 static ULONG READ_REGISTER_ULONG(volatile ULONG* Reg) { Interleave(); return *Reg; }
 static VOID WRITE_REGISTER_ULONG(volatile ULONG* Reg, ULONG Val) { *Reg = Val; Interleave(); }
 static VOID KeMemoryBarrier(VOID) {}
-static VOID YieldProcessor(VOID) {}
+static ULONG g_Yields = 0, g_ReleaseAtYield = 0;   // the VSync report ends its claim after so many spins; 0: never
+static volatile LONG* g_Claim = nullptr;
+static VOID YieldProcessor(VOID);
 static ULONGLONG KeQueryInterruptTimePrecise(ULONGLONG* Qpc) { *Qpc = g_Now; return g_Now; }
 static LONG InterlockedExchange(volatile LONG* P, LONG V) { const LONG old = *P; *P = V; return old; }
 static LONG InterlockedCompareExchange(volatile LONG* P, LONG V, LONG C) { const LONG old = *P; if (old == C) { *P = V; } return old; }
@@ -88,6 +91,13 @@ static VOID ResetHw(VOID)
     g_FrameEveryMs = 2;
     g_MsElapsed = 0;
     g_OnAccess = nullptr;
+    g_Yields = g_ReleaseAtYield = 0; g_Claim = nullptr;
+}
+static VOID YieldProcessor(VOID)
+{
+    g_Now += 10;   // 1 us
+    if (++g_Yields == g_ReleaseAtYield) { *g_Claim = EPI_W4B_PENDING; }
+    if (g_Yields > 1000000UL) { std::printf("FAIL: endless spin\n"); std::exit(1); }
 }
 
 static EPI_W4B_STATE g_S;
@@ -204,6 +214,38 @@ static VOID AsyncFlipTests(VOID)
     CHECK(g_Crtc == 0x2000 && g_S.Pending == EPI_W4B_IDLE && g_S.Trace.Good == 0, "forced flip is not counted as good");
 }
 
+// The VSync report holds the claim (it is stuck in a register read): a thread gives up in time, with or without Force.
+static VOID ClaimDeadlineTests(VOID)
+{
+    for (int force = 0; force < 2; ++force)
+    {
+        ResetFlip();
+        EpiW4bBeginFlip(&g_S, 0x90000000UL, 0x2000);
+        HwFrame();
+        g_S.Pending = EPI_W4B_CLAIMED;
+        const ULONGLONG t0 = g_Now;
+        CHECK(EpiW4bTryComplete(&g_S, &g_Crtc, FALSE, force != 0) == FALSE, "busy claim is not completed");
+        CHECK(g_Yields != 0 && g_Now - t0 >= EPI_W4B_CLAIM_100NS && g_Now - t0 < 2 * EPI_W4B_CLAIM_100NS, "spin ends at the deadline");
+        CHECK(g_S.Pending == EPI_W4B_CLAIMED && g_Crtc == 0x1000 && g_S.Trace.Good == 0, "the claim stays with its owner");
+        g_MsElapsed = 0;
+        CHECK(EpiW4bFinishFlip(&g_S, &g_Crtc, EPI_W4B_BUSY_MS, force != 0) == FALSE && g_MsElapsed == EPI_W4B_BUSY_MS, "retries are bounded");
+        g_S.Pending = EPI_W4B_PENDING;   // the report returns after all
+        CHECK(EpiW4bFinishFlip(&g_S, &g_Crtc, EPI_W4B_BUSY_MS, force != 0) == TRUE && g_Crtc == 0x2000, "completed afterwards");
+    }
+    // The usual case: the report ends within a few microseconds.
+    ResetFlip();
+    EpiW4bBeginFlip(&g_S, 0x90000000UL, 0x2000);
+    HwFrame();
+    g_S.Pending = EPI_W4B_CLAIMED;
+    g_Claim = &g_S.Pending; g_ReleaseAtYield = 3;
+    CHECK(EpiW4bTryComplete(&g_S, &g_Crtc, FALSE, FALSE) == TRUE && g_Yields == 3 && g_Crtc == 0x2000, "short claim is waited for");
+    // The report itself never waits.
+    ResetFlip();
+    EpiW4bBeginFlip(&g_S, 0x90000000UL, 0x2000);
+    g_S.Pending = EPI_W4B_CLAIMED;
+    CHECK(EpiW4bTryComplete(&g_S, &g_Crtc, TRUE, FALSE) == FALSE && g_Yields == 0, "no spin at DIRQL");
+}
+
 // One flip per frame at 60, 90 and 120 Hz and across live rate changes: every VSync report completes the flip before it,
 // and a pause of the worker (CommitVidPn holds ScanLock while the panel switches) is not taken for a stuck flip.
 static VOID RefreshRateTests(VOID)
@@ -288,6 +330,7 @@ int main()
     // 6. Asynchronous flips
     AsyncFlipTests();
     RefreshRateTests();
+    ClaimDeadlineTests();
 
     if (g_Fail == 0) { std::printf("w4b_test: PASS (all checks)\n"); }
     return g_Fail ? 1 : 0;

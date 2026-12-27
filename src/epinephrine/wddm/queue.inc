@@ -64,7 +64,17 @@ static VOID EpiWddmRunPresent(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
 
 static VOID EpiWddmExecute(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
 {
-    if (S->Paging) { EpiWddmRunPaging(W, S); return; }
+    if (S->Paging)
+    {
+        // The fence completes all the same, for the reasons given below. The failure goes to EpiDiag.
+        const NTSTATUS st = EpiWddmRunPaging(W, S);
+        if (!NT_SUCCESS(st))
+        {
+            if (W->PagingFails == 0) { W->PagingFirstStatus = st; W->PagingFirstFence = S->Fence; }
+            ++W->PagingFails;
+        }
+        return;
+    }
     if (S->Kind == EPI_DMA_PRESENT) { EpiWddmRunPresent(W, S); EPI_COUNT(W, PresentDone); return; }
     // The fence of a render command buffer that did not run still completes, and the failure goes to its context,
     // where user mode reads it (EPI_ESCAPE_CONTEXT_STATUS) and reports a lost device. The other two ways that WDDM

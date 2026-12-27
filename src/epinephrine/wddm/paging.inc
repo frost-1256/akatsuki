@@ -368,21 +368,20 @@ static VOID EpiBatchUnmapSlot(_Inout_ EPI_WDDM* W, ULONG Slot, _In_opt_ PUCHAR S
 
 // Called only by the paging worker, while S's resident root/data are still owned
 // by the submission. No fence is reported until the GPU has returned/detached.
-static VOID EpiW2Transaction(EPI_WDDM* W,const EPI_DMA_SUB* S,ULONGLONG Va)
+static NTSTATUS EpiW2Transaction(EPI_WDDM* W,const EPI_DMA_SUB* S,ULONGLONG Va)
 {
-    if (W->T.W2Disabled) { return; }
-    KIRQL irql; KeAcquireSpinLock(&g_W2Lock,&irql);
-    const BOOLEAN ready=g_W2Open && g_W2Request==NULL;
-    KeReleaseSpinLock(&g_W2Lock,irql);
-    if (!ready || S->RootSeg!=0 || S->RootOffset==0 || (S->RootOffset&511)!=0 ||
-        S->RootOffset>=(1ULL<<36) || (Va&3)!=0 || Va>=(1ULL<<36)) { return; }
+    const NTSTATUS ready=EpiW2bReady();
+    if (!NT_SUCCESS(ready)) { return ready; }
+    if (W->T.W2Disabled) { return STATUS_DEVICE_NOT_READY; }
+    if (S->RootSeg!=0 || S->RootOffset==0 || (S->RootOffset&511)!=0 ||
+        S->RootOffset>=(1ULL<<36) || (Va&3)!=0 || Va>=(1ULL<<36)) { return STATUS_INVALID_PARAMETER; }
     BOOLEAN mapped=FALSE; ULONGLONG leaf=0; PUCHAR target=NULL; ULONG saved=0;
     if (Va!=0)
     {
-        if (W->W2TestedGeneration==S->RootGeneration) { return; }
+        if (W->W2TestedGeneration==S->RootGeneration) { return STATUS_SUCCESS; }
         target=EpiVaMap(W,S,Va,0,&mapped,&leaf);
-        if (target==NULL) { return; }
-        if (leaf&EPI_LPAE_AP_RO) { EpiUnmapPage(W,0,target,mapped); return; }
+        if (target==NULL) { return STATUS_ACCESS_VIOLATION; }
+        if (leaf&EPI_LPAE_AP_RO) { EpiUnmapPage(W,0,target,mapped); return STATUS_SUCCESS; }
         saved=*reinterpret_cast<ULONG*>(target);
         // Clean the entire containing cache line/page before device ownership.
         EpiW2Cache(reinterpret_cast<PVOID>(reinterpret_cast<ULONG_PTR>(target)&~(ULONG_PTR)(PAGE_SIZE-1)),PAGE_SIZE,FALSE);
@@ -391,6 +390,7 @@ static VOID EpiW2Transaction(EPI_WDDM* W,const EPI_DMA_SUB* S,ULONGLONG Va)
     request.Job.RootPa=S->RootOffset; request.Job.Generation=S->RootGeneration;
     request.Job.GpuVa=Va; request.Job.Pattern=saved^0x57324231UL;
     request.Job.Status=STATUS_PENDING;
+    NTSTATUS st=STATUS_DEVICE_NOT_READY; // stopped since the check above
     if (EpiW2bPublish(&request))
     {
         EPI_COUNT(W,W2Attempts);
@@ -414,9 +414,24 @@ static VOID EpiW2Transaction(EPI_WDDM* W,const EPI_DMA_SUB* S,ULONGLONG Va)
             if (Va!=0) { EPI_COUNT(W,W2WritesGood); W->W2TestedGeneration=S->RootGeneration; }
         }
         else { InterlockedExchange(&EPI_T(W,W2Disabled),1); }
+        st=request.Job.Status;
     }
     if (target!=NULL) { EpiUnmapPage(W,0,target,mapped); }
+    return st;
 }
+
+// DXGK_OPERATION_FLUSH_TLB. VidMm reuses the unmapped pages afterwards, so unlike the write test below it must not fail
+// unnoticed. No gate is needed for later GPU work: a failed job has ended the GPU session and waited for the SMMU detach,
+// a stopping session takes no jobs, and the first job of the next one starts with an empty TLB.
+static NTSTATUS EpiW2FlushTlb(EPI_WDDM* W,const EPI_DMA_SUB* S)
+{
+    const NTSTATUS st=EpiW2Transaction(W,S,0);
+    return st==STATUS_NOT_FOUND ? STATUS_SUCCESS : st;
+}
+
+// Optional: lets the GPU write one word through a root that it has not used yet and puts the old value back. The paging
+// operation itself is already done, so a failure is only recorded (WddmTrace W2Last).
+static VOID EpiW2WriteTest(EPI_WDDM* W,const EPI_DMA_SUB* S,ULONGLONG Va) { (void)EpiW2Transaction(W,S,Va); }
 
 static VOID EpiRunFillVirtual(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S, _In_ const DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL* F)
 {
@@ -632,9 +647,11 @@ static VOID EpiRunPteUpdate(_Inout_ EPI_WDDM* W, _In_ const EPI_PTE_REC* R)
 }
 
 // Paging buffer: EPI_PAGING_REC records written by EpiWddmBuildPagingBuffer (the ROS scheme, with records).
-static VOID EpiWddmRunPagingInner(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
+// Returns the first failure of a record that dxgkrnl relies on: a malformed buffer, or a TLB flush that did not happen.
+static NTSTATUS EpiWddmRunPagingInner(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
 {
-    if (S->End <= S->Start) { return; }   // fence only
+    if (S->End <= S->Start) { return STATUS_SUCCESS; }   // fence only
+    NTSTATUS result = STATUS_SUCCESS;
     if (S->Kind != EPI_DMA_PAGING || S->Buffer == NULL || S->End > S->Size || (S->Start % 8) != 0)
     {
         EpiPagingError(W,EpiPagingBufferBounds,S);
@@ -645,7 +662,7 @@ static VOID EpiWddmRunPagingInner(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S
         InterlockedExchange(&EPI_T(W, RunFailSize), (LONG)S->Size);
         InterlockedExchange(&EPI_T(W, RunFailStart), (LONG)S->Start);
         InterlockedExchange(&EPI_T(W, RunFailEnd), (LONG)S->End);
-        return;
+        return STATUS_INVALID_PARAMETER;
     }
     EPI_COUNT(W, PagingBuffers);
     ULONG pos = S->Start;
@@ -656,27 +673,27 @@ static VOID EpiWddmRunPagingInner(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S
         if (S->End - pos < sizeof(*h) || h->Bytes < sizeof(*h) || h->Bytes > S->End - pos || (h->Bytes % 8) != 0)
         {
             EpiPagingError(W,EpiPagingRecordBounds,S,cursor,S->End-pos>=sizeof(*h) ? h : NULL);
-            return;
+            return STATUS_INVALID_PARAMETER;
         }
         if (cursor==S->Start && S->SubmitKind &&
             (S->SubmitKind!=h->Kind || S->SubmitBytes!=h->Bytes))
         {
             EpiPagingError(W,EpiPagingChanged,S,cursor,h);
-            return;
+            return STATUS_INVALID_PARAMETER;
         }
         pos += h->Bytes;
         if (h->Kind == EPI_PREC_PTE)
         {
             const EPI_PTE_REC* r = reinterpret_cast<const EPI_PTE_REC*>(h);
             if (!EpiValidPteRecord(h))
-            { EpiPagingError(W,EpiPagingPteSize,S,cursor,h); return; }
+            { EpiPagingError(W,EpiPagingPteSize,S,cursor,h); return STATUS_INVALID_PARAMETER; }
             EpiRunPteUpdate(W, r);
             continue;
         }
         if (h->Kind != EPI_PREC_OP || h->Bytes < sizeof(*h) + sizeof(DXGKARG_BUILDPAGINGBUFFER))
         {
             EpiPagingError(W,EpiPagingOpSize,S,cursor,h);
-            return;
+            return STATUS_INVALID_PARAMETER;
         }
         const DXGKARG_BUILDPAGINGBUFFER* op = reinterpret_cast<const DXGKARG_BUILDPAGINGBUFFER*>(h + 1);
         switch (op->Operation)
@@ -737,7 +754,7 @@ static VOID EpiWddmRunPagingInner(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S
         case DXGK_OPERATION_VIRTUAL_FILL:
             if (!EpiW3cFill(W, S, &op->FillVirtual)) { EpiRunFillVirtual(W, S, &op->FillVirtual); }
             if (op->FillVirtual.FillSizeInBytes>=sizeof(ULONG))
-            { EpiW2Transaction(W,S,op->FillVirtual.DestinationVirtualAddress); }
+            { EpiW2WriteTest(W,S,op->FillVirtual.DestinationVirtualAddress); }
             break;
         case DXGK_OPERATION_FLUSH_TLB:
         {
@@ -745,7 +762,8 @@ static VOID EpiWddmRunPagingInner(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S
             flush.RootSeg=op->FlushTlb.RootPageTableAddress.SegmentId;
             flush.RootOffset=op->FlushTlb.RootPageTableAddress.SegmentOffset;
             if (flush.RootSeg!=S->RootSeg || flush.RootOffset!=S->RootOffset) { flush.RootGeneration=0; }
-            EpiW2Transaction(W,&flush,0);
+            const NTSTATUS st=EpiW2FlushTlb(W,&flush);
+            if (!NT_SUCCESS(st) && NT_SUCCESS(result)) { result=st; }
             break;
         }
         case DXGK_OPERATION_VIRTUAL_TRANSFER:
@@ -756,10 +774,12 @@ static VOID EpiWddmRunPagingInner(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S
             break;
         }
     }
+    return result;
 }
 
-static VOID EpiWddmRunPaging(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
+static NTSTATUS EpiWddmRunPaging(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
 {
-    EpiWddmRunPagingInner(W, S);
+    const NTSTATUS st = EpiWddmRunPagingInner(W, S);
     EpiPtCacheFlush(W);
+    return st;
 }

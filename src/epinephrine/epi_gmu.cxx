@@ -222,6 +222,8 @@ struct GMU_TEST {
     ULONG PerfSwitches;
     ULONG PerfFails;
     BOOLEAN PerfFailed;
+    NTSTATUS PerfFirstStatus; // of the first failed switch, to PerfFailLevel
+    ULONG PerfFailLevel;
     // Registry logging of single jobs. Every job of every process waits for the owner thread, so a persistent session
     // logs only the first W-2b job and failures (see GmuW2Job); the periodic diagnostics carry the rest.
     BOOLEAN JobLog,W2Logged;
@@ -878,10 +880,12 @@ cleanup:
             result=EPI_GMU_E_TEARDOWN; goto keep;
         }
     }
+    // The GPU can no longer reach memory through the SMMU: release everything it has borrowed, before anything below can fail
+    // and return through keep. Close fence admission before a released worker can submit the next job.
+    if (W3a) { EpiW3Close(); }
+    if (W2b) { GmuW2bDetached(s); }
     if (W3a)
     {
-        // Close fence admission before releasing a pending blit to the worker.
-        EpiW3Close();
         GmuW3cDetached(s,Diag);
         GmuW4aDetached(s,Diag);
         GmuW5Detached(s,Diag);
@@ -958,11 +962,6 @@ cleanup:
         st=EpiSmmuDestroy(s->Smmu);
         if (!NT_SUCCESS(st)) { result=EPI_GMU_E_TEARDOWN; goto keep; }
         s->Smmu=NULL;
-    }
-    if (W2b)
-    {
-        if (s->W2Pending) { EpiW2bComplete(&s->W2Job); s->W2Pending=FALSE; }
-        EpiW2bClose(); // only now can borrowed WDDM roots/data be released
     }
     for (ULONG i=0;i<s->Count;++i)
     { if (!s->Regions[i].External && s->Regions[i].Va!=NULL) { MmFreeContiguousMemorySpecifyCache(s->Regions[i].Va,s->Regions[i].Size,MmNonCached); } }

@@ -80,7 +80,8 @@ static NTSTATUS GmuW3Run(GMU_P2_CTX* X,EPI_W3_JOB* J,GMU_W3_TRACE* T)
     st=GmuW2FaultCheck(&T->Fault,FALSE); if (!NT_SUCCESS(st)) { return st; }
     KeMemoryBarrier(); J->FenceSeen=*fence; T->FenceBefore=J->FenceSeen;
     if (J->FenceSeen!=T->LastSeq) { return STATUS_IO_DEVICE_ERROR; }
-    GmuW3CpSnapshot(X,T,FALSE,fence); T->Checks=1;
+    st=GmuW3CpSnapshot(X,T,FALSE,fence); if (!NT_SUCCESS(st)) { return st; }
+    T->Checks=1;
     const ULONG seq=static_cast<ULONG>(J->Seq);
     if (X->S->W3b1 && (!X->S->Irq.TrialDone || !EpiGpuIrqExpectedMask()))
     { return STATUS_DEVICE_NOT_READY; }
@@ -124,9 +125,12 @@ static NTSTATUS GmuW3Run(GMU_P2_CTX* X,EPI_W3_JOB* J,GMU_W3_TRACE* T)
     J->Rptr=C->Rptr; J->Wptr=C->WptrAfter;
     if (!(T->Checks&4)) { J->GpuUs=static_cast<ULONG>((GmuW3Now()-begin+9)/10); }
     KeMemoryBarrier(); T->FenceAfter=*fence; J->FenceSeen=T->FenceAfter;
-    GmuW3CpSnapshot(X,T,TRUE,fence);
+    const ULONG reason=C->Reason;
+    const NTSTATUS cpSampled=GmuW3CpSnapshot(X,T,TRUE,fence);
+    if (!NT_SUCCESS(st)) { C->Reason=reason; }
     const NTSTATUS sampled=GmuW2FaultSnapshot(X->S->Smmu,&unused,&T->Fault,TRUE,NULL);
     if (!NT_SUCCESS(st)) { return st; }
+    if (!NT_SUCCESS(cpSampled)) { return cpSampled; }
     if (!NT_SUCCESS(sampled)) { return sampled; }
     st=GmuW2FaultCheck(&T->Fault,TRUE); if (!NT_SUCCESS(st)) { return st; }
     T->Checks|=16; X->W->W2Extra+=5; T->LastSeq=seq;
@@ -192,6 +196,9 @@ static VOID GmuW3bDiag(GMU_TEST* S,HANDLE Diag)
     if (!S->W3b0) { return; }
     EpiGpuIrqSnapshot(&S->Irq);
     EpiSetValue(Diag,L"GpuWddmIrq",REG_BINARY,&S->Irq,sizeof(S->Irq));
+    ULONG first=0;
+    EpiSetDword(Diag,L"GpuIrqFaultMask",EpiGpuIrqFaultMask(&first));
+    EpiSetDword(Diag,L"GpuIrqFirstFault",first);
     if (S->W3b1) { EpiSetValue(Diag,L"GpuWddmIrqFence",REG_BINARY,&S->W3Irq,sizeof(S->W3Irq)); }
     if (S->W3b2) { EpiSetValue(Diag,L"GpuWddmIrqQueue",REG_BINARY,&S->Pipe.T,sizeof(S->Pipe.T)); }
 }
@@ -230,5 +237,5 @@ static NTSTATUS GmuW3bTrial(GMU_P2_CTX* X,volatile ULONG* Fence)
     }
     if (!NT_SUCCESS(st)) { return st; }
     X->W->W2Extra+=5;
-    return EpiGpuIrqWaitDelivery(t,baseline);
+    return EpiGpuIrqWaitDelivery(GmuW3bLive,X,t,baseline);
 }

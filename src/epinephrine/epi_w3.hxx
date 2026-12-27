@@ -22,6 +22,15 @@ struct EPI_W3_JOB {
     ULONGLONG Reserved;            // 0
 };
 static_assert(sizeof(EPI_W3_JOB)==64,"W-3a job/trace ABI");
+// Priority of the two threads that every submission passes through (WDDM worker, GPU owner), from EpiGpuThreadBoost
+// in Device Parameters: 0 = unchanged, 9..15 = that priority, anything else = 13. Never 16 or more: a realtime thread that polls
+// the GPU keeps system worker threads (12, 13) off its processor for as long as it does.
+#define EPI_GPU_THREAD_PRIORITY 13UL
+static __forceinline ULONG EpiGpuThreadPriority(ULONG Setting)
+{
+    if (Setting==0) { return 0; }
+    return (Setting>=9 && Setting<=15) ? Setting : EPI_GPU_THREAD_PRIORITY;
+}
 // Same shape as W-2b (epi_w2b.hxx). Open/Close: GPU owner. Take/Complete: GPU owner. One job at a time.
 VOID EpiW3Open();
 BOOLEAN EpiW3Take(EPI_W3_JOB* Job);

@@ -68,7 +68,8 @@ static BOOLEAN GmuG2Live(GMU_TEST* S,volatile ULONG* Cc,const GMU_GX_TRACE* T,GM
     GMU_GX_REG_TRACE guard={};
     const BOOLEAN ready=GmuGxRegReady(Cc,S,T,&guard);
     C->Gdscr=guard.Gdscr; C->GxHm=guard.GxHm;
-    if (!ready) { C->Reason=guard.Reason; }
+    // The caller will stop the session, but the VSync interrupt keeps calling the GPU ISR until the disarm.
+    if (!ready) { EpiGpuIrqSuspend(); C->Reason=guard.Reason; }
     return ready;
 }
 static NTSTATUS GmuG2Guard(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,

@@ -69,6 +69,7 @@ static VOID EpiWddmScanout(_Inout_ EPI_WDDM* W)
                 directFlip = EpiW4bScanout(W, address, width, height, pitch,
                                            dst, m->DispInfo.Width, m->DispInfo.Height, m->DispInfo.Pitch);
             }
+            BOOLEAN shown = TRUE;
             if (!directFlip)
             {
                 BOOLEAN gpuDone = FALSE;
@@ -87,10 +88,13 @@ static VOID EpiWddmScanout(_Inout_ EPI_WDDM* W)
                 }
                 if (W->W4b.Active && W->W4b.CurrentPa != W->W4b.BootFbPa)
                 {
-                    EpiW4bRestoreBootFb(W, NULL, 1);
+                    shown = EpiW4bRestoreBootFb(W, NULL, 1);
                 }
             }
-            copied = TRUE;
+            // The MDP still reads the old primary: the copy is not on the screen. Try again with the next wake (1 s at the
+            // latest). The address below is reported all the same, or dxgkrnl would wait for this flip forever.
+            if (!shown) { InterlockedExchange(&W->ScanForce, 1); }
+            copied = shown;
         }
         KeSetEvent(&W->ScanLock, 0, FALSE);
         if (copied)
@@ -178,6 +182,9 @@ static VOID EpiWddmWriteTrace(_Inout_ EPI_WDDM* W)
     EpiSetValue(hDiag,L"WddmFirstRange",REG_BINARY,W->FirstRange,fault ? sizeof(W->FirstRange) : 0);
     EpiSetValue(hDiag,L"WddmFirstFault",REG_BINARY,W->FirstFault,fault ? sizeof(W->FirstFault) : 0);
     EpiSetDword(hDiag, L"WddmPagingErrorMask", (ULONG)W->PagingErrorMask);
+    EpiSetDword(hDiag, L"WddmPagingFails", W->PagingFails);
+    EpiSetDword(hDiag, L"WddmPagingFirstStatus", (ULONG)W->PagingFirstStatus);
+    EpiSetDword(hDiag, L"WddmPagingFirstFence", W->PagingFirstFence);
     EpiSetDword(hDiag,L"WddmPagingAmbiguous",W->PagingAmbiguous);
     EpiSetDword(hDiag,L"WddmPagingRejected",W->PagingRejected);
     EpiSetDword(hDiag, L"WddmResetState", (ULONG)W->ResetState);
@@ -199,16 +206,15 @@ static VOID EpiWddmWriteTrace(_Inout_ EPI_WDDM* W)
 }
 
 // The worker runs the DMA buffers of all processes. At the default priority 8 it competes with everything that starts
-// at sign-in, and so does whoever holds ScanLock while the worker wants it. Device Parameters\EpiGpuThreadBoost = 0
-// turns the higher priority off.
-static BOOLEAN EpiWddmBoostWanted(_In_ EPI_WDDM* W)
+// at sign-in. 0: leave the priority alone. EpiGpuThreadPriority explains the setting.
+static ULONG EpiWddmWorkerPriority(_In_ EPI_WDDM* W)
 {
     HANDLE hParams = NULL, hDiag = NULL;
-    if (!g_EpiWddmPersistent || !NT_SUCCESS(EpiOpenDiag(W->Pdo, &hParams, &hDiag))) { return FALSE; }
-    const BOOLEAN on = (EpiQueryDword(hParams, L"EpiGpuThreadBoost", 1) != 0) ? TRUE : FALSE;
+    if (!g_EpiWddmPersistent || !NT_SUCCESS(EpiOpenDiag(W->Pdo, &hParams, &hDiag))) { return 0; }
+    const ULONG priority = EpiGpuThreadPriority(EpiQueryDword(hParams, L"EpiGpuThreadBoost", 1));
     ZwClose(hDiag);
     ZwClose(hParams);
-    return on;
+    return priority;
 }
 
 static KSTART_ROUTINE EpiWddmWorker;
@@ -217,7 +223,8 @@ static VOID EpiWddmWorker(_In_ PVOID Context)
     EPI_WDDM* W = static_cast<EPI_WDDM*>(Context);
     LONG written = -1;
     ULONGLONG lastTrace = 0;
-    if (EpiWddmBoostWanted(W)) { KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY); }
+    const ULONG priority = EpiWddmWorkerPriority(W);
+    if (priority != 0) { KeSetPriorityThread(KeGetCurrentThread(), static_cast<KPRIORITY>(priority)); }
     for (;;)
     {
         LARGE_INTEGER timeout;
@@ -269,7 +276,6 @@ static VOID EpiWddmWatch(_In_ PVOID Context)
         ZwClose(hDiag);
         ZwClose(hParams);
     }
-    const BOOLEAN boost = EpiWddmBoostWanted(W);
     while (!W->Exit && !W->WatchExit)
     {
         LARGE_INTEGER delay;
@@ -278,10 +284,7 @@ static VOID EpiWddmWatch(_In_ PVOID Context)
         if (W->Exit || W->WatchExit) { break; }
         if (InterlockedCompareExchange(&W->ResetState, 0, 0) == EpiSuspended) { continue; }
         W->T.WatchWrites++;
-        // Reads the framebuffer with ScanLock held, which the worker may need: not to be preempted meanwhile.
-        const KPRIORITY old = boost ? KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY) : 0;
-        EpiWddmProbeFrame(W, thumb, EPI_FRAME_THUMB_MAX);
-        if (boost) { KeSetPriorityThread(KeGetCurrentThread(), old); }
+        EpiWddmProbeFrame(W, thumb, EPI_FRAME_THUMB_MAX);   // diagnostics: at normal priority
         EpiWddmWriteTrace(W);
         if (g_EpiWddmPersistent && !W->BootStrikesCleared && W->T.WatchWrites >= 15 && W->T.ScanCopies >= 1)
         {

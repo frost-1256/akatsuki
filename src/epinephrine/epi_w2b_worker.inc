@@ -6,12 +6,13 @@
 // Holding the worker keeps paging updates/fences behind this job until GPU detach.
 static KSPIN_LOCK g_W2Lock=0;
 static BOOLEAN g_W2Open=FALSE, g_W2Taken=FALSE;
+static BOOLEAN g_W2Attached=FALSE; // from Open until Close (after the SMMU detach): the GPU may hold translations
 struct EPI_W2_REQUEST { EPI_W2B_JOB Job; KEVENT Done; };
 static EPI_W2_REQUEST* g_W2Request=NULL;
 VOID EpiW2bOpen()
 {
     KIRQL irql; KeAcquireSpinLock(&g_W2Lock,&irql);
-    g_W2Open=TRUE; KeReleaseSpinLock(&g_W2Lock,irql);
+    g_W2Open=TRUE; g_W2Attached=TRUE; KeReleaseSpinLock(&g_W2Lock,irql);
 }
 BOOLEAN EpiW2bTake(EPI_W2B_JOB* Job)
 {
@@ -46,7 +47,7 @@ VOID EpiW2bStopAccepting()
 VOID EpiW2bClose()
 {
     KIRQL irql; KeAcquireSpinLock(&g_W2Lock,&irql);
-    g_W2Open=FALSE;
+    g_W2Open=FALSE; g_W2Attached=FALSE;
     if (g_W2Request!=NULL)
     {
         g_W2Request->Job.Status=STATUS_DEVICE_NOT_READY;
@@ -54,6 +55,16 @@ VOID EpiW2bClose()
         g_W2Request=NULL; g_W2Taken=FALSE;
     }
     KeReleaseSpinLock(&g_W2Lock,irql);
+}
+
+// STATUS_NOT_FOUND: no GPU is attached, so there is no TLB to flush. STATUS_DEVICE_NOT_READY: there is one, but it takes no
+// request (it is stopping).
+static NTSTATUS EpiW2bReady()
+{
+    KIRQL irql; KeAcquireSpinLock(&g_W2Lock,&irql);
+    const NTSTATUS st=!g_W2Attached ? STATUS_NOT_FOUND :
+        ((g_W2Open && g_W2Request==NULL) ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY);
+    KeReleaseSpinLock(&g_W2Lock,irql); return st;
 }
 
 // Publishes the request and wakes the owner. The caller then waits for Request->Done. Without the wake an idle owner

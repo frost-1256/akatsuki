@@ -343,7 +343,9 @@ static VOID W2bPublishTests(VOID)
     // Publishing wakes the owner when the request is already visible. Without the wake an idle owner found it only
     // after its idle wait (100 ms), and all fences behind the paging job waited with it.
     g_OnWake = OwnerWakeW2b;
+    CHECK(EpiW2bReady() == STATUS_NOT_FOUND, "no GPU attached: nothing to flush");
     EpiW2bOpen();
+    CHECK(EpiW2bReady() == STATUS_SUCCESS, "open");
     EPI_W2_REQUEST request = {};
     request.Job.RootPa = 0x22334000ULL;
     request.Job.Status = STATUS_PENDING;
@@ -358,8 +360,12 @@ static VOID W2bPublishTests(VOID)
     g_OnWake = OwnerWakeW2b;
     CHECK(EpiW2bPublish(&second) == FALSE && g_W2bWakes == 1, "mailbox in use: rejected without a wake");
     CHECK(EpiW2bWaiting(), "the first request is still there");
+    CHECK(EpiW2bReady() == STATUS_DEVICE_NOT_READY, "busy");
+    EpiW2bStopAccepting();
+    CHECK(EpiW2bReady() == STATUS_DEVICE_NOT_READY && !first.Done.Signaled, "stopping: a flush fails, the request stays");
     EpiW2bClose();
     CHECK(first.Done.Signaled && first.Job.Status == STATUS_DEVICE_NOT_READY, "close ends the wait");
+    CHECK(EpiW2bReady() == STATUS_NOT_FOUND, "detached: nothing to flush");
     CHECK(!second.Done.Signaled, "the rejected request was never touched");
     CHECK(EpiW2bPublish(&second) == FALSE && g_W2bWakes == 1, "closed: rejected without a wake");
     g_OnWake = NULL;

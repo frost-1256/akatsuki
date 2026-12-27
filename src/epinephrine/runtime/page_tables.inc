@@ -57,6 +57,7 @@ static NTSTATUS GmuW2FaultCheck(const EPI_W2B_FAULT_TRACE* F,BOOLEAN After)
     { if (global[i]!=F->GlobalBefore[i]) { return STATUS_IO_DEVICE_ERROR; } }
     return STATUS_SUCCESS;
 }
+// Fails if GX is not live: the caller must not write the doorbell then, and must not report the job as done.
 static NTSTATUS GmuW2CpSnapshot(GMU_P2_CTX* X,EPI_W2B_CP_TRACE* T,BOOLEAN After,HANDLE Diag)
 {
     EPI_W2B_CP_STATE* v=After ? &T->After : &T->Before;
@@ -66,6 +67,7 @@ static NTSTATUS GmuW2CpSnapshot(GMU_P2_CTX* X,EPI_W2B_CP_TRACE* T,BOOLEAN After,
     v->Rptr=c->Rptr; v->Wptr=c->WptrAfter; v->Shadow=c->ShadowAfter;
     KeMemoryBarrier(); v->Done=X->Words[0x7FC0/4]; *valid=1;
     // Preserve Reason18's prohibition on further GX reads; RAM remains safe.
+    NTSTATUS live=STATUS_INVALID_DEVICE_STATE;
     if (c->Reason!=18 && GmuG2Live(X->S,X->Cc,X->T,&X->G->Cp))
     {
         v->IbRemaining=READ_REGISTER_ULONG(X->Cp+0x12A);
@@ -73,11 +75,12 @@ static NTSTATUS GmuW2CpSnapshot(GMU_P2_CTX* X,EPI_W2B_CP_TRACE* T,BOOLEAN After,
         v->SqeCntl=READ_REGISTER_ULONG(X->Cp+8);
         const ULONG regs[]={0x31,1,5};
         for (ULONG i=0;i<3;++i) { v->BaseHigh[i]=READ_REGISTER_ULONG(X->Cp+regs[i]); }
-        *valid|=2;
+        *valid|=2; live=STATUS_SUCCESS;
     }
-    if (Diag==NULL) { return STATUS_SUCCESS; }
+    if (Diag==NULL) { return live; }
     NTSTATUS st=EpiSetValue(Diag,L"GpuWddmMmuCp",REG_BINARY,T,sizeof(*T));
-    return NT_SUCCESS(st) ? ZwFlushKey(Diag) : st;
+    if (NT_SUCCESS(st)) { st=ZwFlushKey(Diag); }
+    return NT_SUCCESS(live) ? st : live;
 }
 static NTSTATUS GmuW2Run(GMU_P2_CTX* X,EPI_W2B_JOB* J,HANDLE Diag=NULL,EPI_W2B_FAULT_TRACE* Faults=NULL,
                           EPI_W2B_CP_TRACE* CpTrace=NULL)
@@ -132,6 +135,11 @@ static NTSTATUS GmuW2Run(GMU_P2_CTX* X,EPI_W2B_JOB* J,HANDLE Diag=NULL,EPI_W2B_F
     for (ULONG i=0;i<RTL_NUMBER_OF(packet);++i)
     { if (X->Words[(pos+i)%4096]!=((i==10 && J->GpuVa==0) ? 1UL : packet[i])) { return STATUS_IO_DEVICE_ERROR; } }
     st=GmuW2CpSnapshot(X,cpTrace,FALSE,Diag); if (!NT_SUCCESS(st)) { return st; }
+    if (Diag!=NULL)
+    {
+        // The hive flush may have taken long enough for the sample to be worthless.
+        st=GmuP1Live(X->S,X->Cc,X->T,X->G,X->Cp,X->Gpu,X->Shadow); if (!NT_SUCCESS(st)) { return st; }
+    }
     const ULONG target=(pos+RTL_NUMBER_OF(packet))%4096;
     const ULONGLONG begin=KeQueryInterruptTime();
     WRITE_REGISTER_ULONG(X->Cp+7,target); ++X->G->Cp.WptrWrites;
@@ -148,7 +156,9 @@ static NTSTATUS GmuW2Run(GMU_P2_CTX* X,EPI_W2B_JOB* J,HANDLE Diag=NULL,EPI_W2B_F
         KeStallExecutionProcessor(20);
     }
     J->Rptr=X->G->Cp.Rptr; J->Wptr=X->G->Cp.WptrAfter;
+    const ULONG reason=X->G->Cp.Reason;
     const NTSTATUS cpSampled=GmuW2CpSnapshot(X,cpTrace,TRUE,Diag);
+    if (!NT_SUCCESS(st)) { X->G->Cp.Reason=reason; } // the first failure, not what the snapshot found
     const NTSTATUS sampled=GmuW2FaultSnapshot(X->S->Smmu,J,f,TRUE,Diag);
     if (!NT_SUCCESS(st)) { return st; } // no speculative base/root restoration after a hang
     if (!NT_SUCCESS(cpSampled)) { return cpSampled; }

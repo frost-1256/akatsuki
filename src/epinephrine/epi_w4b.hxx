@@ -72,6 +72,8 @@ static_assert(sizeof(EPI_W4B_TRACE) == 72, "W-4b MDP flip trace ABI");
 #define EPI_W4B_PENDING        1L
 #define EPI_W4B_CLAIMED        2L
 #define EPI_W4B_TIMEOUT_MS     60UL
+#define EPI_W4B_CLAIM_100NS    1000ULL // 100 us: a thread spins this long for a claim of the VSync report, then it is busy
+#define EPI_W4B_BUSY_MS        10UL    // and tries again for this long where a busy flip would be taken for a failure
 #define EPI_W4B_STUCK_FRAMES   4UL     // flush bit still set this many frames after the flip: it is not latched
 
 struct EPI_W4B_STATE {

@@ -19,12 +19,22 @@ static ULONG GmuClampPerfTarget(ULONG Val)
     return Val>GmuMaxGxPerfLevel ? GmuMaxGxPerfLevel : Val;
 }
 
+// Called exclusively beyond the successful SMMU detach boundary: ends the wait of the WDDM worker, whose request holds the
+// page table root (and page) of the job. At most one completion; Close ends a request that was never taken.
+static VOID GmuW2bDetached(GMU_TEST* S)
+{
+    if (S->W2Pending) { S->W2Pending=FALSE; EpiW2bComplete(&S->W2Job); }
+    EpiW2bClose();
+}
+
 static VOID GmuPerfDiag(GMU_TEST* S, HANDLE Diag)
 {
     EpiSetDword(Diag,L"GpuPerfLevel",S->PerfLevel);
     EpiSetDword(Diag,L"GpuPerfTarget",S->PerfTarget);
     EpiSetDword(Diag,L"GpuPerfSwitches",S->PerfSwitches);
     EpiSetDword(Diag,L"GpuPerfFails",S->PerfFails);
+    EpiSetDword(Diag,L"GpuPerfFirstStatus",static_cast<ULONG>(S->PerfFirstStatus)); // 0: no switch has failed
+    EpiSetDword(Diag,L"GpuPerfFailLevel",S->PerfFailLevel);
     EpiSetDword(Diag,L"GpuW2Jobs",S->W2Jobs);
     EpiSetDword(Diag,L"GpuW2MaxUs",S->W2MaxUs);
     EpiSetDword(Diag,L"GpuW2AvgUs",S->W2Jobs!=0 ? static_cast<ULONG>(S->W2SumUs/S->W2Jobs) : 0);
@@ -71,12 +81,25 @@ static NTSTATUS GmuW2Job(GMU_P2_CTX* X,HANDLE Params,HANDLE Diag)
     return st;
 }
 
+// A failed switch is not fatal by itself: GX keeps running at some level. Every job checks that GX is live before it
+// writes the doorbell. The first failure is kept for the diagnostics.
+static VOID GmuPerfSet(GMU_TEST* S,ULONG Level)
+{
+    const NTSTATUS st=GmuHfiSetGxLevel(S,Level);
+    if (!NT_SUCCESS(st) && NT_SUCCESS(S->PerfFirstStatus)) { S->PerfFirstStatus=st; S->PerfFailLevel=Level; }
+}
+
+static BOOLEAN GmuPerfIdle(const GMU_TEST* S,ULONGLONG Now,ULONGLONG LastWork)
+{
+    return !S->PerfFailed && S->PerfLevel>1 && (S->PerfTarget<=1 || Now-LastWork>=GmuPerfIdleTicks);
+}
+
 static VOID GmuPerfBoost(GMU_TEST* S, ULONGLONG* LastWorkTicks)
 {
     *LastWorkTicks=KeQueryInterruptTime();
     if (!S->PerfFailed && S->PerfTarget>1 && S->PerfLevel!=S->PerfTarget)
     {
-        (void)GmuHfiSetGxLevel(S,S->PerfTarget);
+        GmuPerfSet(S,S->PerfTarget);
     }
 }
 
@@ -279,8 +302,8 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
 #ifndef EPI_GMU_HOST_TEST
         // Submissions of all processes pass through this thread; at the default priority 8 it competes with everything
         // that starts at sign-in.
-        const BOOLEAN boost=persistent && EpiQueryDword(Params,L"EpiGpuThreadBoost",1)!=0;
-        const KPRIORITY oldPriority=boost ? KeSetPriorityThread(KeGetCurrentThread(),LOW_REALTIME_PRIORITY) : 0;
+        const ULONG priority=persistent ? EpiGpuThreadPriority(EpiQueryDword(Params,L"EpiGpuThreadBoost",1)) : 0;
+        const KPRIORITY oldPriority=priority!=0 ? KeSetPriorityThread(KeGetCurrentThread(),static_cast<KPRIORITY>(priority)) : 0;
 #endif
         if (persistent)
         {
@@ -418,6 +441,9 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
             }
             if (!pipeBusy && w2b && EpiW2bTake(&S->W2Job))
             {
+                // Page table work comes in bursts between the frames of a resize: do not lower the clock in between.
+                // It does not raise the clock either.
+                lastWorkTicks=KeQueryInterruptTime();
                 S->W2Pending=TRUE;
                 st=GmuW2Job(&px,Params,Diag);
                 if (NT_SUCCESS(st)) { EpiW2bComplete(&S->W2Job); S->W2Pending=FALSE; }
@@ -463,11 +489,7 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
                 if (!NT_SUCCESS(st)) { EpiGpuSessionSetCause(4); break; }
             }
             const BOOLEAN ringBusy=(S->W3b2 && GmuW3PipeBusy(&px)) || (!S->W3b2 && S->W3Irq.Pending);
-            if (NT_SUCCESS(st) && !ringBusy && !S->PerfFailed && S->PerfLevel>1 &&
-                (S->PerfTarget<=1 || KeQueryInterruptTime()-lastWorkTicks>=GmuPerfIdleTicks))
-            {
-                (void)GmuHfiSetGxLevel(S,1);
-            }
+            if (NT_SUCCESS(st) && !ringBusy && GmuPerfIdle(S,KeQueryInterruptTime(),lastWorkTicks)) { GmuPerfSet(S,1); }
             if (NT_SUCCESS(st) && GmuDiagDue(S,KeQueryInterruptTime(),lastDiag,lastWorkTicks))
             {
                 lastDiag=KeQueryInterruptTime(); GmuP1Diag(Diag,G);
@@ -475,7 +497,7 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
                 {
                     S->PerfTarget=GmuClampPerfTarget(EpiQueryDword(Params,L"EpiGpuPerfLevel",GmuMaxGxPerfLevel));
                     if (!ringBusy && !S->PerfFailed && S->PerfLevel>S->PerfTarget)
-                    { (void)GmuHfiSetGxLevel(S,S->PerfTarget); }
+                    { GmuPerfSet(S,S->PerfTarget); }
                 }
                 GmuPerfDiag(S,Diag);
                 if (Q!=NULL) { GmuP2Refresh(Q); EpiSetValue(Diag,L"GpuPresent",REG_BINARY,Q,sizeof(*Q)); }
@@ -483,10 +505,10 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
             }
         }
 #ifndef EPI_GMU_HOST_TEST
-        if (boost) { KeSetPriorityThread(KeGetCurrentThread(),oldPriority); }
+        if (priority!=0) { KeSetPriorityThread(KeGetCurrentThread(),oldPriority); }
 #endif
         const BOOLEAN teardownBusy=(S->W3b2 && GmuW3PipeBusy(&px)) || (!S->W3b2 && S->W3Irq.Pending);
-        if (NT_SUCCESS(st) && !teardownBusy && !S->PerfFailed && S->PerfLevel>1) { (void)GmuHfiSetGxLevel(S,1); }
+        if (NT_SUCCESS(st) && !teardownBusy && !S->PerfFailed && S->PerfLevel>1) { GmuPerfSet(S,1); }
         GmuPerfDiag(S,Diag);
         // A worker released by Complete can immediately request the next
         // page-table operation. Stop admission before any teardown wakeup.
@@ -496,8 +518,14 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
         if (S->W5.Enabled) { EpiW5StopAccepting(); }
         if (S->W3b0)
         {
-            const NTSTATUS disarm=EpiGpuIrqDisarm(&S->Irq);
-            if (!NT_SUCCESS(disarm)) { S->IrqKeep=TRUE; if (NT_SUCCESS(st)) { st=disarm; } }
+            const NTSTATUS disarm=EpiGpuIrqDisarm(GmuW3bLive,&px,&S->Irq);
+            if (!NT_SUCCESS(disarm))
+            {
+                // Only an ISR that may still use the mappings keeps everything. Otherwise the teardown goes on: it is what
+                // releases the jobs whose pages the GPU has borrowed.
+                if (S->Irq.KeepCx) { S->IrqKeep=TRUE; }
+                if (NT_SUCCESS(st)) { st=disarm; }
+            }
             GmuW3bDiag(S,Diag);
         }
         if (S->W3b2 && S->Pipe.FailureValid && !NT_SUCCESS(st))
@@ -531,6 +559,7 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
             C->Rptr=READ_REGISTER_ULONG(cp+6); C->WptrAfter=READ_REGISTER_ULONG(cp+7);
             KeMemoryBarrier(); C->ShadowAfter=*rptr; G->MaskAfter=READ_REGISTER_ULONG(gpu+0x38);
         }
+        C->IntStatus|=EpiGpuIrqFaultMask();
         C->Reason=reason;
         KeMemoryBarrier(); (void)GmuP1Observe(G,W,hw+0x400/4);
         C->Reason=reason;

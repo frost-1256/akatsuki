@@ -441,6 +441,8 @@ static void W3cExecute(ULONG,ULONG);
 static bool w2Active=false,w2Hang=false;
 static ULONGLONG w2UserRoot=0,w2Va=0,w2CurrentRoot=0;
 static ULONG w2Value=0,w2Switches=0,w2Dwords=0;
+static bool w2InSession=false; // jobs come through GmuRunSession, not from a direct call
+static bool dropGxAtCpSave=false,dropGxAfterW2=false; // GX is lost in the W-2b registry write / after the job has finished
 inline void W2Execute(ULONG first,ULONG count,bool ring) {
     for(ULONG p=0;p<count;) {
         const auto word=[&](ULONG i) {return g2Ring[ring ? (first+i)%4096 : first+i];};
@@ -699,6 +701,7 @@ inline ULONG GmuMmioRead(volatile ULONG* p) {
         if(p==gPages[2]+0x315 && g3cShowUnmasked && g3cSample>=g3cUnmaskedDelay) *p|=1UL<<20;
         if(p==GmuCfgReg(0x201) && g3cShowStatus && g3cSample>=g3cStatusDelay) *p|=1UL<<20;
     }
+    if(dropGxAfterW2 && w2Switches==2 && p==GmuCfgReg(0x210)) gPages[1][0xD0]=0xC0;
     const ULONG value=READ_REGISTER_ULONG(p);
     if(g3cPolling && p==GmuCfgReg(0x201)) ++g3cSample;
     return value;
@@ -750,7 +753,8 @@ inline void GmuMmioWrite(volatile ULONG* p,ULONG v) {
     }
     // v128: any CP base write after startup is a regression, even while idle.
     if(w2Active && (p==GmuCfgReg(0x831) || p==GmuCfgReg(0x801) || p==GmuCfgReg(0x805))) { assert(false); }
-    if(w2Active && p==GmuCfgReg(0x807)) {
+    if(w2Active && p==GmuCfgReg(0x807) && (!w2InSession || g2Ring[*GmuCfgReg(0x806)]==0x70D30004)) {
+        if(w2InSession) { w2Switches=0; p1ExtraWords+=(v+4096-*GmuCfgReg(0x806))%4096; } // heartbeats share the ring
         assert((*GmuCfgReg(0x831)&0x1FFFF)==0x1FFFF && (*GmuCfgReg(0x801)&0x1FFFF)==0x1FFFF &&
                (*GmuCfgReg(0x805)&0x1FFFF)==0x1FFFF);
         *p=v; gPages[2][0x313]=0;
@@ -1336,6 +1340,7 @@ inline NTSTATUS EpiSetValue(HANDLE,const wchar_t* name,ULONG,const void* value,U
         if(w2FaultSnapshots.size()==failW2FaultSaveAt) return STATUS_IO_DEVICE_ERROR;
         const UCHAR* p=static_cast<const UCHAR*>(value); w2FaultSnapshots.emplace_back(p,p+size);
     }
+    if(std::wcscmp(name,L"GpuWddmMmuCp")==0 && dropGxAtCpSave) gPages[1][0xD0]=0xC0;
     if(std::wcscmp(name,L"GpuGmuH1")==0 && value && size && h1SaveFails) return STATUS_IO_DEVICE_ERROR;
     if(std::wcscmp(name,L"GpuGmuB1")==0 && value && size && b1SaveFails) return STATUS_IO_DEVICE_ERROR;
     if(std::wcscmp(name,L"GpuGmuQ1")==0 && value && size && q1SaveFails) return STATUS_IO_DEVICE_ERROR;

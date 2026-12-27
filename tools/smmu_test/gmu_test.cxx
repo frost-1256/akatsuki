@@ -6,6 +6,10 @@
 static ULONG irqWaits=0,irqArms=0,irqDisarms=0;
 static bool irqMockArmed=false;
 static ULONG irqMockNotReady=0;
+static ULONG irqFaults=0,irqFirstFault=0,irqSuspends=0; // what the ISR has latched; owner noticed a dead GX
+static NTSTATUS irqDisarmStatus=STATUS_SUCCESS; static bool irqDisarmKeep=false;
+ULONG EpiGpuIrqFaultMask(ULONG* first) { if(first) *first=irqFirstFault; return irqFaults; }
+VOID EpiGpuIrqSuspend() { ++irqSuspends; }
 ULONG EpiGpuIrqExpectedMask() { return irqMockArmed ? (1UL<<20) : 0; }
 VOID EpiGpuIrqSnapshot(EPI_GPU_IRQ_TRACE* t) { if (irqMockArmed) t->Armed=1; }
 NTSTATUS EpiGpuIrqTryArm(volatile ULONG* gpu,volatile ULONG*,volatile ULONG*,EPI_GPU_IRQ_LIVE_FN,PVOID,EPI_GPU_IRQ_TRACE* t) {
@@ -13,10 +17,11 @@ NTSTATUS EpiGpuIrqTryArm(volatile ULONG* gpu,volatile ULONG*,volatile ULONG*,EPI
     if (!w3b1Events) return STATUS_DEVICE_NOT_READY;
     irqMockArmed=true; gpu[0x38]=1UL<<20; t->Armed=1; return STATUS_SUCCESS;
 }
-NTSTATUS EpiGpuIrqDisarm(EPI_GPU_IRQ_TRACE* t) {
-    ++irqDisarms; irqMockArmed=false; *GmuCfgReg(0x38)=0; t->Armed=0; return STATUS_SUCCESS;
+NTSTATUS EpiGpuIrqDisarm(EPI_GPU_IRQ_LIVE_FN live,PVOID ctx,EPI_GPU_IRQ_TRACE* t) {
+    assert(live && ctx);
+    ++irqDisarms; irqMockArmed=false; *GmuCfgReg(0x38)=0; t->Armed=0; t->KeepCx=irqDisarmKeep ? 1 : 0; return irqDisarmStatus;
 }
-NTSTATUS EpiGpuIrqWaitDelivery(EPI_GPU_IRQ_TRACE* t,ULONG) {
+NTSTATUS EpiGpuIrqWaitDelivery(EPI_GPU_IRQ_LIVE_FN,PVOID,EPI_GPU_IRQ_TRACE* t,ULONG) {
     ++irqWaits; if (!w3b1Events) return STATUS_IO_TIMEOUT;
     t->TrialDone=1; return STATUS_SUCCESS;
 }
@@ -219,16 +224,25 @@ NTSTATUS EpiSmmuQueryWddm(EPI_SMMU* c,ULONGLONG* root) {
     if(!c || !c->wddm) return STATUS_INVALID_DEVICE_STATE;
     *root=0x1000080000000ULL; return 0;
 }
-static bool w2VerifyFail=false;
-NTSTATUS EpiSmmuVerifyWddmBoot(EPI_SMMU*) { return (w2VerifyFail || (w3cPeer && w3cRoot!=0x1000080000000ULL)) ? STATUS_IO_DEVICE_ERROR : 0; }
+static bool w2VerifyFail=false,w2DropGxAtVerify=false;
+NTSTATUS EpiSmmuVerifyWddmBoot(EPI_SMMU*) {
+    if(w2DropGxAtVerify) gPages[1][0xD0]=0xC0; // GX is lost after the first live check of the job
+    return (w2VerifyFail || (w3cPeer && w3cRoot!=0x1000080000000ULL)) ? STATUS_IO_DEVICE_ERROR : 0; }
 static bool w2MailboxOpen=false;
 static ULONG w2MailboxOpens=0;
+static ULONGLONG w2EveryTicks=0; // publish a request again this long after the last one was taken
+static bool w2Queued=false,w2Taken=false,w2DetachFault=false;
+static ULONG w2Completes=0,w2Closes=0; static ULONGLONG w2TakeAt=0; static EPI_W2B_JOB w2Request={};
+static void (*w2OnTake)()=nullptr;
+static GMU_TEST* w2Owner=nullptr; // the GMU_TEST of the running boot test
 VOID EpiW2bOpen() { assert(p2IsOpen); w2MailboxOpen=true; ++w2MailboxOpens; }
-BOOLEAN EpiW2bWaiting() { return FALSE; }
-BOOLEAN EpiW2bTake(EPI_W2B_JOB*) { return FALSE; }
-VOID EpiW2bComplete(const EPI_W2B_JOB*) {}
+BOOLEAN EpiW2bWaiting() {
+    if(w2EveryTicks && w2MailboxOpen && !w2Queued && testInterruptTime-w2TakeAt>=w2EveryTicks) w2Queued=true;
+    return w2Queued && !w2Taken; }
+BOOLEAN EpiW2bTake(EPI_W2B_JOB* j) { if(!EpiW2bWaiting()) return FALSE; *j=w2Request; w2Taken=true; w2TakeAt=testInterruptTime; if(w2OnTake) w2OnTake(); return TRUE; }
+VOID EpiW2bComplete(const EPI_W2B_JOB* j) { assert(w2Taken); w2Request=*j; ++w2Completes; w2Taken=w2Queued=false; }
 VOID EpiW2bStopAccepting() { w2MailboxOpen=false; }
-VOID EpiW2bClose() { w2MailboxOpen=false; }
+VOID EpiW2bClose() { w2MailboxOpen=false; ++w2Closes; }
 struct TEST_MAP { ULONGLONG Iova; SIZE_T Size; ULONG Flags; ULONGLONG Pa; };
 static std::vector<TEST_MAP> testMaps;
 static ULONGLONG failMapIova=~0ULL;
@@ -238,6 +252,7 @@ NTSTATUS EpiSmmuQueryGpuStreams(EPI_SMMU* c,EPI_SMMU_GPU_STREAMS_TRACE* t) {
     *t={}; t->Configured=1; return 0;
 }
 NTSTATUS EpiSmmuCreate(HANDLE,EPI_SMMU** c) {
+    w2Owner=reinterpret_cast<GMU_TEST*>(reinterpret_cast<UCHAR*>(c)-offsetof(GMU_TEST,Smmu));
     *c=static_cast<EPI_SMMU*>(ExAllocatePool2(0,sizeof(EPI_SMMU),0)); return *c ? 0 : STATUS_INSUFFICIENT_RESOURCES;
 }
 NTSTATUS EpiSmmuMap(EPI_SMMU*,ULONGLONG iova,PHYSICAL_ADDRESS pa,SIZE_T size,ULONG flags) {
@@ -265,12 +280,18 @@ NTSTATUS EpiSmmuMap(EPI_SMMU*,ULONGLONG iova,PHYSICAL_ADDRESS pa,SIZE_T size,ULO
     }
     return 0;
 }
-NTSTATUS EpiSmmuUnmap(EPI_SMMU*,ULONGLONG iova,SIZE_T) { if(iova==0x71000000) d1Offscreen=nullptr; return 0; }
+static ULONG failStepAfterDetach=0xFFFFFFFF; static bool failUnmap=false; static SIZE_T detachStepIndex=0;
+NTSTATUS EpiSmmuUnmap(EPI_SMMU*,ULONGLONG iova,SIZE_T) { if(failUnmap) return STATUS_IO_DEVICE_ERROR; if(iova==0x71000000) d1Offscreen=nullptr; return 0; }
 NTSTATUS EpiSmmuEnable(EPI_SMMU* c,volatile ULONG*,volatile ULONG*) {
     if(smmuEnableFails) return STATUS_IO_DEVICE_ERROR; c->enabled=true; return 0;
 }
 NTSTATUS EpiSmmuDisable(EPI_SMMU* c) {
-    if(smmuDisableFails) return STATUS_IO_TIMEOUT; c->enabled=false; return 0;
+    // A W-2b job has timed out on the ring: its request is still pending when the teardown gets here.
+    if(w2DetachFault) { w2Owner->W2Pending=TRUE; w2Owner->W2Job=w2Request; w2Owner->W2Job.Status=STATUS_IO_TIMEOUT; w2Queued=w2Taken=true; }
+    if(smmuDisableFails) return STATUS_IO_TIMEOUT;
+    detachStepIndex=stepHistory.size(); assert(!w2DetachFault || (w2Completes==0 && w2Closes==0)); // nothing is released while the GPU is attached
+    if(w2DetachFault) failGmuStep=failStepAfterDetach;
+    c->enabled=false; return 0;
 }
 NTSTATUS EpiSmmuDestroy(EPI_SMMU* c) {assert(!c->enabled); ExFreePoolWithTag(c,0); return 0;}
 static ULONG testFaultFsr=2;
@@ -3189,6 +3210,35 @@ int main(int argc,char** argv) {
                 probe.JobLog=TRUE;
                 for(ULONG i=0;i<2;++i) assert(runJob(false)==0 && testFlushKeys==5 && w2FaultSnapshots.size()==2);
                 assert(probe.W2Jobs==7);
+                // GX is lost between the first live check and the doorbell. Without diagnostics (all jobs after the first) this
+                // used to pass as STATUS_SUCCESS and CP_RB_WPTR was written into a GX that was not accessible.
+                for(ULONG mode=0;mode<3;++mode) {
+                    // 0: no diagnostics; 1: diagnostics, seen by the snapshot; 2: lost during its registry write
+                    prepW2(1363); scriptFaults(0x400); probe.W2Job=w2Job(); irqSuspends=0;
+                    const ULONG doorbells=p1.Cp.WptrWrites,writesBefore=gmuWrites;
+                    w2DropGxAtVerify=mode<2; dropGxAtCpSave=mode==2; EPI_W2B_CP_TRACE sample={};
+                    assert(GmuW2Run(&wx,&probe.W2Job,mode==0 ? nullptr : diag,nullptr,&sample)==STATUS_INVALID_DEVICE_STATE);
+                    w2DropGxAtVerify=dropGxAtCpSave=false;
+                    assert(p1.Cp.WptrWrites==doorbells && gmuWrites==writesBefore && *GmuCfgReg(0x807)==1363 && w2Switches==0);
+                    assert(sample.BeforeValid==(mode==2 ? 3UL : 1UL) && sample.AfterValid==0 && !(probe.W2Job.Checks&2));
+                    assert(p1.Cp.Reason==GX_REG_HM_OFF && hwork.W2Extra==0 && irqSuspends>=1);
+                    gPages[1][0xD0]=0; testW2FaultScript=false; w2Active=false; cpSmmu.wddm=false;
+                }
+                // Lost after the GPU has finished the job: not reported as done either, logged or not.
+                for(ULONG mode=0;mode<2;++mode) {
+                    prepW2(1363); scriptFaults(0x400); probe.W2Job=w2Job(); dropGxAfterW2=true;
+                    assert(GmuW2Run(&wx,&probe.W2Job,mode==0 ? nullptr : diag)==STATUS_INVALID_DEVICE_STATE);
+                    assert(w2Switches==2 && !(probe.W2Job.Checks&2) && hwork.W2Extra==0);
+                    dropGxAfterW2=false; gPages[1][0xD0]=0; testW2FaultScript=false; w2Active=false; cpSmmu.wddm=false;
+                }
+                // The ISR has cleared an error bit: the register reads 0, but the owner still ends the job with it.
+                for(ULONG bit:{23UL,1UL,9UL,24UL}) {
+                    prepW2(1363); scriptFaults(0x400); probe.W2Job=w2Job(); irqFaults=1UL<<bit; *GmuCfgReg(0x201)=0;
+                    const ULONG doorbells=p1.Cp.WptrWrites;
+                    assert(GmuW2Run(&wx,&probe.W2Job)==STATUS_IO_DEVICE_ERROR && p1.Cp.Reason==(bit==23 ? 11UL : 14UL));
+                    assert(p1.Cp.IntStatus==(1UL<<bit) && p1.Cp.WptrWrites==doorbells && w2Switches==0);
+                    irqFaults=0; testW2FaultScript=false; w2Active=false; cpSmmu.wddm=false;
+                }
                 assert(GmuLogJob(&probe,0)); probe.JobLog=FALSE;
                 assert(!GmuLogJob(&probe,0) && GmuLogJob(&probe,STATUS_IO_DEVICE_ERROR));
                 // Periodic diagnostics: every second in a pause, after five seconds at the latest under load.
@@ -3198,6 +3248,54 @@ int main(int argc,char** argv) {
                 assert(GmuDiagDue(&probe,t,t-5000*ms,t));
                 probe.JobLog=TRUE; assert(GmuDiagDue(&probe,t,t-1000*ms,t));
                 probe.JobLog=FALSE; testFaultFsr=2;
+            }
+            // W-2b through the real session loop.
+            {
+                const auto runW2=[&](ULONGLONG every,ULONG waits) {
+                    prepP2(true); cpSmmu.wddm=true; testFaultFsr=0; w2VerifyFail=false; p1StopAfter=waits;
+                    *GmuCfgReg(0x831)=*GmuCfgReg(0x801)=*GmuCfgReg(0x805)=0xFFFFFFFF;
+                    w2UserRoot=0x180000200ULL; w2Active=w2InSession=true; w2Hang=false;
+                    w2Request={}; w2Request.RootPa=w2UserRoot; w2Request.Status=1; w2Queued=w2Taken=false; w2TakeAt=testInterruptTime;
+                    w2Completes=w2Closes=0; w2EveryTicks=every;
+                    probe.W2Pending=FALSE; probe.W2Logged=TRUE; probe.W2Jobs=0;
+                    probe.PerfLevel=probe.PerfTarget=3; probe.PerfFailed=FALSE; probe.PerfFirstStatus=0; probe.PerfFailLevel=0;
+                };
+                const auto endW2=[&]() {
+                    w2Active=w2InSession=w2Hang=false; w2EveryTicks=0; w2Queued=w2Taken=false; w2MailboxOpen=false;
+                    cpSmmu.wddm=false; testFaultFsr=2; *GmuCfgReg(0x831)=*GmuCfgReg(0x801)=*GmuCfgReg(0x805)=0;
+                };
+                // Without work the clock goes down after 300 ms (the switch itself fails here: no HFI region, which is recorded).
+                runW2(0,3); assert(runP2()==0 && probe.W2Jobs==0);
+                const NTSTATUS idleAtStop=probe.PerfFirstStatus;
+                assert(probe.PerfFailLevel==1 && idleAtStop==STATUS_INVALID_DEVICE_STATE); finalP2(0,false); endW2();
+                // With a TLB flush every 100 ms it is not touched while the session runs: only the stop lowers it.
+                static ULONGLONG firstPerf; firstPerf=0; static const GMU_TEST* watched; watched=&probe;
+                w2OnTake=[]() { if(!firstPerf && watched->PerfFailLevel) firstPerf=testInterruptTime; };
+                runW2(100*10000ULL,20); assert(runP2()==0 && probe.W2Jobs>=10 && w2Completes==probe.W2Jobs);
+                assert(firstPerf==0 && w2Request.Status==0 && w2Request.Checks==7 && !probe.W2Pending);
+                w2OnTake=nullptr; finalP2(0,false); endW2();
+                // A job that hangs stays pinned until the detach, which ends the worker's wait once.
+                runW2(100*10000ULL,20); w2Hang=true;
+                assert(runP2()==STATUS_IO_TIMEOUT && probe.W2Pending && w2Taken && w2Completes==0 && w2Closes==0 && !w2MailboxOpen);
+                w2EveryTicks=0; GmuW2bDetached(&probe); GmuW2bDetached(&probe);
+                assert(w2Completes==1 && !probe.W2Pending && w2Request.Status==STATUS_IO_TIMEOUT);
+                finalP2(EPI_GMU_E_CP,false); endW2(); probe.PerfLevel=probe.PerfTarget=0; probe.PerfFirstStatus=0; probe.PerfFailLevel=0;
+            }
+            // GX clock: page table work counts as activity, and the first failed switch is kept.
+            {
+                GMU_TEST s={}; const ULONGLONG ms=10000;
+                s.PerfLevel=3; s.PerfTarget=3;
+                assert(!GmuPerfIdle(&s,1000*ms,701*ms) && GmuPerfIdle(&s,1000*ms,700*ms));
+                s.PerfFailed=TRUE; assert(!GmuPerfIdle(&s,1000*ms,0)); s.PerfFailed=FALSE;
+                s.PerfTarget=1; assert(GmuPerfIdle(&s,1000*ms,1000*ms));
+                s.PerfLevel=1; assert(!GmuPerfIdle(&s,1000*ms,0));
+                GmuPerfSet(&s,2); // no HFI region
+                assert(s.PerfFirstStatus==STATUS_INVALID_DEVICE_STATE && s.PerfFailLevel==2);
+                GmuPerfSet(&s,99); assert(s.PerfFirstStatus==STATUS_INVALID_DEVICE_STATE && s.PerfFailLevel==2);
+                GmuPerfDiag(&s,reinterpret_cast<HANDLE>(2));
+                assert(diagnostics[L"GpuPerfFirstStatus"]==static_cast<ULONG>(STATUS_INVALID_DEVICE_STATE) && diagnostics[L"GpuPerfFailLevel"]==2);
+                assert(EpiGpuThreadPriority(0)==0 && EpiGpuThreadPriority(1)==13 && EpiGpuThreadPriority(9)==9 &&
+                       EpiGpuThreadPriority(15)==15 && EpiGpuThreadPriority(16)==13 && EpiGpuThreadPriority(31)==13);
             }
             // W-3 owner: event-only submissions on a separate NC fence page.
             std::vector<ULONG> w3Page(PAGE_SIZE/4,0); GMU_W3_TRACE z3;
@@ -3683,6 +3781,28 @@ int main(int argc,char** argv) {
                 if(mode==5) assert(probe.W3c.History.Rows[17].Stage==3 && probe.W3c.History.Rows[17].Packets==2);
                 if(mode==4 || mode==5) assert(w3cRequest.Status==0 && probe.W3c.Trace.Stage==3);
                 finalP2(NT_SUCCESS(st) ? EPI_GMU_OK : EPI_GMU_E_CP,false); EpiW3Close();
+                w3cPeer=false; endPipe(); resetBlitPeer();
+            }
+            // Disarm failures: only an ISR that was not synchronized keeps the mappings (and with them the whole GMU). A dead GX
+            // fails the session, but the teardown goes on and releases the borrowed jobs.
+            for(ULONG mode=0;mode<3;++mode) {
+                resetBlitPeer(); probe.W3=nullptr; w3Active=false; cpSmmu.wddm=false; testFaultFsr=2;
+                prepP2(true); attachW3(); probe.W3=&z3; probe.W3b0=probe.W3b1=probe.W3b2=true;
+                probe.Pipe={}; probe.W3Irq={}; probe.Irq={}; probe.W3c.Ops=3; probe.IrqKeep=FALSE;
+                cpSmmu.wddm=true; testFaultFsr=0x400; w3b1Events=true;
+                w3Script.clear(); w3Mailbox=nullptr; w3Open=w3WakePending=false; p1StopAfter=4;
+                w3cRequest=blitJob(false,4,0,4096); w3cQueued=true;
+                irqDisarmStatus=mode==0 ? STATUS_INVALID_DEVICE_STATE : mode==1 ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
+                irqDisarmKeep=mode==1; irqFaults=0; irqFirstFault=0;
+                if(mode==2) { irqFaults=1UL<<9; irqFirstFault=(1UL<<20)|(1UL<<9); } // latched before the first poll of the owner
+                const NTSTATUS st=runP2();
+                assert(st==(mode==2 ? STATUS_IO_DEVICE_ERROR : irqDisarmStatus) && probe.IrqKeep==(mode==1));
+                if(mode==2) assert(p1.Cp.Reason==14 && (p1.Cp.IntStatus&(1UL<<9)) && !(p1.Checks&32) &&
+                                   diagnostics[L"GpuIrqFaultMask"]==(1UL<<9) && diagnostics[L"GpuIrqFirstFault"]==((1UL<<20)|(1UL<<9)));
+                irqDisarmStatus=STATUS_SUCCESS; irqDisarmKeep=false; irqFaults=irqFirstFault=0;
+                w3cDetached=true; GmuW3cDetached(&probe,reinterpret_cast<HANDLE>(2));
+                finalP2(EPI_GMU_E_CP,false); EpiW3Close();
+                if(probe.IrqKeep) { for(auto& m:probe.IrqMaps) { if(m) GmuUnmap(m,PAGE_SIZE); m=nullptr; } probe.IrqKeep=FALSE; }
                 w3cPeer=false; endPipe(); resetBlitPeer();
             }
             std::puts("W-3c owner tests passed: R32 fill/copy, alignment/width, wrap, cache/root order, deadlines/faults, pinned failure and detach lifecycle");
@@ -4284,6 +4404,46 @@ int main(int argc,char** argv) {
         assert(EpiZapLoad(nullptr,nullptr,zap.data(),static_cast<ULONG>(zap.size()),&warmPas,checkpoint,nullptr,false)==STATUS_DEVICE_BUSY);
         Reset();
         std::puts("W-7a warm restart tests passed: RSCC wake, masked STATUS0, ZAP reuse, fail-closed auth guard");
+    }
+    // W-2b teardown: a job is pending when the SMMU is detached. Every later restore step is made to fail in turn, which
+    // leaves through keep and retains the GMU. The worker must be released exactly once in every case.
+    {
+        const auto sqe=SqeImage(); const auto zap=ZapImage(); const ULONG disp[]={0xE1000000,0,1080,2400,4320,21};
+        const auto run=[&](bool stayAttached=false) {
+            Reset(); g5Fill=false; g5bFill=false; smmuDisableFails=stayAttached;
+            allowStageFWrite=true; allowG1Writes=true; allowG2Writes=true; allowG3Writes=true; allowG3bWrites=true;
+            allowG3cWrites=true; allowG4Writes=true; allowG5Writes=true; allowG5bWrites=true; allowZ1Writes=true;
+            allowS1Writes=true; allowR1Writes=true; allowD1Writes=true; allowV1Writes=true; allowA1Writes=true;
+            allowT1Writes=true; allowW1Writes=true; allowM1Writes=true; allowQ1Writes=true; allowH1Writes=true;
+            w2Completes=w2Closes=0; w2Queued=w2Taken=false; w2Request={}; w2Request.RootPa=0x180000200ULL; w2DetachFault=true; stepHistory.clear();
+            failGmuStep=0x2100; // B-1 and the session have their own tests: stop before them
+            WCHAR text[3072]={}; keep=FALSE;
+            const ULONG result=EpiGmuBootTest(reinterpret_cast<HANDLE>(1),reinterpret_cast<HANDLE>(2),cc,f.data(),static_cast<ULONG>(f.size()),
+                                  text,3072,&keep,true,true,true,true,true,true,true,true,true,true,true,true,true,
+                                  sqe.data(),static_cast<ULONG>(sqe.size()),true,true,true,true,true,true,true,
+                                  true,zap.data(),static_cast<ULONG>(zap.size()),true,true,true,disp,true,true,true,
+                                  true,true,true,true,true,true,true,true);
+            w2DetachFault=false; failGmuStep=0xFFFFFFFF; return result;
+        };
+        const auto released=[&]() { return w2Completes==1 && w2Closes==1 && !w2Taken && w2Request.Status==STATUS_IO_TIMEOUT && w2Request.RootPa==0x180000200ULL; };
+        run(); assert(!keep && released() && allocations.empty());
+        std::vector<ULONG> steps;
+        for(SIZE_T i=detachStepIndex;i<stepHistory.size();++i)
+            if(std::find(steps.begin(),steps.end(),stepHistory[i].second)==steps.end()) steps.push_back(stepHistory[i].second);
+        ULONG kept=0;
+        for(ULONG step:steps) {
+            failStepAfterDetach=step; const ULONG result=run(); failStepAfterDetach=0xFFFFFFFF;
+            assert(released());
+            if(keep) { ++kept; assert(result==EPI_GMU_E_TEARDOWN && g_KeptGmu && !g_KeptGmu->W2Pending); ClearQuarantine(); }
+        }
+        assert(kept>=20);
+        failUnmap=true; assert(run()==EPI_GMU_E_TEARDOWN && keep && released()); failUnmap=false; ClearQuarantine();
+        // The SMMU could not be detached: the GPU may still use the root, so the request must stay pinned.
+        assert(run(true)==EPI_GMU_E_TEARDOWN && keep && w2Completes==0 && w2Closes==0 && w2Taken && g_KeptGmu->W2Pending);
+        ClearQuarantine();
+        std::printf("W-2b teardown tests passed: %u restore steps, %u of them kept the GMU, each released the worker once\n",
+                    static_cast<unsigned>(steps.size()),static_cast<unsigned>(kept));
+        w2Queued=w2Taken=false; Reset();
     }
     // Offscreen boot diagnostics tests: D-1..H-1 render into offscreen 0x71000000 RAM,
     // never mapping or modifying visible UEFI framebuffer (d1Maps == 0, d1Band untouched).

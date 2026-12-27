@@ -24,6 +24,7 @@ inline ULONG READ_REGISTER_ULONG(volatile ULONG* p) { ++reads; return *p; }
 inline void WRITE_REGISTER_ULONG(volatile ULONG* p,ULONG v) { ++writes; OnWrite(p,v); }
 inline void KeMemoryBarrier() {}
 inline LONG InterlockedExchange(volatile LONG* p,LONG v) {LONG old=*p;*p=v;return old;}
+inline LONG InterlockedOr(volatile LONG* p,LONG v) {LONG old=*p;*p|=v;return old;}
 inline LONG InterlockedIncrement(volatile LONG* p) { return ++*p; }
 inline LONG InterlockedCompareExchange(volatile LONG* p,LONG v,LONG c) {LONG old=*p;if(old==c)*p=v;return old;}
 inline LONG64 InterlockedExchange64(volatile LONG64* p,LONG64 v) {LONG64 old=*p;*p=v;return old;}

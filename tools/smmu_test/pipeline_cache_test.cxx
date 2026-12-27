@@ -21,6 +21,9 @@ struct FakeCache { std::mutex lock; std::set<uint32_t> items; };
 static size_t g_EntryBytes = 1000;
 static volatile LONG g_Live = 0, g_Creates = 0, g_Merges = 0, g_RefuseData = 0;
 static HANDLE g_Gate = nullptr;     // GetData with a buffer waits for it
+static HANDLE g_InMerge = nullptr, g_MergeGate = nullptr;   // a merge sets the first and waits for the second
+static std::mutex g_DeviceLock;
+static std::set<VkPipelineCache> g_Device;   // caches that a device compiles into: never part of a merge
 static std::mutex g_LogLock;
 static std::vector<std::string> g_Log;
 
@@ -58,7 +61,12 @@ static VkResult VKAPI_CALL FakeCreate(VkDevice, const VkPipelineCacheCreateInfo*
     *out = reinterpret_cast<VkPipelineCache>(c);
     return VK_SUCCESS;
 }
-static void VKAPI_CALL FakeDestroy(VkDevice, VkPipelineCache c, const VkAllocationCallbacks*) { delete C(c); InterlockedDecrement(&g_Live); }
+static void VKAPI_CALL FakeDestroy(VkDevice, VkPipelineCache c, const VkAllocationCallbacks*)
+{
+    { std::lock_guard<std::mutex> l(g_DeviceLock); g_Device.erase(c); }
+    delete C(c);
+    InterlockedDecrement(&g_Live);
+}
 static VkResult VKAPI_CALL FakeGetData(VkDevice, VkPipelineCache h, size_t* bytes, void* data)
 {
     if (data && g_Gate) WaitForSingleObject(g_Gate, INFINITE);
@@ -76,6 +84,12 @@ static VkResult VKAPI_CALL FakeGetData(VkDevice, VkPipelineCache h, size_t* byte
 static VkResult VKAPI_CALL FakeMerge(VkDevice, VkPipelineCache dst, uint32_t n, const VkPipelineCache* src)
 {
     InterlockedIncrement(&g_Merges);
+    {
+        std::lock_guard<std::mutex> l(g_DeviceLock);
+        CHECK(g_Device.count(dst) == 0);
+        for (uint32_t i = 0; i < n; ++i) CHECK(g_Device.count(src[i]) == 0 && src[i] != dst);
+    }
+    if (g_MergeGate) { SetEvent(g_InMerge); WaitForSingleObject(g_MergeGate, INFINITE); }
     std::lock_guard<std::mutex> l(C(dst)->lock);
     for (uint32_t i = 0; i < n; ++i) C(dst)->items.insert(C(src[i])->items.begin(), C(src[i])->items.end());
     return VK_SUCCESS;
@@ -92,6 +106,7 @@ static void Setup(EpiVkCacheStore& s)
 }
 static void Compile(EpiVkCacheStore& s, uint32_t first, uint32_t count)
 {
+    { std::lock_guard<std::mutex> l(g_DeviceLock); g_Device.insert(s.cache); }
     for (uint32_t i = 0; i < count; ++i) {
         bool fresh;
         { std::lock_guard<std::mutex> l(C(s.cache)->lock); fresh = C(s.cache)->items.insert(first + i).second; }
@@ -394,9 +409,9 @@ static void TestBackgroundSave()
     Close(b);
     CHECK(g_Merges == merges);                                             // the file is still the one it has loaded
     s.Tick(t + 35000 + 60000);
-    CHECK(Finish(s) && g_Merges == merges + 1 && C(s.cache)->items.count(1001) == 1);
+    CHECK(Finish(s) && g_Merges == merges + 1 && C(s.cache)->items.count(1001) == 0);   // our own cache is not touched
     CHECK(ReadAll(g_File).size() == 64u + 36u + 32u * g_EntryBytes);
-    // Merging without having anything new: no write, and no second merge
+    // Without anything new: neither a merge nor a write. New for us but in the file already: one merge, no write.
     {
         EpiVkCacheStore a;
         Setup(a);
@@ -408,11 +423,35 @@ static void TestBackgroundSave()
         const LONG m = g_Merges;
         a.policy.pending = 1;
         a.Tick(a.policy.last + 60000);
+        CHECK(Finish(a) && g_Merges == m && Logged("saved") == saves);
+        Compile(a, 3000, 1);
+        a.Tick(a.policy.last + 60000);
         CHECK(Finish(a) && g_Merges == m + 1 && Logged("saved") == saves);
         a.policy.pending = 1;
         a.Tick(a.policy.last + 60000);
         CHECK(Finish(a) && g_Merges == m + 1 && Logged("saved") == saves);
         Close(a);
+    }
+    // A second save after a merge must not drop the other device's pipelines, although our cache does not have them.
+    // Meanwhile the device compiles: neither side waits for the other or changes the other's cache.
+    {
+        g_InMerge = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        g_MergeGate = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        const size_t before = C(s.cache)->items.size();
+        Compile(s, 3100, 1);
+        s.Tick(t + 35000 + 180000);
+        CHECK(s.job != nullptr && WaitForSingleObject(g_InMerge, 10000) == WAIT_OBJECT_0);
+        Compile(s, 3200, 10);
+        CHECK(C(s.cache)->items.size() == before + 11u && s.job->finished == 0);
+        SetEvent(g_MergeGate);
+        CHECK(Finish(s) && C(s.cache)->items.size() == before + 11u && C(s.cache)->items.count(1000) == 0);
+        CloseHandle(g_MergeGate); CloseHandle(g_InMerge);
+        g_MergeGate = g_InMerge = nullptr;
+        EpiVkCacheStore r;
+        Setup(r);
+        CHECK(r.Open(c_Exe, true) && C(r.cache)->items.count(1000) == 1 && C(r.cache)->items.count(1001) == 1 &&
+              C(r.cache)->items.count(3100) == 1 && C(r.cache)->items.count(3200) == 0);
+        Close(r);
     }
     // DestroyDevice during a save: waits until the driver is not used any more, then writes what is newer.
     Compile(s, 4000, 8);
@@ -429,7 +468,8 @@ static void TestBackgroundSave()
     {
         EpiVkCacheStore r;
         Setup(r);
-        CHECK(r.Open(c_Exe, true) && C(r.cache)->items.count(4007) == 1 && C(r.cache)->items.count(5000) == 1);
+        CHECK(r.Open(c_Exe, true) && C(r.cache)->items.count(4007) == 1 && C(r.cache)->items.count(5000) == 1 && C(r.cache)->items.count(1001) == 1 &&
+              C(r.cache)->items.count(3209) == 1);
         Close(r);
     }
     // After Stop, submits of the teardown must not start another save.

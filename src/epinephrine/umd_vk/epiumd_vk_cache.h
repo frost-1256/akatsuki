@@ -115,6 +115,15 @@ struct EpiVkCacheBlob {
         bytes = data ? n : 0;
         return data != nullptr;
     }
+    void Swap(EpiVkCacheBlob& other)
+    {
+        uint8_t* const d = data;
+        const size_t n = bytes;
+        data = other.data;
+        bytes = other.bytes;
+        other.data = d;
+        other.bytes = n;
+    }
 };
 
 // ---- Names and directories ----
@@ -370,13 +379,16 @@ struct EpiVkCacheJob {
     EpiVkCachePath path = {};
     uint64_t savedBytes = 0;
     uint32_t savedCrc = 0;
+    bool savedKnown = false;
     uint32_t pipelines = 0;
     EpiVkCacheLogFn log = nullptr;
     // Results
     DWORD error = ERROR_SUCCESS;
     bool full = false;
-    uint64_t newBytes = 0;
+    uint64_t newBytes = 0;         // the three saved* values of the store after this save; 0: unchanged
     uint32_t newCrc = 0;
+    bool newKnown = false;
+    uint64_t payloadBytes = 0;     // written to the file
 
     void Release()
     {
@@ -386,43 +398,77 @@ struct EpiVkCacheJob {
         VirtualFree(this, 0, MEM_RELEASE);
     }
 
-    // The payload to write, or false when there is nothing (more) to save.
-    bool Collect(EpiVkCacheBlob& blob)
+    enum class Data { Ok, NothingNew, Full, Failed };
+
+    // Serializes a cache. NothingNew: it is not larger than `atLeast`.
+    Data Serialize(VkPipelineCache c, uint64_t atLeast, EpiVkCacheBlob& blob, uint64_t& bytes)
     {
-        // Another device or process with the same name may have written the file since: keep what it has compiled.
-        EpiVkCacheBlob other;
-        if (vk.Merge && EpiVkCacheRead(path, id, other, &savedCrc) == nullptr) {
-            VkPipelineCacheCreateInfo ci = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
-            ci.initialDataSize = other.bytes - sizeof(EpiVkCacheHeader);
-            ci.pInitialData = other.data + sizeof(EpiVkCacheHeader);
-            VkPipelineCache c = VK_NULL_HANDLE;
-            // Turnip locks both caches, so the device may go on compiling into this one.
-            if (vk.Create(dev, &ci, nullptr, &c) == VK_SUCCESS) {
-                (void)vk.Merge(dev, cache, 1, &c);
-                vk.Destroy(dev, c, nullptr);
-            }
-            // Also when nothing has to be written, or the next save would merge the same file again
-            savedBytes = newBytes = ci.initialDataSize;
-            newCrc = reinterpret_cast<const EpiVkCacheHeader*>(other.data)->payloadCrc;
-        }
         for (int attempt = 0; attempt < 3; ++attempt) {
             size_t n = 0;
-            if (vk.GetData(dev, cache, &n, nullptr) != VK_SUCCESS) { error = ERROR_GEN_FAILURE; return false; }
-            if (n <= savedBytes) return false;
-            if (n > EPI_VK_CACHE_MAX_BYTES) { full = true; return false; }
+            if (vk.GetData(dev, c, &n, nullptr) != VK_SUCCESS) { error = ERROR_GEN_FAILURE; return Data::Failed; }
+            if (n <= atLeast) return Data::NothingNew;
+            if (n > EPI_VK_CACHE_MAX_BYTES) return Data::Full;
             // Room for what is compiled in the meantime
-            if (!blob.Alloc(n + (256u << 10))) { error = ERROR_NOT_ENOUGH_MEMORY; return false; }
+            if (!blob.Alloc(n + (256u << 10))) { error = ERROR_NOT_ENOUGH_MEMORY; return Data::Failed; }
             n = blob.bytes;
-            const VkResult vr = vk.GetData(dev, cache, &n, blob.data);
+            const VkResult vr = vk.GetData(dev, c, &n, blob.data);
             if (vr == VK_SUCCESS && n != 0 && n <= blob.bytes) {
-                if (n > EPI_VK_CACHE_MAX_BYTES) { full = true; return false; }
-                newBytes = n;
-                return true;
+                if (n > EPI_VK_CACHE_MAX_BYTES) return Data::Full;
+                bytes = n;
+                return Data::Ok;
             }
             if (vr != VK_INCOMPLETE) break;
         }
         error = ERROR_GEN_FAILURE;
-        return false;
+        return Data::Failed;
+    }
+
+    VkPipelineCache Private(const void* data, size_t bytes)
+    {
+        VkPipelineCacheCreateInfo ci = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+        ci.initialDataSize = bytes;
+        ci.pInitialData = data;
+        VkPipelineCache c = VK_NULL_HANDLE;
+        return vk.Create(dev, &ci, nullptr, &c) == VK_SUCCESS ? c : VK_NULL_HANDLE;
+    }
+
+    // The payload to write, or false when there is nothing (more) to save.
+    // The cache of the device is only read. It must not be the destination of vkMergePipelineCaches, which requires external
+    // synchronization of that cache, while the device compiles into it on another thread.
+    bool Collect(EpiVkCacheBlob& blob)
+    {
+        uint64_t liveBytes = 0;
+        Data r = Serialize(cache, savedBytes, blob, liveBytes);
+        if (r != Data::Ok) { full = r == Data::Full; return false; }
+        payloadBytes = newBytes = liveBytes;
+        newKnown = true;
+
+        // Another device or process with the same name may have written the file since: keep what it has compiled. Our cache
+        // does not get those pipelines, so such a file is read again for the next save.
+        EpiVkCacheBlob other;
+        if (!vk.Merge || EpiVkCacheRead(path, id, other, savedKnown ? &savedCrc : nullptr) != nullptr) return true;
+        const uint64_t otherBytes = other.bytes - sizeof(EpiVkCacheHeader);
+        // The file, a copy of ours, and the destination
+        VkPipelineCache tmp[3] = { Private(other.data + sizeof(EpiVkCacheHeader), (size_t)otherBytes), VK_NULL_HANDLE, VK_NULL_HANDLE };
+        if (tmp[0] != VK_NULL_HANDLE) tmp[1] = Private(blob.data, (size_t)liveBytes);
+        if (tmp[1] != VK_NULL_HANDLE) tmp[2] = Private(nullptr, 0);
+        r = Data::Ok;                              // a file that the driver refuses is replaced by our own data
+        if (tmp[2] != VK_NULL_HANDLE) {
+            uint64_t bytes = 0;
+            EpiVkCacheBlob both;
+            if (vk.Merge(dev, tmp[2], 2, tmp) != VK_SUCCESS) { error = ERROR_GEN_FAILURE; r = Data::Failed; }
+            else r = Serialize(tmp[2], otherBytes, both, bytes);
+            if (r == Data::Ok) {
+                blob.Swap(both);
+                payloadBytes = bytes;
+            }
+            newKnown = false;
+        } else if (tmp[0] != VK_NULL_HANDLE) { error = ERROR_GEN_FAILURE; r = Data::Failed; }
+        for (VkPipelineCache c : tmp) {
+            if (c != VK_NULL_HANDLE) vk.Destroy(dev, c, nullptr);
+        }
+        full = r == Data::Full;
+        return r == Data::Ok;                      // NothingNew: the file has all of ours already
     }
 
     void Run(bool background)
@@ -434,7 +480,7 @@ struct EpiVkCacheJob {
         // Only now: at a low priority the cache lock of the driver would be held for too long.
         if (background) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
         if (have) {
-            const EpiVkCacheHeader head = EpiVkCacheMakeHeader(id, blob.data, newBytes);
+            const EpiVkCacheHeader head = EpiVkCacheMakeHeader(id, blob.data, payloadBytes);
             newCrc = head.payloadCrc;
             error = EpiVkCacheWrite(path, head, blob.data, background, &cancel);
         }
@@ -442,7 +488,7 @@ struct EpiVkCacheJob {
         if (full) log("PipelineCache: more than %u MB, not saved any more", (unsigned)(EPI_VK_CACHE_MAX_BYTES >> 20));
         else if (error == ERROR_CANCELLED) {}
         else if (error != ERROR_SUCCESS) log("PipelineCache: save failed err=%lu", error);
-        else if (have) log("PipelineCache: saved %llu bytes, %u new pipelines, %llu ms%s", (unsigned long long)newBytes, pipelines,
+        else if (have) log("PipelineCache: saved %llu bytes, %u new pipelines, %llu ms%s", (unsigned long long)payloadBytes, pipelines,
                            (unsigned long long)(GetTickCount64() - t0), background ? "" : " (at exit)");
         InterlockedExchange(&finished, 1);
     }
@@ -469,6 +515,7 @@ struct EpiVkCacheStore {
     EpiVkCachePolicy policy;
     uint64_t savedBytes = 0;       // size of the cache when it was loaded or saved
     uint32_t savedCrc = 0;         // of the file at that time
+    bool savedKnown = false;       // the cache holds everything that is in the file with that checksum
     ULONGLONG loadedAt = 0;        // 0: nothing came from the disk
     uint32_t hits = 0, misses = 0;
     EpiVkCacheJob* job = nullptr;
@@ -499,6 +546,7 @@ struct EpiVkCacheStore {
                 size_t n = 0;
                 savedBytes = vk.GetData(dev, cache, &n, nullptr) == VK_SUCCESS ? n : ci.initialDataSize;
                 savedCrc = reinterpret_cast<const EpiVkCacheHeader*>(blob.data)->payloadCrc;
+                savedKnown = true;
                 loadedAt = GetTickCount64();
                 log("PipelineCache: hit, %llu bytes in %llu ms, %s", (unsigned long long)ci.initialDataSize,
                     (unsigned long long)(loadedAt - policy.last), shown);
@@ -536,6 +584,7 @@ struct EpiVkCacheStore {
         memcpy(j->path, path, sizeof(path));
         j->savedBytes = savedBytes;
         j->savedCrc = savedCrc;
+        j->savedKnown = savedKnown;
         j->pipelines = policy.pending;
         j->log = log;
         return j;
@@ -549,7 +598,7 @@ struct EpiVkCacheStore {
         else if (job->error != ERROR_SUCCESS) { ++policy.failures; policy.pending += job->pipelines; }
         else {
             policy.failures = 0;
-            if (job->newBytes) { savedBytes = job->newBytes; savedCrc = job->newCrc; }
+            if (job->newBytes) { savedBytes = job->newBytes; savedCrc = job->newCrc; savedKnown = job->newKnown; }
         }
         job->Release();
         job = nullptr;

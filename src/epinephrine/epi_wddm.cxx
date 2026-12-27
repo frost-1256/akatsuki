@@ -179,6 +179,9 @@ struct _EPI_WDDM
     ULONG FirstRange[10];
     ULONG FirstFault[12]; // site, fence, range, parser cursor, header and counters; no pointers
     volatile LONG PagingErrorMask;  // WddmPagingErrorMask, bit per site
+    ULONG       PagingFails;        // worker only: paging buffers that EpiWddmRunPaging reported as failed
+    NTSTATUS    PagingFirstStatus;
+    UINT        PagingFirstFence;
     ULONG       ResetEpoch[EPI_WDDM_NODES];    // QueueLock
     volatile LONG ResetState;  // zero = accepting work, see wddm/reset.inc
     volatile LONG ResetNodeMask; // bit (1 << node) set while that node is resetting (scopes notification/submit gating)

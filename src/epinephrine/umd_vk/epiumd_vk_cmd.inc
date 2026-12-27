@@ -394,7 +394,8 @@ static bool SubmitAsync(EpiVkDevice* d, const char* where)
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1;
     si.pCommandBuffers = &s.cmd;
-    d->vk.ResetFences(d->dev, 1, &s.fence);
+    vr = d->vk.ResetFences(d->dev, 1, &s.fence);
+    if (vr != VK_SUCCESS) { LoseDevice(d, "vkResetFences", vr, 0, false); return false; }   // nothing was submitted
     const uint64_t t0 = NowUs();
     vr = d->vk.QueueSubmit(d->queue, 1, &si, s.fence);
     if (vr != VK_SUCCESS) {

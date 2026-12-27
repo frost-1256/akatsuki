@@ -63,6 +63,8 @@ static NTSTATUS GmuP1Live(GMU_TEST* S,volatile ULONG* Cc,const GMU_GX_TRACE* T,G
     KeMemoryBarrier(); C->ShadowAfter=*Shadow; C->Rptr=READ_REGISTER_ULONG(Cp+6);
     if (!GmuP1Pointer(G,C->Rptr) || !GmuP1Pointer(G,C->ShadowAfter)) { return STATUS_IO_DEVICE_ERROR; }
     C->WptrAfter=READ_REGISTER_ULONG(Cp+7); C->IntStatus=READ_REGISTER_ULONG(Gpu+0x201);
+    // In this order: the ISR latches an error bit before it clears the register.
+    KeMemoryBarrier(); C->IntStatus|=EpiGpuIrqFaultMask();
     if (C->IntStatus&(1UL<<23)) { C->Reason=11; return STATUS_IO_DEVICE_ERROR; }
     if (C->IntStatus&((1UL<<1)|(1UL<<9)|(1UL<<24))) { C->Reason=14; return STATUS_IO_DEVICE_ERROR; }
     return STATUS_SUCCESS;

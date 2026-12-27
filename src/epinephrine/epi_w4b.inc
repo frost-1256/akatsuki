@@ -49,16 +49,21 @@ static VOID EpiW4bBeginFlip(EPI_W4B_STATE* S, ULONG TargetPa, LONGLONG Address)
 }
 
 // Completes the pending flip when a frame has started since (epi_w4b.hxx), or in any case with Force (no register
-// access). CrtcAddress is what the VSync reports to dxgkrnl. TRUE: nothing is pending.
+// access). CrtcAddress is what the VSync reports to dxgkrnl. TRUE: nothing is pending. FALSE: not shown yet, or busy: the
+// claim belongs to someone else (a report that never returns from a register read must not hold a thread with ScanLock).
 // Called by the VSync report at DIRQL (ByIsr) and by threads that hold ScanLock.
 static BOOLEAN EpiW4bTryComplete(EPI_W4B_STATE* S, volatile LONGLONG* CrtcAddress, BOOLEAN ByIsr, BOOLEAN Force)
 {
+    ULONGLONG qpc = 0, begin = 0;
     for (;;)
     {
         const LONG old = InterlockedCompareExchange(&S->Pending, EPI_W4B_CLAIMED, EPI_W4B_PENDING);
         if (old == EPI_W4B_IDLE) { return TRUE; }
         if (old == EPI_W4B_PENDING) { break; }
         if (ByIsr) { return FALSE; }   // a thread is looking at it right now
+        const ULONGLONG now = KeQueryInterruptTimePrecise(&qpc);
+        if (begin == 0) { begin = now; }
+        if (now - begin >= EPI_W4B_CLAIM_100NS) { return FALSE; }
         YieldProcessor();              // the VSync report, on another processor
     }
     if (!Force)
@@ -72,7 +77,6 @@ static BOOLEAN EpiW4bTryComplete(EPI_W4B_STATE* S, volatile LONGLONG* CrtcAddres
         S->Trace.Good++;
         if (ByIsr)
         {
-            ULONGLONG qpc = 0;
             const ULONG us = static_cast<ULONG>((KeQueryInterruptTimePrecise(&qpc) - S->PendingAt) / 10);
             S->Trace.SumUs += us;
             if (us > S->Trace.MaxUs) { S->Trace.MaxUs = us; }
@@ -92,10 +96,10 @@ static BOOLEAN EpiW4bStuck(const EPI_W4B_STATE* S)
     return (EpiW4bRd(S->Ctl0, EPI_W4B_CTL0_FLUSH) & EPI_W4B_CTL_FLUSH_VIG0) != 0;
 }
 
-// Worker: waits for a flip that is still pending. FALSE: no frame started in time.
-static BOOLEAN EpiW4bFinishFlip(EPI_W4B_STATE* S, volatile LONGLONG* CrtcAddress, ULONG TimeoutMs)
+// Worker: waits for a flip that is still pending. FALSE: no frame started in time (with Force: the claim did not end).
+static BOOLEAN EpiW4bFinishFlip(EPI_W4B_STATE* S, volatile LONGLONG* CrtcAddress, ULONG TimeoutMs, BOOLEAN Force = FALSE)
 {
-    for (ULONG ms = 0; !EpiW4bTryComplete(S, CrtcAddress, FALSE, FALSE); ++ms)
+    for (ULONG ms = 0; !EpiW4bTryComplete(S, CrtcAddress, FALSE, Force); ++ms)
     {
         if (ms >= TimeoutMs) { return FALSE; }
         LARGE_INTEGER delay;
@@ -213,11 +217,17 @@ static VOID EpiW4bOpen(_Inout_ EPI_WDDM* W, _In_opt_ const EPI_HW_RESOURCES* Res
     InterlockedExchangePointer(&W->Vsync->Flip, s);
 }
 
+// FALSE: the MDP may still scan out VidMem, which then stays allocated.
 static BOOLEAN EpiW4bRestoreBootFb(_Inout_ EPI_WDDM* W, _In_opt_ PUCHAR BootFbVa, ULONG MinFrames)
 {
     EPI_W4B_STATE* s = &W->W4b;
     if (!s->Active) { return TRUE; }
-    EpiW4bTryComplete(s, &W->Vsync->CrtcAddress, FALSE, TRUE);   // replaced by the restore
+    if (!EpiW4bFinishFlip(s, &W->Vsync->CrtcAddress, EPI_W4B_BUSY_MS, TRUE))   // replaced by the restore
+    {
+        s->Trace.RestoreOk = 0;
+        s->SafeToFreeVidMem = FALSE;
+        return FALSE;
+    }
     if (s->CurrentPa == s->BootFbPa)
     {
         s->SafeToFreeVidMem = TRUE;
@@ -252,7 +262,7 @@ static VOID EpiW4bService(_Inout_ EPI_WDDM* W)
     ULONGLONG qpc = 0;
     if (KeQueryInterruptTimePrecise(&qpc) - s->PendingAt < EPI_W4B_TIMEOUT_MS * 10000ULL) { return; }
     KeWaitForSingleObject(&W->ScanLock, Executive, KernelMode, FALSE, NULL);
-    if (!EpiW4bTryComplete(s, &W->Vsync->CrtcAddress, FALSE, FALSE) || EpiW4bStuck(s))
+    if (!EpiW4bFinishFlip(s, &W->Vsync->CrtcAddress, EPI_W4B_BUSY_MS) || EpiW4bStuck(s))
     {
         EpiW4bFlipFailed(s);
         InterlockedExchange(&W->ScanForce, 1);
