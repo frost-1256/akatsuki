@@ -10,6 +10,7 @@
 //   epiumd_vk_res.inc    resources, Map, copies
 //   epiumd_vk_pipe.inc   shaders, state objects, pipelines, draws, dispatches
 //   epiumd_vk_dxgi.inc   flush and present
+//   epiumd_vk_cache.h    pipeline cache on disk
 
 #include "epiumd_vk_dev.h"
 
@@ -192,6 +193,15 @@ void ReadProperties(EpiVkDevice* d, char (&name)[VK_MAX_PHYSICAL_DEVICE_NAME_SIZ
     d->vk.GetPhysicalDeviceProperties2(d->physDev, &p2);
     d->limits = p2.properties.limits;
     memcpy(name, p2.properties.deviceName, sizeof(name));
+    EpiVkCacheId& id = d->pipeStore.id;
+    id.vendorID = p2.properties.vendorID;
+    id.deviceID = p2.properties.deviceID;
+    id.driverVersion = p2.properties.driverVersion;
+    memcpy(id.uuid, p2.properties.pipelineCacheUUID, sizeof(id.uuid));
+    const uint8_t* const pe = reinterpret_cast<const uint8_t*>(d->vk.hMod);
+    const auto* const nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(pe + reinterpret_cast<const IMAGE_DOS_HEADER*>(pe)->e_lfanew);
+    id.icdStamp = nt->FileHeader.TimeDateStamp;
+    id.icdBytes = nt->OptionalHeader.SizeOfImage;
     EpiVkShaderCaps& c = d->shaderCaps;
     c.ssboAlign = (uint32_t)std::max<VkDeviceSize>(4u, d->limits.minStorageBufferOffsetAlignment);
     c.maxTessFactor = (float)d->limits.maxTessellationGenerationLevel;
@@ -263,6 +273,17 @@ bool CreateVulkanDevice(EpiVkDevice* d, char (&name)[VK_MAX_PHYSICAL_DEVICE_NAME
     if (d->hasXfb) { EPI_VK_XFB_FUNCS(LOAD_DEV) }
     if (missing) { EpiVkLog("vk%s is missing", missing); return false; }
     d->vk.GetDeviceQueue(d->dev, d->queueFamily, 0, &d->queue);
+
+    // Without the last two there is only a cache in memory.
+    EpiVkCacheStore& pc = d->pipeStore;
+    pc.dev = d->dev;
+    pc.log = &EpiVkLog;
+    const auto load = [d](const char* fn) { return d->vk.GetDeviceProcAddr(d->dev, fn); };
+    pc.vk.Create = reinterpret_cast<PFN_vkCreatePipelineCache>(load("vkCreatePipelineCache"));
+    pc.vk.Destroy = reinterpret_cast<PFN_vkDestroyPipelineCache>(load("vkDestroyPipelineCache"));
+    pc.vk.GetData = reinterpret_cast<PFN_vkGetPipelineCacheData>(load("vkGetPipelineCacheData"));
+    pc.vk.Merge = reinterpret_cast<PFN_vkMergePipelineCaches>(load("vkMergePipelineCaches"));
+    if (!pc.vk.Create || !pc.vk.Destroy) { EpiVkLog("vkCreatePipelineCache is missing"); return false; }
     return true;
 }
 
@@ -298,8 +319,9 @@ bool CreateDeviceObjects(EpiVkDevice* d, bool probeOnly)
     d->ringSize = totalRing;
     if (probeOnly) return true;
 
-    const VkPipelineCacheCreateInfo pc = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
-    if (d->vk.CreatePipelineCache(d->dev, &pc, nullptr, &d->pipelineCache) != VK_SUCCESS) return false;
+    WCHAR exe[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH - 1);
+    if (!d->pipeStore.Open(exe, EpiVkCacheEnabled())) return false;
 
     VkQueryPoolCreateInfo qp = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
     qp.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -357,14 +379,15 @@ void APIENTRY VkDestroyDevice(D3D10DDI_HDEVICE hDev)
     if (!d) return;
     if (d->ready) {
         if (d->deviceLost) {
-            EpiVkLog("DestroyDevice draws=%ld disp=%ld clears=%ld copies=%ld presents=%ld submits=%ld pipes=%ld lost=1", d->cntDraws, d->cntDispatches,
-                     d->cntClears, d->cntCopies, d->cntPresents, d->cntSubmits, d->cntPipelines);
+            EpiVkLog("DestroyDevice draws=%ld disp=%ld clears=%ld copies=%ld presents=%ld submits=%ld pipes=%ld (%u from cache) lost=1", d->cntDraws, d->cntDispatches,
+                     d->cntClears, d->cntCopies, d->cntPresents, d->cntSubmits, d->cntPipelines, d->pipeStore.hits);
         } else {
-            EpiVkLogVerbose("DestroyDevice draws=%ld disp=%ld clears=%ld copies=%ld presents=%ld submits=%ld pipes=%ld lost=0", d->cntDraws, d->cntDispatches,
-                     d->cntClears, d->cntCopies, d->cntPresents, d->cntSubmits, d->cntPipelines);
+            EpiVkLogVerbose("DestroyDevice draws=%ld disp=%ld clears=%ld copies=%ld presents=%ld submits=%ld pipes=%ld (%u from cache) lost=0", d->cntDraws, d->cntDispatches,
+                     d->cntClears, d->cntCopies, d->cntPresents, d->cntSubmits, d->cntPipelines, d->pipeStore.hits);
         }
         LogLatency(d);
     }
+    d->pipeStore.Stop();
     if (d->dev && d->slotCount > 0) {
         if (!GpuIdle(d, EPI_VK_WAIT_NS)) EpiVkLog("DestroyDevice: the GPU did not finish, the Vulkan device is leaked");
         SubmitAndWait(d, "destroy device");
@@ -384,7 +407,7 @@ void APIENTRY VkDestroyDevice(D3D10DDI_HDEVICE hDev)
         for (EpiVkQueryClassState& q : d->qc) if (q.pool) d->vk.DestroyQueryPool(d->dev, q.pool, nullptr);
         if (d->timestampPool) d->vk.DestroyQueryPool(d->dev, d->timestampPool, nullptr);
         if (d->defaultSampler) d->vk.DestroySampler(d->dev, d->defaultSampler, nullptr);
-        if (d->pipelineCache) d->vk.DestroyPipelineCache(d->dev, d->pipelineCache, nullptr);
+        if (!d->gpuPending) d->pipeStore.Destroy();
         for (uint32_t i = 0; i < d->slotCount; ++i) {
             EpiVkFrameSlot& s = d->slots[i];
             for (VkDescriptorPool p : s.descPools) d->vk.DestroyDescriptorPool(d->dev, p, nullptr);

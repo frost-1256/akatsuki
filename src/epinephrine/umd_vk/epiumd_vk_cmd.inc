@@ -44,7 +44,7 @@ static void LogLatency(EpiVkDevice* d)
              l.maxUs, l.over50Ms, d->cntStale);
 }
 
-static void CountLatency(EpiVkDevice* d, uint64_t us)
+static void CountLatency(EpiVkDevice* d, uint64_t us, const char* where, uint64_t serial)
 {
     EpiVkLatency& l = d->latency;
     uint32_t i = 0;
@@ -54,8 +54,8 @@ static void CountLatency(EpiVkDevice* d, uint64_t us)
     l.maxUs = std::max(l.maxUs, (uint32_t)std::min<uint64_t>(us, 0xFFFFFFFFu));
     if (us >= 50000u) {
         ++l.over50Ms;
-        EpiVkLog("SlowSubmit #%ld %llums draws=%ld clears=%ld copies=%ld passes=%ld", d->cntSubmits,
-                 (unsigned long long)(us / 1000u), d->cntDraws, d->cntClears, d->cntCopies, d->cntPasses);
+        EpiVkLog("SlowSubmit #%ld %llums at %s (serial %llu of %llu) draws=%ld clears=%ld copies=%ld passes=%ld", d->cntSubmits,
+                 (unsigned long long)(us / 1000u), where, (unsigned long long)serial, (unsigned long long)d->lastSubmitted, d->cntDraws, d->cntClears, d->cntCopies, d->cntPasses);
     }
     const ULONGLONG tick = GetTickCount64();
     if (tick - d->latencyLogged >= 60000u) {
@@ -80,6 +80,7 @@ static void LoseDevice(EpiVkDevice* d, const char* where, VkResult vr, uint64_t 
     EpiVkLog("%s failed: %d after %llums, GPU %s -> DEVICE_REMOVED", where, (int)vr, (unsigned long long)(us / 1000u),
              stillBusy ? "may still be busy (nothing is freed until its fence completes)" : "idle");
     d->deviceLost = true;
+    d->pipeStore.DeviceLost(GetTickCount64());
     if (stillBusy && !d->gpuPending) {
         d->gpuPending = true;
         d->vkLive = d->vk;
@@ -293,7 +294,7 @@ static bool WaitOneSlot(EpiVkDevice* d, EpiVkFrameSlot& s, const char* where)
             LoseDevice(d, where, vr, waitUs, true);
             return false;
         }
-        CountLatency(d, waitUs);
+        CountLatency(d, waitUs, where, s.serial);
     } else if (vr != VK_SUCCESS) {
         LoseDevice(d, where, vr, 0, true);
         return false;
@@ -411,6 +412,7 @@ static bool SubmitAsync(EpiVkDevice* d, const char* where)
     ++d->epoch;
     d->curSlot = (idx + 1u) % d->slotCount;
     d->cmd = d->slots[d->curSlot].cmd;
+    d->pipeStore.Tick(GetTickCount64());
 
     const bool hasQueries = !d->segments.empty() || !d->timestamps.empty();
     if (hasQueries) {

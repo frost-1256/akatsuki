@@ -198,12 +198,26 @@ static VOID EpiWddmWriteTrace(_Inout_ EPI_WDDM* W)
     ZwClose(hParams);
 }
 
+// The worker runs the DMA buffers of all processes. At the default priority 8 it competes with everything that starts
+// at sign-in, and so does whoever holds ScanLock while the worker wants it. Device Parameters\EpiGpuThreadBoost = 0
+// turns the higher priority off.
+static BOOLEAN EpiWddmBoostWanted(_In_ EPI_WDDM* W)
+{
+    HANDLE hParams = NULL, hDiag = NULL;
+    if (!g_EpiWddmPersistent || !NT_SUCCESS(EpiOpenDiag(W->Pdo, &hParams, &hDiag))) { return FALSE; }
+    const BOOLEAN on = (EpiQueryDword(hParams, L"EpiGpuThreadBoost", 1) != 0) ? TRUE : FALSE;
+    ZwClose(hDiag);
+    ZwClose(hParams);
+    return on;
+}
+
 static KSTART_ROUTINE EpiWddmWorker;
 static VOID EpiWddmWorker(_In_ PVOID Context)
 {
     EPI_WDDM* W = static_cast<EPI_WDDM*>(Context);
     LONG written = -1;
     ULONGLONG lastTrace = 0;
+    if (EpiWddmBoostWanted(W)) { KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY); }
     for (;;)
     {
         LARGE_INTEGER timeout;
@@ -255,6 +269,7 @@ static VOID EpiWddmWatch(_In_ PVOID Context)
         ZwClose(hDiag);
         ZwClose(hParams);
     }
+    const BOOLEAN boost = EpiWddmBoostWanted(W);
     while (!W->Exit && !W->WatchExit)
     {
         LARGE_INTEGER delay;
@@ -263,7 +278,10 @@ static VOID EpiWddmWatch(_In_ PVOID Context)
         if (W->Exit || W->WatchExit) { break; }
         if (InterlockedCompareExchange(&W->ResetState, 0, 0) == EpiSuspended) { continue; }
         W->T.WatchWrites++;
+        // Reads the framebuffer with ScanLock held, which the worker may need: not to be preempted meanwhile.
+        const KPRIORITY old = boost ? KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY) : 0;
         EpiWddmProbeFrame(W, thumb, EPI_FRAME_THUMB_MAX);
+        if (boost) { KeSetPriorityThread(KeGetCurrentThread(), old); }
         EpiWddmWriteTrace(W);
         if (g_EpiWddmPersistent && !W->BootStrikesCleared && W->T.WatchWrites >= 15 && W->T.ScanCopies >= 1)
         {

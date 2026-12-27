@@ -4,6 +4,7 @@
 
 #include "epiumd_vk_fmt.h"
 #include "epiumd_vk_dxbc.h"
+#include "epiumd_vk_cache.h"
 
 #include <memory>
 #include <unordered_map>
@@ -23,7 +24,7 @@ void EpiVkLogVerbose(const char* fmt, ...);
 #define EPI_VK_DESTROY_FUNCS(X) \
     X(DestroyDevice) X(DestroyCommandPool) X(ResetCommandPool) X(DestroyFence) X(FreeMemory) X(UnmapMemory) \
     X(DestroyBuffer) X(DestroyBufferView) X(DestroyImage) X(DestroyImageView) X(DestroySampler) X(DestroyShaderModule) \
-    X(DestroyDescriptorSetLayout) X(DestroyPipelineLayout) X(DestroyPipeline) X(DestroyPipelineCache) \
+    X(DestroyDescriptorSetLayout) X(DestroyPipelineLayout) X(DestroyPipeline) \
     X(DestroyDescriptorPool) X(ResetDescriptorPool) X(DestroyQueryPool) X(ResetQueryPool)
 
 #define EPI_VK_DEVICE_FUNCS(X) \
@@ -31,7 +32,7 @@ void EpiVkLogVerbose(const char* fmt, ...);
     X(BeginCommandBuffer) X(EndCommandBuffer) X(CreateFence) X(WaitForFences) X(ResetFences) X(AllocateMemory) \
     X(MapMemory) X(CreateBuffer) X(GetBufferMemoryRequirements) X(BindBufferMemory) X(CreateBufferView) X(CreateImage) \
     X(GetImageMemoryRequirements) X(BindImageMemory) X(CreateImageView) X(CreateSampler) X(CreateShaderModule) \
-    X(CreateDescriptorSetLayout) X(CreatePipelineLayout) X(CreatePipelineCache) X(CreateGraphicsPipelines) \
+    X(CreateDescriptorSetLayout) X(CreatePipelineLayout) X(CreateGraphicsPipelines) \
     X(CreateComputePipelines) X(CreateDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
     X(CreateQueryPool) X(GetQueryPoolResults) X(CmdPipelineBarrier) X(CmdClearColorImage) X(CmdClearDepthStencilImage) \
     X(CmdClearAttachments) X(CmdCopyBuffer) X(CmdUpdateBuffer) X(CmdFillBuffer) X(CmdCopyImage) X(CmdCopyBufferToImage) \
@@ -388,7 +389,7 @@ struct EpiVkDevice {
     uint32_t slotCount = 0;
     uint32_t curSlot = 0;
     VkCommandBuffer cmd = VK_NULL_HANDLE;   // always equals slots[curSlot].cmd
-    VkPipelineCache pipelineCache = VK_NULL_HANDLE;
+    EpiVkCacheStore pipeStore;              // the VkPipelineCache and its file
     VkSampler defaultSampler = VK_NULL_HANDLE;
     std::unordered_map<uint32_t, VkFormatProperties> formatProps;
 

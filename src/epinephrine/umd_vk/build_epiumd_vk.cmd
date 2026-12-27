@@ -20,7 +20,7 @@ set LLD="C:\Program Files\LLVM\bin\lld-link.exe"
 
 set CFLAGS=--target=aarch64-pc-windows-msvc /MT /nologo /utf-8 /W3 /EHs-c- /clang:-std=c++17 /permissive- /O2 /Gw ^
  -DDXBC_SPV_ENABLE_SM3 -DDXBC_SPV_ENABLE_SM5 -DDXBC_SPV_ENABLE_SPIRV -D_CRT_SECURE_NO_WARNINGS -Wno-unused-command-line-argument ^
- /I"%SRC%" /I"%DXBC_INC%" /I"%VK_INC%" ^
+ /I"%SRC%" /imsvc "%DXBC_INC%" /I"%VK_INC%" ^
  /imsvc "%VC_DIR%\include" /imsvc "%EWDK_INC%\ucrt" /imsvc "%EWDK_INC%\shared" /imsvc "%EWDK_INC%\um"
 
 echo [1/4] Compiling epiumd_vk_dxbc.cpp...
@@ -36,7 +36,7 @@ echo [4/4] Linking epiumd_vk.dll...
 %LLD% /NOLOGO /DLL /MACHINE:ARM64 /OPT:REF /OPT:ICF /DEF:"%SRC%\epiumd_vk.def" ^
  /LIBPATH:"%VC_DIR%\lib\arm64" /LIBPATH:"%EWDK_LIB%\ucrt\arm64" /LIBPATH:"%EWDK_LIB%\um\arm64" ^
  "%OUT%\epiumd_vk_dxbc.obj" "%OUT%\epiumd_vk_dev.obj" "%OUT%\epiumd_vk_entry.obj" "%DXBC_LIB%" ^
- kernel32.lib user32.lib gdi32.lib /OUT:"%OUT%\epiumd_vk.dll" || exit /b 1
+ kernel32.lib user32.lib gdi32.lib advapi32.lib /OUT:"%OUT%\epiumd_vk.dll" || exit /b 1
 
 echo Signing epiumd_vk.dll...
 "H:\Program Files\Windows Kits\10\bin\10.0.28000.0\x64\signtool.exe" sign /v /sha1 270E894625FF92924385BB9C7774E455D464F890 /fd SHA256 "%OUT%\epiumd_vk.dll" || exit /b 1

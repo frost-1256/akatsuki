@@ -598,6 +598,24 @@ static VkPipelineRasterizationStateCreateInfo Rasterization(const EpiVkDevice* d
     return rs;
 }
 
+static void CountPipeline(EpiVkDevice* d, VkResult vr, uint64_t us, const VkPipelineCreationFeedback& fb, uint32_t stages)
+{
+    ++d->cntPipelines;
+    if (vr != VK_SUCCESS) return;
+    // Mesa Turnip (tu_pipeline.cc) leaves application_cache_hit=true when it breaks on a shader miss and sets
+    // APPLICATION_PIPELINE_CACHE_HIT_BIT without checking cache_hit, so every graphics pipeline miss looks like a hit.
+    // Always schedule a check; EpiVkCacheJob::Collect() compares vkGetPipelineCacheData size against savedBytes and
+    // skips the disk write when nothing new was added.
+    const bool hit = (d->pipeStore.loadedAt != 0) &&
+                     (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) &&
+                     (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT);
+    d->pipeStore.Compiled(false);
+    if (us >= 30000u) {
+        EpiVkLog("SlowPipeline #%ld %llu ms (stages=%u, %s)", d->cntPipelines, (unsigned long long)(us / 1000u), stages,
+                 hit ? "cache loaded" : "cache miss");
+    }
+}
+
 static void CreateGraphicsPipeline(EpiVkDevice* d, const EpiVkPipeKey& key, EpiVkPipeEntry& e)
 {
     EpiVkShader* const vs = StageShader(d, EpiVkStage::Vs);
@@ -698,7 +716,6 @@ static void CreateGraphicsPipeline(EpiVkDevice* d, const EpiVkPipeKey& key, EpiV
     }
 
     VkGraphicsPipelineCreateInfo pi = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
-    pi.pNext = &ri;
     pi.stageCount = n;
     pi.pStages = stages;
     pi.pVertexInputState = &vi;
@@ -711,15 +728,15 @@ static void CreateGraphicsPipeline(EpiVkDevice* d, const EpiVkPipeKey& key, EpiV
     pi.pColorBlendState = &cb;
     pi.pDynamicState = &dyn;
     pi.layout = e.layout;
+    VkPipelineCreationFeedback fb = {};
+    const VkPipelineCreationFeedbackCreateInfo fi = { VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO, &ri, &fb, 0, nullptr };
+    pi.pNext = &fi;
     const uint64_t t0 = NowUs();
-    const VkResult vr = d->vk.CreateGraphicsPipelines(d->dev, d->pipelineCache, 1, &pi, nullptr, &e.pipeline);
-    const uint64_t us = NowUs() - t0;
-    ++d->cntPipelines;
+    const VkResult vr = d->vk.CreateGraphicsPipelines(d->dev, d->pipeStore.cache, 1, &pi, nullptr, &e.pipeline);
+    CountPipeline(d, vr, NowUs() - t0, fb, n);
     if (vr != VK_SUCCESS) {
         e.pipeline = VK_NULL_HANDLE;
         EpiVkLog("vkCreateGraphicsPipelines -> %d (stages=%u rtv=%u dsv=%u samples=%u)", (int)vr, n, key.rtvCount, (UINT)key.dsvFmt, key.samples);
-    } else if (us >= 30000u) {
-        EpiVkLog("SlowPipeline #%ld %llu ms (stages=%u)", d->cntPipelines, (unsigned long long)(us / 1000u), n);
     }
 }
 
@@ -786,8 +803,12 @@ static EpiVkPipeEntry* GetComputePipeline(EpiVkDevice* d)
     ci.stage.module = v->module;
     ci.stage.pName = "main";
     ci.layout = e.layout;
-    const VkResult vr = d->vk.CreateComputePipelines(d->dev, d->pipelineCache, 1, &ci, nullptr, &e.pipeline);
-    ++d->cntPipelines;
+    VkPipelineCreationFeedback fb = {};
+    const VkPipelineCreationFeedbackCreateInfo fi = { VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO, nullptr, &fb, 0, nullptr };
+    ci.pNext = &fi;
+    const uint64_t t0 = NowUs();
+    const VkResult vr = d->vk.CreateComputePipelines(d->dev, d->pipeStore.cache, 1, &ci, nullptr, &e.pipeline);
+    CountPipeline(d, vr, NowUs() - t0, fb, 1);
     if (vr != VK_SUCCESS) {
         e.pipeline = VK_NULL_HANDLE;
         EpiVkLog("vkCreateComputePipelines -> %d", (int)vr);

@@ -5,6 +5,8 @@ static const ULONGLONG GmuTicksPerMs = 10000ULL;
 static const ULONGLONG GmuSessionLimitTicks = 11 * 60 * 1000 * GmuTicksPerMs;
 static const ULONGLONG GmuHeartbeatTicks = 100 * GmuTicksPerMs;
 static const ULONGLONG GmuDiagIntervalTicks = 1000 * GmuTicksPerMs;
+static const ULONGLONG GmuDiagQuietTicks = 50 * GmuTicksPerMs;
+static const ULONGLONG GmuDiagMaxTicks = 5000 * GmuTicksPerMs;
 static const ULONG GmuFencePollMs = 10UL;
 static const ULONG GmuIdleWaitMs = 100UL;
 static const ULONG GmuSerialRetryMs = 1UL;
@@ -23,6 +25,50 @@ static VOID GmuPerfDiag(GMU_TEST* S, HANDLE Diag)
     EpiSetDword(Diag,L"GpuPerfTarget",S->PerfTarget);
     EpiSetDword(Diag,L"GpuPerfSwitches",S->PerfSwitches);
     EpiSetDword(Diag,L"GpuPerfFails",S->PerfFails);
+    EpiSetDword(Diag,L"GpuW2Jobs",S->W2Jobs);
+    EpiSetDword(Diag,L"GpuW2MaxUs",S->W2MaxUs);
+    EpiSetDword(Diag,L"GpuW2AvgUs",S->W2Jobs!=0 ? static_cast<ULONG>(S->W2SumUs/S->W2Jobs) : 0);
+}
+
+// Whether the outcome of one job goes to the registry before its worker is released.
+static BOOLEAN GmuLogJob(const GMU_TEST* S,NTSTATUS Status) { return S->JobLog || !NT_SUCCESS(Status); }
+
+// The periodic registry writes can block behind a hive flush of another process, so they wait for a pause between
+// jobs, but not for longer than GmuDiagMaxTicks.
+static BOOLEAN GmuDiagDue(const GMU_TEST* S,ULONGLONG Now,ULONGLONG LastDiag,ULONGLONG LastWork)
+{
+    const ULONGLONG age=Now-LastDiag;
+    return age>=GmuDiagIntervalTicks && (S->JobLog || Now-LastWork>=GmuDiagQuietTicks || age>=GmuDiagMaxTicks);
+}
+
+// One W-2b job (TLB flush after a page table change, or the write test of a new root). VidMm asks for one with every
+// unmapped GPU VA range. A logged job flushes the SYSTEM hive to disk five times (the breadcrumb and four snapshots)
+// while all submissions of all processes wait, so only the first one and failures are logged unless JobLog is set.
+static NTSTATUS GmuW2Job(GMU_P2_CTX* X,HANDLE Params,HANDLE Diag)
+{
+    GMU_TEST* s=X->S;
+    const ULONGLONG begin=GmuW3Now();
+    const BOOLEAN log=s->JobLog || !s->W2Logged;
+    NTSTATUS st=log ? GmuG2Guard(s,Params,X->Cc,X->T,&X->G->Cp,0x2400) :
+        (GmuG2Live(s,X->Cc,X->T,&X->G->Cp) ? STATUS_SUCCESS : STATUS_INVALID_DEVICE_STATE);
+    const BOOLEAN run=NT_SUCCESS(st);
+    if (run) { st=GmuW2Run(X,&s->W2Job,log ? Diag : NULL,&s->W2Fault,&s->W2Cp); }
+    s->W2Job.Status=st;
+    if (log || !NT_SUCCESS(st)) { EpiSetValue(Diag,L"GpuWddmMmu",REG_BINARY,&s->W2Job,sizeof(s->W2Job)); }
+    if (!log && !NT_SUCCESS(st))
+    {
+        if (run)
+        {
+            EpiSetValue(Diag,L"GpuWddmMmuFault",REG_BINARY,&s->W2Fault,sizeof(s->W2Fault));
+            EpiSetValue(Diag,L"GpuWddmMmuCp",REG_BINARY,&s->W2Cp,sizeof(s->W2Cp));
+        }
+        (void)GmuStep(Params,0x2400);
+    }
+    if (log && NT_SUCCESS(st)) { s->W2Logged=TRUE; }
+    const ULONG us=static_cast<ULONG>((GmuW3Now()-begin)/10);
+    ++s->W2Jobs; s->W2SumUs+=us;
+    if (us>s->W2MaxUs) { s->W2MaxUs=us; }
+    return st;
 }
 
 static VOID GmuPerfBoost(GMU_TEST* S, ULONGLONG* LastWorkTicks)
@@ -228,6 +274,14 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
         const ULONGLONG hbTicks=persistent ? (1000ULL*GmuTicksPerMs) : GmuHeartbeatTicks;
         // Persistent WDDM sessions dynamically boost GX to EpiGpuPerfLevel (default 3 = 550 MHz) when active
         // and step back to 1 (315 MHz) after GmuPerfIdleTicks of idle time.
+        // Device Parameters\EpiGpuJobLog = 1 logs every job as before v195.
+        S->JobLog=!persistent || EpiQueryDword(Params,L"EpiGpuJobLog",0)!=0;
+#ifndef EPI_GMU_HOST_TEST
+        // Submissions of all processes pass through this thread; at the default priority 8 it competes with everything
+        // that starts at sign-in.
+        const BOOLEAN boost=persistent && EpiQueryDword(Params,L"EpiGpuThreadBoost",1)!=0;
+        const KPRIORITY oldPriority=boost ? KeSetPriorityThread(KeGetCurrentThread(),LOW_REALTIME_PRIORITY) : 0;
+#endif
         if (persistent)
         {
             S->PerfTarget=GmuClampPerfTarget(EpiQueryDword(Params,L"EpiGpuPerfLevel",GmuMaxGxPerfLevel));
@@ -328,7 +382,7 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
                 GmuPerfBoost(S,&lastWorkTicks);
                 S->W3c.Pending=TRUE; S->W3c.Issued=FALSE;
                 st=GmuW3cRun(&px,&S->W3c.Job); S->W3c.Job.Status=st;
-                GmuW3cRecord(S,st); GmuW3cDiag(S,Diag);
+                GmuW3cRecord(S,st); if (GmuLogJob(S,st)) { GmuW3cDiag(S,Diag); }
                 // Diagnostic handoff after a drained, verified boot-root restoration.
                 // Keep this last request pinned until the normal detach path completes it.
                 if (S->W3c.HandoffAfter && NT_SUCCESS(st) && S->W3c.Trace.Stage==3 && S->W3c.Trace.Good==S->W3c.HandoffAfter)
@@ -347,7 +401,7 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
                 GmuPerfBoost(S,&lastWorkTicks);
                 S->W4a.Pending=TRUE; S->W4a.Issued=FALSE;
                 st=GmuW4aRun(&px,&S->W4a.Job); S->W4a.Job.Status=st;
-                GmuW4aRecord(S,st); GmuW4aDiag(S,Diag);
+                GmuW4aRecord(S,st); if (GmuLogJob(S,st)) { GmuW4aDiag(S,Diag); }
                 if (NT_SUCCESS(st) || !S->W4a.Issued)
                 { EpiW4aComplete(&S->W4a.Job); S->W4a.Pending=FALSE; }
                 if (!NT_SUCCESS(st)) { EpiGpuSessionSetCause(4); break; }
@@ -357,7 +411,7 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
                 GmuPerfBoost(S,&lastWorkTicks);
                 S->W5.Pending=TRUE; S->W5.Issued=FALSE;
                 st=GmuW5Run(&px,&S->W5.Job); S->W5.Job.Status=st;
-                GmuW5Record(S,st); GmuW5Diag(S,Diag);
+                GmuW5Record(S,st); if (GmuLogJob(S,st)) { GmuW5Diag(S,Diag); }
                 if (NT_SUCCESS(st) || !S->W5.Issued)
                 { EpiW5Complete(&S->W5.Job); S->W5.Pending=FALSE; }
                 if (!NT_SUCCESS(st)) { EpiGpuSessionSetCause(4); break; }
@@ -365,10 +419,7 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
             if (!pipeBusy && w2b && EpiW2bTake(&S->W2Job))
             {
                 S->W2Pending=TRUE;
-                st=GmuG2Guard(S,Params,Cc,T,C,0x2400);
-                if (NT_SUCCESS(st)) { st=GmuW2Run(&px,&S->W2Job,Diag); }
-                S->W2Job.Status=st;
-                EpiSetValue(Diag,L"GpuWddmMmu",REG_BINARY,&S->W2Job,sizeof(S->W2Job));
+                st=GmuW2Job(&px,Params,Diag);
                 if (NT_SUCCESS(st)) { EpiW2bComplete(&S->W2Job); S->W2Pending=FALSE; }
                 else { EpiGpuSessionSetCause(4); break; } // job stays pinned until detach
             }
@@ -417,7 +468,7 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
             {
                 (void)GmuHfiSetGxLevel(S,1);
             }
-            if (NT_SUCCESS(st) && KeQueryInterruptTime()-lastDiag>=GmuDiagIntervalTicks)
+            if (NT_SUCCESS(st) && GmuDiagDue(S,KeQueryInterruptTime(),lastDiag,lastWorkTicks))
             {
                 lastDiag=KeQueryInterruptTime(); GmuP1Diag(Diag,G);
                 if (persistent)
@@ -431,6 +482,9 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
                 GmuW3Diag(Diag,S->W3); GmuW3bDiag(S,Diag); GmuW3cDiag(S,Diag); GmuW4aDiag(S,Diag); GmuW5Diag(S,Diag);
             }
         }
+#ifndef EPI_GMU_HOST_TEST
+        if (boost) { KeSetPriorityThread(KeGetCurrentThread(),oldPriority); }
+#endif
         const BOOLEAN teardownBusy=(S->W3b2 && GmuW3PipeBusy(&px)) || (!S->W3b2 && S->W3Irq.Pending);
         if (NT_SUCCESS(st) && !teardownBusy && !S->PerfFailed && S->PerfLevel>1) { (void)GmuHfiSetGxLevel(S,1); }
         GmuPerfDiag(S,Diag);

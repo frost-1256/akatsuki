@@ -75,4 +75,8 @@ if not defined VK_INC set "VK_INC=%~dp0..\..\..\akatsuki-vendor\mesa\include"
 cl /nologo /EHsc /W4 /WX /std:c++17 /I"%~dp0." /I"%VK_INC%" /Fo"%OUT%\\" /Fe"%OUT%\umd_vk_test.exe" "%~dp0umd_vk_test.cxx"
 if not "%errorlevel%"=="0" exit /b 1
 "%OUT%\umd_vk_test.exe"
+if not "%errorlevel%"=="0" exit /b 1
+cl /nologo /EHsc /W4 /WX /std:c++17 /I"%~dp0." /I"%VK_INC%" /Fo"%OUT%\\" /Fe"%OUT%\pipeline_cache_test.exe" "%~dp0pipeline_cache_test.cxx"
+if not "%errorlevel%"=="0" exit /b 1
+"%OUT%\pipeline_cache_test.exe"
 exit /b %errorlevel%

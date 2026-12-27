@@ -3168,6 +3168,37 @@ int main(int argc,char** argv) {
             // bases intact for the normal reset/detach path, never returns early.
             assert(*GmuCfgReg(0x801)==0xFFFFFFFF && hwork.W2Extra==0);
             w2Active=false; w2Hang=false; cpSmmu.wddm=false; w2VerifyFail=false; testFaultFsr=2;
+            // Registry cost of a W-2b job: the first one is logged with five hive flushes, the following ones without
+            // any, a failure always; EpiGpuJobLog=1 logs every job.
+            {
+                const HANDLE params=reinterpret_cast<HANDLE>(1),diag=reinterpret_cast<HANDLE>(2);
+                probe.JobLog=FALSE; probe.W2Logged=FALSE; probe.W2Jobs=probe.W2MaxUs=0; probe.W2SumUs=0;
+                const auto runJob=[&](bool fault) {
+                    prepW2(1363); scriptFaults(0x400); probe.W2Job=w2Job();
+                    if(fault) testW2After[0].Fsr|=2;
+                    testFlushKeys=0; stepHistory.clear();
+                    const NTSTATUS r=GmuW2Job(&wx,params,diag);
+                    assert(probe.W2Job.Status==r && w2Switches==2);
+                    testW2FaultScript=false; w2Active=false; cpSmmu.wddm=false; return r;
+                };
+                assert(runJob(false)==0 && testFlushKeys==5 && stepHistory.size()==1 && w2FaultSnapshots.size()==2 && probe.W2Logged);
+                for(ULONG i=0;i<3;++i) assert(runJob(false)==0 && testFlushKeys==0 && stepHistory.empty() && w2FaultSnapshots.empty());
+                assert(probe.W2Job.Checks==7 && probe.W2Fault.AfterValid==7 && probe.W2Cp.AfterValid==3);
+                assert(runJob(true)==STATUS_IO_DEVICE_ERROR && testFlushKeys==1 && stepHistory.size()==1 && stepHistory[0].second==0x2400);
+                assert(w2FaultSnapshots.size()==1); // both snapshots, saved once after the failure
+                probe.JobLog=TRUE;
+                for(ULONG i=0;i<2;++i) assert(runJob(false)==0 && testFlushKeys==5 && w2FaultSnapshots.size()==2);
+                assert(probe.W2Jobs==7);
+                assert(GmuLogJob(&probe,0)); probe.JobLog=FALSE;
+                assert(!GmuLogJob(&probe,0) && GmuLogJob(&probe,STATUS_IO_DEVICE_ERROR));
+                // Periodic diagnostics: every second in a pause, after five seconds at the latest under load.
+                const ULONGLONG ms=10000,t=100000*ms;
+                assert(!GmuDiagDue(&probe,t,t-999*ms,0) && GmuDiagDue(&probe,t,t-1000*ms,t-50*ms));
+                assert(!GmuDiagDue(&probe,t,t-1000*ms,t-49*ms) && !GmuDiagDue(&probe,t,t-4999*ms,t));
+                assert(GmuDiagDue(&probe,t,t-5000*ms,t));
+                probe.JobLog=TRUE; assert(GmuDiagDue(&probe,t,t-1000*ms,t));
+                probe.JobLog=FALSE; testFaultFsr=2;
+            }
             // W-3 owner: event-only submissions on a separate NC fence page.
             std::vector<ULONG> w3Page(PAGE_SIZE/4,0); GMU_W3_TRACE z3;
             const auto attachW3=[&]() {

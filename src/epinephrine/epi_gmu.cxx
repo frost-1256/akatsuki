@@ -222,6 +222,13 @@ struct GMU_TEST {
     ULONG PerfSwitches;
     ULONG PerfFails;
     BOOLEAN PerfFailed;
+    // Registry logging of single jobs. Every job of every process waits for the owner thread, so a persistent session
+    // logs only the first W-2b job and failures (see GmuW2Job); the periodic diagnostics carry the rest.
+    BOOLEAN JobLog,W2Logged;
+    ULONG W2Jobs,W2MaxUs; // whole job on the owner thread, with its logging
+    ULONGLONG W2SumUs;
+    EPI_W2B_FAULT_TRACE W2Fault;
+    EPI_W2B_CP_TRACE W2Cp;
 };
 static GMU_TEST* g_KeptGmu = NULL; // debugger-visible ownership of quarantined allocations
 static const ULONG GmuG1Iova[]={0x70000000,0x70010000,0x70020000};

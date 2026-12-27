@@ -105,4 +105,5 @@ inline void* InterlockedCompareExchangePointer(void* volatile* p, void* v, void*
 }
 inline void* InterlockedExchangePointer(void* volatile* p, void* v) { void* old=*p; *p=v; return old; }
 inline NTSTATUS EpiSetDword(HANDLE, const wchar_t*, ULONG) { return 0; }
-inline NTSTATUS ZwFlushKey(HANDLE) { return 0; }
+inline ULONG testFlushKeys=0;
+inline NTSTATUS ZwFlushKey(HANDLE) { ++testFlushKeys; return 0; }

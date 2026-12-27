@@ -2,13 +2,14 @@
 
 Nothing Phone (1)（`spacewar` / SM7325 / Qualcomm Adreno 642L）上の **Windows 11 ARM64** 向けに、リバースエンジニアリングと公開ハードウェア記述に基づきゼロから独自開発している 100% オープンソースの **WDDM 2.2 ディスプレイ・GPU ドライバ（`Epinephrine Adreno 642L`）** および **Mesa Turnip Vulkan 1.3 / Direct3D 11 ユーザーモードスタック** です。
 
-## 現在の到達点（2026-12-26 / `v20.0.2.182`）
+## 現在の到達点（2026-12-27 / `v20.0.2.195`）
 
-- **Phase 1〜2 完了（`origin/main` 反映済み）**：
-  - コールドブートから **Adreno 642L 直起動の 60 Hz フル GPU DWM 合成**（`Epinephrine.sys` WDDM 2.2 + `epiumd.dll` + `epiumd_vk.dll` (`dxbc-spirv`) + Mesa Turnip `vulkan_freedreno.dll` + 非同期 VSync-ISR W-4b ゼロコピー MDP Flip）。
-  - 実機 3 アプリ同時負荷（`dwm.exe` + `Taskmgr.exe` + 3D キューブデモ）で **57.1 flips/s（平均 4.3 ms）・455〜523 GPU jobs/s・p99 < 4 ms・失敗/スキップ/タイムアウト/BSOD すべて 0**。
+- **Phase 1〜4 主要マイルストーン達成（`origin/main` 反映済み）**：
+  - コールドブートから **Adreno 642L 直起動の 60 / 90 / 120 Hz 動的リフレッシュレート対応 DWM 合成**（`Epinephrine.sys` WDDM 2.2 + `epiumd.dll` + `epiumd_vk.dll` (`dxbc-spirv`) + Mesa Turnip `vulkan_freedreno.dll` + 687 Mbps/lane DSI PLL ブースト + 非同期ゼロコピー MDP Flip）。
+  - OS 全体での Adreno デフォルト稼働（D3D11 FL 11_0 38/38 PASS、2 GB 動的 GPU アパーチャ、GMU DVFS、ハードウェア GPU IRQ、W-7a ウォーム再起動＆TDR 復帰、W-7b-1 0 nit OLED 消灯復帰）。
+  - **ディスク永続化 `VkPipelineCache` ＋ KMD W-2b `SlowSubmit` 解消**（`v20.0.2.195`：TLB フラッシュごとの不要なレジストリ同期フラッシュを廃止し W-2b 平均 0.19 ms・`SlowSubmit` 0 件、アプリ／DWM／AppContainer ごとのパイプラインキャッシュ永続化）。
   - 独立 Vulkan 1.3 + Win32 WSI（`epivkprobe` 194.9 FPS）および DXVK v3.2.1（88.2 FPS）も実機確認済み。
-- **Phase 3 進行中**：OS 全体での Adreno デフォルト化（`VkApps=*`）、実アプリ不具合修正（Edge / メモ帳 / Windows Terminal / SMMU Fault）、ウィンドウアプリのティアリング解消。
+- **残マイルストーン**：MDSS GDSC 完全遮断コールド復帰（`W-7b-2`）、FL 11_1＋Sparse VMA、Vulkan WSI/ICD 常設＋`vkd3d-proton`、ネイティブ WDDM D3D12（Phase 5）。
 
 ## ドキュメント案内（まずこの 4 本だけ読めば OK）
 
