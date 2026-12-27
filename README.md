@@ -1,6 +1,6 @@
 # Akatsuki Project
 
-Nothing Phone (1)（`spacewar` / SM7325 / Qualcomm Adreno 642L）上の **Windows 11 ARM64** 向けに、クリーンルームで開発している 100% オープンソースの **WDDM 2.2 ディスプレイ・GPU ドライバ（`Epinephrine Adreno 642L`）** および **Mesa Turnip Vulkan 1.3 / Direct3D 11 ユーザーモードスタック** です。
+Nothing Phone (1)（`spacewar` / SM7325 / Qualcomm Adreno 642L）上の **Windows 11 ARM64** 向けに、リバースエンジニアリングと公開ハードウェア記述に基づきゼロから独自開発している 100% オープンソースの **WDDM 2.2 ディスプレイ・GPU ドライバ（`Epinephrine Adreno 642L`）** および **Mesa Turnip Vulkan 1.3 / Direct3D 11 ユーザーモードスタック** です。
 
 ## 現在の到達点（2026-12-26 / `v20.0.2.182`）
 
