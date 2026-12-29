@@ -15,6 +15,7 @@
 | **Phase 3** | `M3` / `M4` 前半 | — | OS 全体での Adreno デフォルト化（`VkApps=*`）、実アプリ不具合修正（Edge / メモ帳 / Windows Terminal / UWP / SMMU Fault / `0x119`・`0x133` 根治）、ティアリング解消 | ✅ **完了** |
 | **Phase 4** | `M3` 完了 / `M4` | **`W-7a / W-7b`**（電源・温間再起動） | **高速化**（GMU 動的 DVFS 315↔550 MHz・`epiumd_vk` 非同期パイプライン・W-5 GPU IRQ 起床・静音ログ/高速起動）、Vulkan WSI/ICD 本整備、**`vkd3d-proton`（D3D12）**、**`W-7a`（GPU 温間再起動 / TDR 復帰）**、**`W-7b`（PEP0/PoFx D3 表示・スリープ復帰）**、GPU メモリ 1〜2 GB、FL 11_1、adb 風開発環境 | 🔧 **進行中** |
 | **Phase 5** | **`M5`** | — | ネイティブ WDDM D3D12 UMD（`epiumd12_vk.dll` / `OpenAdapter12` + `dxil-spirv`）を Epinephrine 本体に統合 | 🏁 **将来目標** |
+| **Phase 6** | **`M6`（汎用化）** | — | **Akatsuki 汎用化（マルチ SoC／他 Snapdragon WoA 端末対応）**：SM7325 固有定数を SoC／パネルプロファイル（テーブル／ACPI `_DSD`）と KMD→Turnip 動的 `chip_id` 問い合わせへ切り出し、他 Adreno 6xx/7xx/8xx WoA 端末へ横展開 | 🏁 **将来目標** |
 
 ---
 
@@ -76,3 +77,14 @@
 ## 5. 将来目標：Phase 5 / `M5`（ネイティブ WDDM D3D12 UMD）
 
 - `vkd3d-proton` の **`dxil-spirv`** を Epinephrine 本体の WDDM D3D12 UMD（`epiumd12_vk.dll` / `OpenAdapter12`）に組み込み、個別 DLL 配置なしで OS 全体の D3D12 アプリをネイティブに Adreno で実行する。
+
+---
+
+## 6. 将来目標：Phase 6 / `M6`（Akatsuki 汎用化 — 他 Snapdragon / Adreno WoA 端末への横展開）
+
+[docs/ARCHITECTURE.md](ARCHITECTURE.md) §4 の整理に基づき、すでに汎用的な約 7 割（`epiumd_vk.dll`・Mesa Turnip・`tu_knl_epinephrine.cc`・WDDM 2.2 KMD 枠組み）を活かしつつ、SM7325 / Adreno 642L（Nothing Phone (1)）固有の残りをプロファイル化して他 Adreno 6xx / 7xx / 8xx WoA 端末へ展開する：
+
+1. **SoC / GPU プロファイル分離（`EPI_SOC_PROFILE` / ACPI `_DSD`）**：GMU・GPU_CC・RSCC ベースアドレス、OPP テーブル、ファームウェア名（`a660_*` / `a650_*` / `a740_*` 等）、Adreno SMMU Context Bank / Stream ID、アダプタ表示名をプロファイルテーブルへ集約。
+2. **KMD → Turnip 動的ハンドシェイク**：Escape / PrivateDriverData で実機の `chip_id` / `gpu_id` / GMEM サイズ / CCU 数を返し、`tu_knl_epinephrine.cc` の `0x06030500` ハードコードを撤廃して Mesa Turnip を実チップ ID で自動初期化。
+3. **ディスプレイ・パネル抽象化**：パネル固有 DCS（輝度・可変リフレッシュ・消灯復帰）をボードプロファイルへ分離し、新規機種でも初日から加速 WDDM 2.2 が起動できる汎用 UEFI GOP＋MDP `VIG0` フォールバックプロファイルを用意。
+4. **INF / ACPI 汎用バインド**：`ACPI\AKAT0001` 互換を維持しつつ、機種・SoC ごとのハードウェア ID バインドとホスト単体テストでのプロファイル整合検証を整備。

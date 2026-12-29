@@ -9,7 +9,7 @@ Nothing Phone (1)（`spacewar` / SM7325 / Qualcomm Adreno 642L）上の **Window
   - OS 全体での Adreno デフォルト稼働（D3D11 FL 11_0 38/38 PASS、2 GB 動的 GPU アパーチャ、GMU DVFS、ハードウェア GPU IRQ、W-7a ウォーム再起動＆TDR 復帰、W-7b-1 0 nit OLED 消灯復帰）。
   - **ディスク永続化 `VkPipelineCache` ＋ KMD W-2b `SlowSubmit` 解消**（`v20.0.2.195`：TLB フラッシュごとの不要なレジストリ同期フラッシュを廃止し W-2b 平均 0.19 ms・`SlowSubmit` 0 件、アプリ／DWM／AppContainer ごとのパイプラインキャッシュ永続化）。
   - 独立 Vulkan 1.3 + Win32 WSI（`epivkprobe` 194.9 FPS）および DXVK v3.2.1（88.2 FPS）も実機確認済み。
-- **残マイルストーン**：MDSS GDSC 完全遮断コールド復帰（`W-7b-2`）、FL 11_1＋Sparse VMA、Vulkan WSI/ICD 常設＋`vkd3d-proton`、ネイティブ WDDM D3D12（Phase 5）。
+- **残マイルストーン**：MDSS GDSC 完全遮断コールド復帰（`W-7b-2`）、FL 11_1＋Sparse VMA、Vulkan WSI/ICD 常設＋`vkd3d-proton`、ネイティブ WDDM D3D12（Phase 5）、**Akatsuki 汎用化（マルチ SoC／他 Adreno 6xx・7xx・8xx WoA 端末対応、Phase 6）**。
 
 ## ドキュメント案内（まずこの 4 本だけ読めば OK）
 
