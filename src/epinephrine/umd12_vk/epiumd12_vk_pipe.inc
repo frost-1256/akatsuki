@@ -613,7 +613,7 @@ static HRESULT APIENTRY Vk12CreatePipelineState(
         cpCi.stage.pName = csEntry.c_str();
         cpCi.layout = pso->layout;
 
-        const VkResult vr = d->vk.CreateComputePipelines(d->dev, VK_NULL_HANDLE, 1, &cpCi, nullptr, &pso->pipeline);
+        const VkResult vr = d->vk.CreateComputePipelines(d->dev, d->pipeCache.cache, 1, &cpCi, nullptr, &pso->pipeline);
         d->vk.DestroyShaderModule(d->dev, csMod, nullptr);
         if (vr != VK_SUCCESS) {
             EpiVk12Log("CreatePipelineState(CS): vkCreateComputePipelines -> %d", (int)vr);
@@ -622,6 +622,7 @@ static HRESULT APIENTRY Vk12CreatePipelineState(
             return E_FAIL;
         }
 
+        d->pipeCache.NoteCompiled();
         InterlockedIncrement(&d->cntPsos);
         EpiVk12LogVerbose("CreatePipelineState(CS) S_OK entry=%s", csEntry.c_str());
         return S_OK;
@@ -847,7 +848,7 @@ static HRESULT APIENTRY Vk12CreatePipelineState(
     gpCi.renderPass = VK_NULL_HANDLE;
     gpCi.subpass = 0;
 
-    const VkResult vr = d->vk.CreateGraphicsPipelines(d->dev, VK_NULL_HANDLE, 1, &gpCi, nullptr, &pso->pipeline);
+    const VkResult vr = d->vk.CreateGraphicsPipelines(d->dev, d->pipeCache.cache, 1, &gpCi, nullptr, &pso->pipeline);
     d->vk.DestroyShaderModule(d->dev, vsMod, nullptr);
     if (psMod) d->vk.DestroyShaderModule(d->dev, psMod, nullptr);
     if (vr != VK_SUCCESS) {
@@ -860,6 +861,7 @@ static HRESULT APIENTRY Vk12CreatePipelineState(
         return E_FAIL;
     }
 
+    d->pipeCache.NoteCompiled();
     InterlockedIncrement(&d->cntPsos);
     EpiVk12LogVerbose("CreatePipelineState(GFX) S_OK vs=%s ps=%s rtvs=%u vbs=%u",
                       vsEntry.c_str(), psMod ? psEntry.c_str() : "(none)", numRtv, pso->numVertexBindings);

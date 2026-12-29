@@ -81,7 +81,7 @@ set X64_CFLAGS=--target=x86_64-pc-windows-msvc /MT /nologo /utf-8 /W3 /EHs-c- /G
 "%CLANG%" %X64_CFLAGS% /c "%SRC%\umd12_host_test.cpp" /Fo"%OUT%\umd12_host_test.obj" || exit /b 1
 "%LLD%" /NOLOGO /MACHINE:X64 /SUBSYSTEM:CONSOLE /OPT:REF /OPT:ICF ^
  /LIBPATH:"%VC_DIR%\lib\x64" /LIBPATH:"%EWDK_LIB%\ucrt\x64" /LIBPATH:"%EWDK_LIB%\um\x64" ^
- "%OUT%\umd12_host_test.obj" "%DXIL_LIB_X64%" kernel32.lib /OUT:"%OUT%\umd12_host_test.exe" || exit /b 1
+ "%OUT%\umd12_host_test.obj" "%DXIL_LIB_X64%" kernel32.lib advapi32.lib /OUT:"%OUT%\umd12_host_test.exe" || exit /b 1
 
 "%OUT%\umd12_host_test.exe" || exit /b 1
 

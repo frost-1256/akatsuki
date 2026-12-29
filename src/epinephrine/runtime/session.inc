@@ -507,15 +507,29 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
 #ifndef EPI_GMU_HOST_TEST
         if (priority!=0) { KeSetPriorityThread(KeGetCurrentThread(),oldPriority); }
 #endif
-        const BOOLEAN teardownBusy=(S->W3b2 && GmuW3PipeBusy(&px)) || (!S->W3b2 && S->W3Irq.Pending);
-        if (NT_SUCCESS(st) && !teardownBusy && !S->PerfFailed && S->PerfLevel>1) { GmuPerfSet(S,1); }
-        GmuPerfDiag(S,Diag);
         // A worker released by Complete can immediately request the next
         // page-table operation. Stop admission before any teardown wakeup.
         if (w2b) { EpiW2bStopAccepting(); }
         if (S->W3c.Ops) { EpiW3cStopAccepting(); }
         if (S->W4a.Enabled) { EpiW4aStopAccepting(); }
         if (S->W5.Enabled) { EpiW5StopAccepting(); }
+        // Stop wakes bypass normal fence service. Drain issued work while IRQs and
+        // the GX vote are still live. No new packets can be posted by this owner.
+        if (NT_SUCCESS(st) && EpiGpuSessionCause()==2 && S->W3b1 && S->Irq.TrialDone)
+        {
+            const ULONGLONG begin=GmuW3Now();
+            while (S->W3b2 ? GmuW3PipeBusy(&px) : S->W3Irq.Pending!=0)
+            {
+                st=S->W3b2 ? GmuW3PipeService(&px) : GmuCheckFenceTimeout(&px);
+                if (!NT_SUCCESS(st)) { break; }
+                if (!(S->W3b2 ? GmuW3PipeBusy(&px) : S->W3Irq.Pending!=0)) { break; }
+                if (GmuW3Now()-begin>=1000000) { st=STATUS_IO_TIMEOUT; break; }
+                KeStallExecutionProcessor(GmuW3DrainStepUs);
+            }
+        }
+        const BOOLEAN teardownBusy=(S->W3b2 && GmuW3PipeBusy(&px)) || (!S->W3b2 && S->W3Irq.Pending);
+        if (NT_SUCCESS(st) && !teardownBusy && !S->PerfFailed && S->PerfLevel>1) { GmuPerfSet(S,1); }
+        GmuPerfDiag(S,Diag);
         if (S->W3b0)
         {
             const NTSTATUS disarm=EpiGpuIrqDisarm(&S->Irq);

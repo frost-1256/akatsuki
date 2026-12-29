@@ -20,6 +20,10 @@
 #include "epi_surface.hxx"
 #include "epi_soc_profile.hxx"
 #include "epi_panel_profile.hxx"
+#include "epi_profile_select.hxx"
+#include "epi_pofx.hxx"
+
+extern EPI_ACTIVE_PROFILES g_EpiActiveProfiles;
 // Include after BDD.hxx.
 
 // Segments (same layout as ROS): 1 = aperture (DMA and paging buffers), 2 = video memory (physically contiguous
@@ -335,3 +339,8 @@ enum { EpiRunning=0, EpiStopping, EpiAwaitRestart, EpiResetFailed, EpiRestarting
 #endif
 
 VOID EpiWddmStop(_Inout_ EPI_WDDM** ppW);
+
+// Milestone C (W-7b-2): synchronize SetPowerState(D3->D0) wake with async PoFx G0MD F1->F0 completion.
+VOID EpiWddmResetPofxF0(_In_opt_ EPI_WDDM* W);
+_IRQL_requires_(PASSIVE_LEVEL)
+BOOLEAN EpiWddmWaitPofxF0(_In_opt_ EPI_WDDM* W, ULONG TimeoutMs);

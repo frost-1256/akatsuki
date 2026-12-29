@@ -25,6 +25,7 @@ namespace {
 // What EpiVkGpuUsable found out in this process, see EpiVkProbeResult
 SRWLOCK g_ProbeLock = SRWLOCK_INIT;
 volatile LONG g_ProbeState = 0;
+EpiVkAdapterCaps g_ProbeCaps = {};
 
 inline EpiVkDevice* Dev(D3D10DDI_HDEVICE h) { return static_cast<EpiVkDevice*>(h.pDrvPrivate); }
 inline EpiVkDevice* DevX(DXGI_DDI_HDEVICE h) { return reinterpret_cast<EpiVkDevice*>(h); }
@@ -38,12 +39,17 @@ HRESULT APIENTRY EpiVkStubOk() { return S_OK; }
 HRESULT APIENTRY EpiVkStubNotImpl() { return E_NOTIMPL; }
 
 VkSampleCountFlags SampleCounts(EpiVkDevice* d, DXGI_FORMAT fmt);
+static bool InitTiledImageLayout(EpiVkDevice* d, EpiVkResource* r);
+static bool CreateTilePool(EpiVkDevice* d, EpiVkResource* r);
+static bool CreateTiledBuffer(EpiVkDevice* d, EpiVkResource* r);
+static void ReleaseTiledResource(EpiVkDevice* d, EpiVkResource* r);
 
 #include "epiumd_vk_cmd.inc"
 #include "epiumd_vk_mem.inc"
 #include "epiumd_vk_query.inc"
 #include "epiumd_vk_view.inc"
 #include "epiumd_vk_res.inc"
+#include "epiumd_vk_tiled.inc"
 #include "epiumd_vk_pipe.inc"
 #include "epiumd_vk_dxgi.inc"
 
@@ -152,6 +158,8 @@ bool SelectFeatures(EpiVkDevice* d, const std::vector<VkExtensionProperties>& av
     WANT(f12, shaderOutputViewportIndex);
     WANT(f12, shaderOutputLayer);
     WANT(f12, drawIndirectCount);
+    WANT(f12, samplerFilterMinmax);
+    // Keep Tier 1 off until sparse binds are fenced and pool mappings retain their memory.
     WANT(f2, features.fullDrawIndexUint32);
     WANT(f2, features.geometryShader);
     WANT(f2, features.tessellationShader);
@@ -190,6 +198,13 @@ bool SelectFeatures(EpiVkDevice* d, const std::vector<VkExtensionProperties>& av
     d->hasDivisor = on.divisor.vertexAttributeInstanceRateDivisor && on.divisor.vertexAttributeInstanceRateZeroDivisor;
     d->hasCustomBorder = on.border.customBorderColors && on.border.customBorderColorWithoutFormat;
     d->hasMsrtss = on.msrtss.multisampledRenderToSingleSampled != VK_FALSE;
+    d->hasSamplerFilterMinmax = on.f12.samplerFilterMinmax != VK_FALSE;
+    d->hasSparseBinding = on.f2.features.sparseBinding != VK_FALSE;
+    d->hasSparseResidencyBuffer = on.f2.features.sparseResidencyBuffer != VK_FALSE;
+    d->hasSparseResidencyImage2D = on.f2.features.sparseResidencyImage2D != VK_FALSE;
+    d->hasSparseResidencyAliased = on.f2.features.sparseResidencyAliased != VK_FALSE;
+    d->hasShaderResourceResidency = on.f2.features.shaderResourceResidency != VK_FALSE;
+    d->hasSparseResidency = d->hasSparseBinding && d->hasSparseResidencyBuffer && d->hasSparseResidencyImage2D;
     return true;
 }
 
@@ -252,6 +267,7 @@ bool CreateVulkanDevice(EpiVkDevice* d, char (&name)[VK_MAX_PHYSICAL_DEVICE_NAME
     count = 8;
     d->vk.GetPhysicalDeviceQueueFamilyProperties(d->physDev, &count, qf);
     while (d->queueFamily + 1u < count && !(qf[d->queueFamily].queueFlags & VK_QUEUE_GRAPHICS_BIT)) ++d->queueFamily;
+    const bool queueHasSparse = (d->queueFamily < count) && ((qf[d->queueFamily].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0u);
 
     std::vector<VkExtensionProperties> avail;
     count = 0;
@@ -260,6 +276,14 @@ bool CreateVulkanDevice(EpiVkDevice* d, char (&name)[VK_MAX_PHYSICAL_DEVICE_NAME
     d->vk.EnumerateDeviceExtensionProperties(d->physDev, nullptr, &count, avail.data());
     EpiVkFeatureChain on;
     if (!SelectFeatures(d, avail, on)) return false;
+    if (!queueHasSparse) {
+        d->hasSparseBinding = false;
+        d->hasSparseResidencyBuffer = false;
+        d->hasSparseResidencyImage2D = false;
+        d->hasSparseResidencyAliased = false;
+        d->hasShaderResourceResidency = false;
+        d->hasSparseResidency = false;
+    }
     on.Link(avail);
 
     const float prio = 1.0f;
@@ -323,7 +347,7 @@ bool CreateDeviceObjects(EpiVkDevice* d, bool probeOnly)
     d->curSlot = 0;
     d->cmd = d->slots[0].cmd;
 
-    if (!CreateSlab(d, &d->ring, totalRing, 1)) return false;
+    if (!CreateSlab(d, &d->ring, totalRing, 1, /*forceDedicated=*/probeOnly)) return false;
     d->ringSize = totalRing;
     if (probeOnly) return true;
 
@@ -348,6 +372,22 @@ bool CreateDeviceObjects(EpiVkDevice* d, bool probeOnly)
     const uint64_t counterBytes = (uint64_t)EPI_VK_COUNTERS * EPI_VK_COUNTER_STRIDE;
     if (!CreateSlab(d, &d->counters, counterBytes, 1)) return false;
     memset(d->counters.map, 0, (size_t)counterBytes);
+
+    d->sparseMemTypeIndex = FindMemType(d->memProps, ~0u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (d->hasSparseBinding) {
+        VkBufferCreateInfo sb = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+        sb.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT;
+        sb.size = EPI_VK_TILE_BYTES;
+        sb.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        sb.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkBuffer probeBuf = VK_NULL_HANDLE;
+        if (d->vk.CreateBuffer(d->dev, &sb, nullptr, &probeBuf) == VK_SUCCESS && probeBuf != VK_NULL_HANDLE) {
+            VkMemoryRequirements mr = {};
+            d->vk.GetBufferMemoryRequirements(d->dev, probeBuf, &mr);
+            d->sparseMemTypeIndex = FindMemType(d->memProps, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            d->vk.DestroyBuffer(d->dev, probeBuf, nullptr);
+        }
+    }
     return true;
 }
 
@@ -376,8 +416,11 @@ bool InitVulkanDevice(EpiVkDevice* d, bool probeOnly, bool runSelfTest)
 {
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE] = {};
     if (!CreateVulkanDevice(d, name) || !CreateDeviceObjects(d, probeOnly) || (runSelfTest && !TestGpu(d))) return false;
-    EpiVkLogVerbose("Vulkan ready: %s xfb=%d divisor=%d border=%d msrtss=%d viewports=%d heap=%llu MB slots=%u", name, (int)d->hasXfb, (int)d->hasDivisor,
-             (int)d->hasCustomBorder, (int)d->hasMsrtss, (int)d->feats.multiViewport, (unsigned long long)(d->memProps.memoryHeaps[0].size >> 20), d->slotCount);
+    EpiVkLogVerbose("Vulkan ready: %s xfb=%d divisor=%d border=%d msrtss=%d sparse=%d(buf=%d,img2d=%d,res=%d) minmax=%d viewports=%d heap=%llu MB slots=%u",
+             name, (int)d->hasXfb, (int)d->hasDivisor, (int)d->hasCustomBorder, (int)d->hasMsrtss,
+             (int)d->hasSparseBinding, (int)d->hasSparseResidencyBuffer, (int)d->hasSparseResidencyImage2D,
+             (int)d->hasSparseResidency, (int)d->hasSamplerFilterMinmax, (int)d->feats.multiViewport,
+             (unsigned long long)(d->memProps.memoryHeaps[0].size >> 20), d->slotCount);
     return true;
 }
 
@@ -390,8 +433,10 @@ void APIENTRY VkDestroyDevice(D3D10DDI_HDEVICE hDev)
             EpiVkLog("DestroyDevice draws=%ld disp=%ld clears=%ld copies=%ld presents=%ld submits=%ld pipes=%ld (%u from cache) lost=1", d->cntDraws, d->cntDispatches,
                      d->cntClears, d->cntCopies, d->cntPresents, d->cntSubmits, d->cntPipelines, d->pipeStore.hits);
         } else {
-            EpiVkLogVerbose("DestroyDevice draws=%ld disp=%ld clears=%ld copies=%ld presents=%ld submits=%ld pipes=%ld (%u from cache) lost=0", d->cntDraws, d->cntDispatches,
-                     d->cntClears, d->cntCopies, d->cntPresents, d->cntSubmits, d->cntPipelines, d->pipeStore.hits);
+            EpiVkLogVerbose("DestroyDevice draws=%ld disp=%ld clears=%ld copies=%ld presents=%ld submits=%ld pipes=%ld (%u from cache) memPool(sub=%llu ded=%llu chunks=%llu/%llu) lost=0",
+                     d->cntDraws, d->cntDispatches, d->cntClears, d->cntCopies, d->cntPresents, d->cntSubmits, d->cntPipelines,
+                     d->pipeStore.hits, (unsigned long long)d->memPool.statSubAllocs, (unsigned long long)d->memPool.statDedicatedAllocs,
+                     (unsigned long long)d->memPool.statChunksCreated, (unsigned long long)d->memPool.statChunksFreed);
         }
         LogLatency(d);
     }
@@ -409,9 +454,10 @@ void APIENTRY VkDestroyDevice(D3D10DDI_HDEVICE hDev)
         d->computeCache.clear();
         StoreDiscard(d, d->bltStore);
         Discard(d, VK_OBJECT_TYPE_IMAGE, d->bltImg);
-        Discard(d, VK_OBJECT_TYPE_DEVICE_MEMORY, d->bltImgMem);
+        DiscardSubAlloc(d, d->bltImgAlloc);
         DiscardSlab(d, d->ring, 0);
         DiscardSlab(d, d->counters, 0);
+        DestroySubAllocator(d);
         for (EpiVkQueryClassState& q : d->qc) if (q.pool) d->vk.DestroyQueryPool(d->dev, q.pool, nullptr);
         if (d->timestampPool) d->vk.DestroyQueryPool(d->dev, d->timestampPool, nullptr);
         if (d->defaultSampler) d->vk.DestroySampler(d->dev, d->defaultSampler, nullptr);
@@ -479,14 +525,37 @@ void APIENTRY VkCheckFormatSupport(D3D10DDI_HDEVICE hDev, DXGI_FORMAT fmt, UINT*
     // A8 is stored in the red channel, where shaders cannot put it through a UAV.
     if (!f.isA8 && ((img & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) || (buf & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT)))
         s |= D3D11_1DDI_FORMAT_SUPPORT_UAV_WRITES;
+    if (d->hasSparseResidency && !f.isA8 && !EpiVkIsDepthReadFormat(fmt) && (img & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
+        VkImageFormatProperties sp = {};
+        const VkImageCreateFlags spFlags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
+        const VkImageUsageFlags spUsage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        if (d->vk.GetPhysicalDeviceImageFormatProperties(d->physDev, f.vkFmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                                                         spUsage, spFlags, &sp) == VK_SUCCESS) {
+            s |= D3DWDDM1_3DDI_FORMAT_SUPPORT_TILED;
+        }
+    }
     *pSupport = s;
 }
 
 void APIENTRY VkCheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDev, DXGI_FORMAT fmt, UINT samples, UINT flags, UINT* pNum)
 {
-    const bool known = EpiVkGetFormatInfo(fmt).vkFmt != VK_FORMAT_UNDEFINED;
+    EpiVkDevice* d = Dev(hDev);
+    const EpiVkFormatInfo f = EpiVkGetFormatInfo(fmt);
+    const bool known = f.vkFmt != VK_FORMAT_UNDEFINED;
+    if (flags == D3DWDDM1_3DDI_CHECK_MULTISAMPLE_QUALITY_LEVELS_TILED_RESOURCE) {
+        if (!d->hasSparseResidency || !known || f.blockW != 1u || EpiVkIsDepthReadFormat(fmt)) { *pNum = 0u; return; }
+        const bool depth = (f.aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
+        VkImageFormatProperties p = {};
+        const VkResult vr = d->vk.GetPhysicalDeviceImageFormatProperties(
+            d->physDev, f.vkFmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+            VK_IMAGE_USAGE_SAMPLED_BIT | (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
+            VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT, &p);
+        const bool ok = vr == VK_SUCCESS && (samples == 1u || (samples <= 32u && (samples & (samples - 1u)) == 0 && (p.sampleCounts & samples) != 0));
+        *pNum = ok ? 1u : 0u;
+        return;
+    }
     const bool ok = flags == 0 && known && (samples == 1u || (samples <= 32u && (samples & (samples - 1u)) == 0 &&
-                                                               (SampleCounts(Dev(hDev), fmt) & samples) != 0));
+                                                               (SampleCounts(d, fmt) & samples) != 0));
     *pNum = ok ? 1u : 0u;
 }
 
@@ -637,6 +706,16 @@ void FillDeviceFuncs(D3DWDDM2_0DDI_DEVICEFUNCS* f)
     f->pfnCheckMultisampleQualityLevels = VkCheckMultisampleQualityLevels;
     f->pfnCheckCounterInfo = VkCheckCounterInfo;
     f->pfnCheckDirectFlipSupport = VkCheckDirectFlipSupport;
+
+    // WDDM 1.3 / D3D11.2 Tiled Resources Tier 1
+    f->pfnUpdateTileMappings = VkUpdateTileMappings;
+    f->pfnCopyTileMappings = VkCopyTileMappings;
+    f->pfnCopyTiles = VkCopyTiles;
+    f->pfnUpdateTiles = VkUpdateTiles;
+    f->pfnTiledResourceBarrier = VkTiledResourceBarrier;
+    f->pfnGetMipPacking = VkGetMipPacking;
+    f->pfnResizeTilePool = VkResizeTilePool;
+
     f->pfnDestroyDevice = VkDestroyDevice;
 }
 
@@ -663,27 +742,39 @@ void FillDxgiFuncs(DXGI1_4_DDI_BASE_FUNCTIONS* f)
 // Runs one job on a Vulkan device of its own. The answer is kept for the life of the process: the runtime opens the
 // adapter more than once for one device, and all of them have to report the same caps. Losing a device clears a
 // positive answer. `probeWord` receives the answer for EpiVkProbeForget and EpiVkProbeReject.
-bool EpiVkGpuUsable(LONG* probeWord)
+bool EpiVkGpuUsable(LONG* probeWord, EpiVkAdapterCaps* capsOut)
 {
     AcquireSRWLockExclusive(&g_ProbeLock);
     LONG word = InterlockedCompareExchange(&g_ProbeState, 0, 0);
     if (EpiVkProbeResult(word) == 0) {
         const uint64_t t0 = NowUs();
         bool works = false;
+        EpiVkAdapterCaps probedCaps = {};
         if (void* mem = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(EpiVkDevice))) {
             EpiVkDevice* d = new (mem) EpiVkDevice();
             works = InitVulkanDevice(d, /*probeOnly=*/true, /*runSelfTest=*/true);
+            if (works) {
+                probedCaps.hasSparseBinding = d->hasSparseBinding;
+                probedCaps.hasSparseResidencyBuffer = d->hasSparseResidencyBuffer;
+                probedCaps.hasSparseResidencyImage2D = d->hasSparseResidencyImage2D;
+                probedCaps.hasSparseResidencyAliased = d->hasSparseResidencyAliased;
+                probedCaps.hasShaderResourceResidency = d->hasShaderResourceResidency;
+                probedCaps.hasSparseResidency = d->hasSparseResidency;
+                probedCaps.hasSamplerFilterMinmax = d->hasSamplerFilterMinmax;
+            }
             D3D10DDI_HDEVICE h = {};
             h.pDrvPrivate = d;
             VkDestroyDevice(h);
             HeapFree(GetProcessHeap(), 0, mem);
         }
+        g_ProbeCaps = probedCaps;
         // Only this function replaces an unknown state, under the lock.
         word = EpiVkProbeNext(word, works ? 1 : 2);
         InterlockedExchange(&g_ProbeState, word);
-        if (works) EpiVkLogVerbose("GPU probe: works (%llu us)", (unsigned long long)(NowUs() - t0));
+        if (works) EpiVkLogVerbose("GPU probe: works (%llu us) sparseRes=%d", (unsigned long long)(NowUs() - t0), (int)probedCaps.hasSparseResidency);
         else EpiVkLog("GPU probe: not usable (%llu us)", (unsigned long long)(NowUs() - t0));
     }
+    if (capsOut) *capsOut = g_ProbeCaps;
     ReleaseSRWLockExclusive(&g_ProbeLock);
     *probeWord = word;
     return EpiVkProbeResult(word) == 1;

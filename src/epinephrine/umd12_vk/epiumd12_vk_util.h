@@ -350,3 +350,154 @@ static inline EpiVk12Sync2State EpiVk12StateToSync2(uint32_t d3d12State)
     }
     return s;
 }
+
+// ---- CommandSignature parsing & validation (pure C++, host-testable) ----
+
+enum class EpiVk12IndirectOp : uint8_t {
+    None        = 0,
+    Draw        = 1,
+    DrawIndexed = 2,
+    Dispatch    = 3,
+};
+
+// Matches D3D12DDI_INDIRECT_ARGUMENT_TYPE numeric values from d3d12umddi.h.
+enum EpiVk12IndirectArgType : uint32_t {
+    EPI_VK12_INDIRECT_DRAW                = 0u,
+    EPI_VK12_INDIRECT_DRAW_INDEXED        = 1u,
+    EPI_VK12_INDIRECT_DISPATCH            = 2u,
+    EPI_VK12_INDIRECT_VERTEX_BUFFER_VIEW  = 3u,
+    EPI_VK12_INDIRECT_INDEX_BUFFER_VIEW   = 4u,
+    EPI_VK12_INDIRECT_CONSTANT            = 5u,
+    EPI_VK12_INDIRECT_CBV                 = 6u,
+    EPI_VK12_INDIRECT_SRV                 = 7u,
+    EPI_VK12_INDIRECT_UAV                 = 8u,
+};
+
+struct EpiVk12IndirectArgInput {
+    uint32_t type;
+    uint32_t num32BitValues; // used only when type == EPI_VK12_INDIRECT_CONSTANT
+};
+
+struct EpiVk12CmdSigLayout {
+    uint32_t          byteStride = 0;
+    uint32_t          packedBytes = 0;
+    EpiVk12IndirectOp actionOp = EpiVk12IndirectOp::None;
+    uint32_t          actionOffset = 0;
+    bool              hasStateChanges = false;
+    bool              valid = false;
+};
+
+static inline uint32_t EpiVk12IndirectArgByteSize(uint32_t argType, uint32_t num32BitValues)
+{
+    switch (argType) {
+    case EPI_VK12_INDIRECT_DRAW:               return 16u; // 4 x uint32
+    case EPI_VK12_INDIRECT_DRAW_INDEXED:       return 20u; // 5 x uint32
+    case EPI_VK12_INDIRECT_DISPATCH:           return 12u; // 3 x uint32
+    case EPI_VK12_INDIRECT_VERTEX_BUFFER_VIEW: return 16u; // uint64 va + uint32 size + uint32 stride
+    case EPI_VK12_INDIRECT_INDEX_BUFFER_VIEW:  return 16u; // uint64 va + uint32 size + uint32 format
+    case EPI_VK12_INDIRECT_CONSTANT:           return (num32BitValues > 0u && num32BitValues <= 64u) ? (num32BitValues * 4u) : 0u;
+    case EPI_VK12_INDIRECT_CBV:
+    case EPI_VK12_INDIRECT_SRV:
+    case EPI_VK12_INDIRECT_UAV:                return 8u;  // uint64 gpuVa
+    default:                                   return 0u;
+    }
+}
+
+static inline bool EpiVk12ParseCommandSignature(
+    uint32_t byteStride,
+    const EpiVk12IndirectArgInput* args,
+    uint32_t numArgs,
+    bool hasRootSig,
+    EpiVk12CmdSigLayout& out)
+{
+    out = {};
+    if (!args || numArgs == 0u || numArgs > 64u || byteStride == 0u || (byteStride & 3u) != 0u) {
+        return false;
+    }
+
+    uint32_t offset = 0u;
+    bool needsRootSig = false;
+    for (uint32_t i = 0; i < numArgs; ++i) {
+        const uint32_t sz = EpiVk12IndirectArgByteSize(args[i].type, args[i].num32BitValues);
+        if (sz == 0u) return false;
+        const bool isLast = (i + 1u == numArgs);
+
+        EpiVk12IndirectOp op = EpiVk12IndirectOp::None;
+        if (args[i].type == EPI_VK12_INDIRECT_DRAW) op = EpiVk12IndirectOp::Draw;
+        else if (args[i].type == EPI_VK12_INDIRECT_DRAW_INDEXED) op = EpiVk12IndirectOp::DrawIndexed;
+        else if (args[i].type == EPI_VK12_INDIRECT_DISPATCH) op = EpiVk12IndirectOp::Dispatch;
+
+        if (op != EpiVk12IndirectOp::None) {
+            if (!isLast || out.actionOp != EpiVk12IndirectOp::None) return false;
+            out.actionOp = op;
+            out.actionOffset = offset;
+        } else {
+            if (isLast) return false; // terminal action must be last
+            out.hasStateChanges = true;
+            if (args[i].type == EPI_VK12_INDIRECT_CONSTANT ||
+                args[i].type == EPI_VK12_INDIRECT_CBV ||
+                args[i].type == EPI_VK12_INDIRECT_SRV ||
+                args[i].type == EPI_VK12_INDIRECT_UAV) {
+                needsRootSig = true;
+            }
+        }
+
+        if (offset > 0xFFFFFFFFu - sz) return false;
+        offset += sz;
+    }
+
+    if (out.actionOp == EpiVk12IndirectOp::None) return false;
+    if (offset > byteStride) return false;
+    if (needsRootSig && !hasRootSig) return false;
+
+    out.byteStride = byteStride;
+    out.packedBytes = offset;
+    out.valid = true;
+    return true;
+}
+
+// ---- QueryHeap type / result stride / range validation (pure C++, host-testable) ----
+
+static constexpr uint32_t EPI_VK12_VK_QUERY_TYPE_OCCLUSION           = 0u; // VK_QUERY_TYPE_OCCLUSION
+static constexpr uint32_t EPI_VK12_VK_QUERY_TYPE_PIPELINE_STATISTICS = 1u; // VK_QUERY_TYPE_PIPELINE_STATISTICS
+static constexpr uint32_t EPI_VK12_VK_QUERY_TYPE_TIMESTAMP           = 2u; // VK_QUERY_TYPE_TIMESTAMP
+static constexpr uint32_t EPI_VK12_VK_QUERY_TYPE_UNSUPPORTED         = 0xFFFFFFFFu;
+
+// Maps D3D12DDI_QUERY_HEAP_TYPE numeric value -> VkQueryType numeric value.
+static inline uint32_t EpiVk12QueryHeapTypeToVk(uint32_t d3dHeapType)
+{
+    switch (d3dHeapType) {
+    case 0u: return EPI_VK12_VK_QUERY_TYPE_OCCLUSION;           // D3D12DDI_QUERY_HEAP_TYPE_OCCLUSION
+    case 1u: return EPI_VK12_VK_QUERY_TYPE_TIMESTAMP;           // D3D12DDI_QUERY_HEAP_TYPE_TIMESTAMP
+    case 2u: return EPI_VK12_VK_QUERY_TYPE_PIPELINE_STATISTICS; // D3D12DDI_QUERY_HEAP_TYPE_PIPELINE_STATISTICS
+    case 5u: return EPI_VK12_VK_QUERY_TYPE_TIMESTAMP;           // D3D12DDI_QUERY_HEAP_TYPE_0032_COPY_QUEUE_TIMESTAMP
+    default: return EPI_VK12_VK_QUERY_TYPE_UNSUPPORTED;
+    }
+}
+
+// Maps D3D12DDI_QUERY_TYPE numeric value -> resolved result stride in bytes.
+static inline uint32_t EpiVk12QueryResultStride(uint32_t d3dQueryType)
+{
+    switch (d3dQueryType) {
+    case 0u: // D3D12DDI_QUERY_TYPE_OCCLUSION
+    case 1u: // D3D12DDI_QUERY_TYPE_BINARY_OCCLUSION
+    case 2u: // D3D12DDI_QUERY_TYPE_TIMESTAMP
+        return 8u;
+    case 3u: // D3D12DDI_QUERY_TYPE_PIPELINE_STATISTICS (11 x UINT64)
+        return 88u;
+    case 4u: // D3D12DDI_QUERY_TYPE_SO_STATISTICS_STREAM0
+    case 5u: // STREAM1
+    case 6u: // STREAM2
+    case 7u: // STREAM3
+        return 16u;
+    default:
+        return 0u;
+    }
+}
+
+static inline bool EpiVk12ValidateQueryRange(uint32_t heapCount, uint32_t startElement, uint32_t elementCount)
+{
+    if (heapCount == 0u || elementCount == 0u) return false;
+    if (startElement >= heapCount) return false;
+    return elementCount <= (heapCount - startElement);
+}

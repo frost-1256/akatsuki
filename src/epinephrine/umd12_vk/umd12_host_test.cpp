@@ -10,6 +10,7 @@
 #include "epiumd12_vk_util.h"
 #include "epiumd12_vk_rs.h"
 #include "epiumd12_vk_dxil.h"
+#include "epiumd12_vk_cache.h"
 
 #include "tri_vs.h"
 #include "tri_ps.h"
@@ -590,6 +591,99 @@ static void TestDxilToSpirvRealShaders()
     }
 }
 
+static void TestM54IndirectQueryAndCache()
+{
+    // CommandSignature parser
+    {
+        EpiVk12CmdSigLayout l;
+        const EpiVk12IndirectArgInput drawArg = { EPI_VK12_INDIRECT_DRAW, 0u };
+        EXPECT_TRUE(EpiVk12ParseCommandSignature(16u, &drawArg, 1u, false, l));
+        EXPECT_TRUE(l.valid && l.actionOp == EpiVk12IndirectOp::Draw && l.actionOffset == 0u && !l.hasStateChanges);
+        EXPECT_TRUE(!EpiVk12ParseCommandSignature(12u, &drawArg, 1u, false, l));
+        EXPECT_TRUE(!EpiVk12ParseCommandSignature(18u, &drawArg, 1u, false, l));
+
+        const EpiVk12IndirectArgInput drawIdx[2] = {
+            { EPI_VK12_INDIRECT_CONSTANT, 2u },
+            { EPI_VK12_INDIRECT_DRAW_INDEXED, 0u },
+        };
+        EXPECT_TRUE(!EpiVk12ParseCommandSignature(28u, drawIdx, 2u, false, l));
+        EXPECT_TRUE(EpiVk12ParseCommandSignature(28u, drawIdx, 2u, true, l));
+        EXPECT_EQ(l.actionOffset, 8u);
+        EXPECT_TRUE(l.hasStateChanges && l.actionOp == EpiVk12IndirectOp::DrawIndexed);
+
+        const EpiVk12IndirectArgInput dispArg = { EPI_VK12_INDIRECT_DISPATCH, 0u };
+        EXPECT_TRUE(EpiVk12ParseCommandSignature(12u, &dispArg, 1u, false, l));
+        EXPECT_TRUE(l.actionOp == EpiVk12IndirectOp::Dispatch);
+
+        const EpiVk12IndirectArgInput badOrder[2] = {
+            { EPI_VK12_INDIRECT_DRAW, 0u },
+            { EPI_VK12_INDIRECT_CONSTANT, 1u },
+        };
+        EXPECT_TRUE(!EpiVk12ParseCommandSignature(20u, badOrder, 2u, true, l));
+    }
+
+    // QueryHeap mapping & range validation
+    {
+        EXPECT_EQ(EpiVk12QueryHeapTypeToVk(0u), EPI_VK12_VK_QUERY_TYPE_OCCLUSION);
+        EXPECT_EQ(EpiVk12QueryHeapTypeToVk(1u), EPI_VK12_VK_QUERY_TYPE_TIMESTAMP);
+        EXPECT_EQ(EpiVk12QueryHeapTypeToVk(2u), EPI_VK12_VK_QUERY_TYPE_PIPELINE_STATISTICS);
+        EXPECT_EQ(EpiVk12QueryHeapTypeToVk(5u), EPI_VK12_VK_QUERY_TYPE_TIMESTAMP);
+        EXPECT_EQ(EpiVk12QueryHeapTypeToVk(99u), EPI_VK12_VK_QUERY_TYPE_UNSUPPORTED);
+        EXPECT_EQ(EpiVk12QueryResultStride(0u), 8u);
+        EXPECT_EQ(EpiVk12QueryResultStride(1u), 8u);
+        EXPECT_EQ(EpiVk12QueryResultStride(2u), 8u);
+        EXPECT_EQ(EpiVk12QueryResultStride(3u), 88u);
+        EXPECT_EQ(EpiVk12QueryResultStride(99u), 0u);
+        EXPECT_TRUE(EpiVk12ValidateQueryRange(8u, 0u, 8u));
+        EXPECT_TRUE(EpiVk12ValidateQueryRange(8u, 6u, 2u));
+        EXPECT_TRUE(!EpiVk12ValidateQueryRange(8u, 6u, 3u));
+        EXPECT_TRUE(!EpiVk12ValidateQueryRange(8u, 0xFFFFFFFFu, 2u));
+        EXPECT_TRUE(!EpiVk12ValidateQueryRange(8u, 0u, 0u));
+    }
+
+    // Persistent PipelineCache12 format, sanitization & atomic roundtrip
+    {
+        WCHAR name[64] = {};
+        EpiVk12CacheFileName(L"C:\\Tools\\EpiD3D12Demo.exe", name);
+        EXPECT_TRUE(wcscmp(name, L"epid3d12demo.bin") == 0);
+        EpiVk12CacheFileName(L"C:\\x\\CON.exe", name);
+        EXPECT_TRUE(wcscmp(name, L"con.bin") != 0 && wcsstr(name, L"-con.bin") != nullptr);
+
+        EpiVk12CacheId id = {};
+        id.vendorID = 0x5143u;
+        id.deviceID = 0x06030500u;
+        id.driverVersion = 0x00180000u;
+        for (uint32_t i = 0; i < EPI_VK12_CACHE_UUID_SIZE; ++i) id.uuid[i] = (uint8_t)(i + 1u);
+        id.icdStamp = 0x67001234u;
+        id.icdBytes = 0x00816000u;
+
+        const uint8_t payload[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+        const EpiVk12CacheHeader h = EpiVk12CacheMakeHeader(id, payload, sizeof(payload));
+        EXPECT_TRUE(EpiVk12CacheCheckHeader(h, sizeof(h) + sizeof(payload), id) == nullptr);
+        EpiVk12CacheId other = id;
+        other.icdStamp ^= 1u;
+        EXPECT_TRUE(EpiVk12CacheCheckHeader(h, sizeof(h) + sizeof(payload), other) != nullptr);
+        EpiVk12CacheHeader bad = h;
+        bad.headerCrc ^= 1u;
+        EXPECT_TRUE(EpiVk12CacheCheckHeader(bad, sizeof(h) + sizeof(payload), id) != nullptr);
+
+        WCHAR tempDir[MAX_PATH] = {};
+        if (GetTempPathW(MAX_PATH, tempDir) > 0) {
+            EpiVk12CachePath p = {};
+            WCHAR fn[64];
+            swprintf_s(fn, L"epi12cache_test_%lu.bin", GetCurrentProcessId());
+            EXPECT_TRUE(EpiVk12CacheJoin(p, tempDir, fn));
+            EXPECT_EQ(EpiVk12CacheWrite(p, h, payload, false), (DWORD)ERROR_SUCCESS);
+            EpiVk12CacheBlob got;
+            EXPECT_TRUE(EpiVk12CacheRead(p, id, got) == nullptr);
+            EXPECT_EQ(got.bytes, sizeof(h) + sizeof(payload));
+            EXPECT_TRUE(memcmp(got.data + sizeof(h), payload, sizeof(payload)) == 0);
+            DeleteFileW(p);
+        }
+    }
+    printf("  M5.4 command-signature / query-heap / pipeline-cache12 tests OK\n");
+}
+
 int main()
 {
     TestFormatMapping();
@@ -599,6 +693,7 @@ int main()
     TestSync2StateMapping();
     TestRootSignatureParser();
     TestDxilToSpirvRealShaders();
+    TestM54IndirectQueryAndCache();
 
     if (g_Fail != 0) {
         fprintf(stderr, "umd12_host_test: %d FAILED\n", g_Fail);

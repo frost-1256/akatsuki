@@ -1585,6 +1585,378 @@ static int run_sparse_test(PFN_vk_icdGetInstanceProcAddr gipa,
     return 0;
 }
 
+static int run_sparse_prr_test(PFN_vk_icdGetInstanceProcAddr gipa,
+                               VkInstance inst, VkPhysicalDevice pdev,
+                               const VkPhysicalDeviceMemoryProperties *memProps,
+                               uint32_t gfxQf, uint32_t qfCount,
+                               const VkQueueFamilyProperties *qfProps)
+{
+#define LOAD_I(fn) auto p##fn = (PFN_vk##fn)gipa(inst, "vk" #fn); if (!p##fn) { printf("FAIL: missing vk%s\n", #fn); return 1; }
+    LOAD_I(GetPhysicalDeviceFeatures)
+    LOAD_I(CreateDevice)
+    LOAD_I(GetDeviceProcAddr)
+#undef LOAD_I
+
+    /* 1. Check sparseResidencyBuffer (gated on KMD HW PRR) */
+    VkPhysicalDeviceFeatures feats = {};
+    pGetPhysicalDeviceFeatures(pdev, &feats);
+    printf("[SPARSE-PRR 1/4] sparseBinding=%u sparseResidencyBuffer=%u sparseResidencyImage2D=%u sparseResidencyAliased=%u shaderResourceResidency=%u\n",
+           (unsigned)feats.sparseBinding,
+           (unsigned)feats.sparseResidencyBuffer,
+           (unsigned)feats.sparseResidencyImage2D,
+           (unsigned)feats.sparseResidencyAliased,
+           (unsigned)feats.shaderResourceResidency);
+    if (feats.sparseResidencyBuffer != VK_TRUE) {
+        printf("SKIP: sparseResidencyBuffer=0 (HW PRR not active)\n");
+        return 0;
+    }
+    if (feats.sparseBinding != VK_TRUE) {
+        printf("FAIL: sparseResidencyBuffer=1 without sparseBinding=1\n");
+        return 1;
+    }
+
+    uint32_t sparseQf = UINT32_MAX;
+    if (qfProps[gfxQf].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) {
+        sparseQf = gfxQf;
+    } else {
+        for (uint32_t i = 0; i < qfCount; ++i) {
+            if (qfProps[i].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) {
+                sparseQf = i;
+                break;
+            }
+        }
+    }
+    if (sparseQf == UINT32_MAX) {
+        printf("FAIL: no queue family supports VK_QUEUE_SPARSE_BINDING_BIT\n");
+        return 1;
+    }
+
+    float qprio = 1.0f;
+    VkDeviceQueueCreateInfo qcis[2] = {};
+    uint32_t qciCount = 1;
+    qcis[0].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qcis[0].queueFamilyIndex = gfxQf;
+    qcis[0].queueCount = 1;
+    qcis[0].pQueuePriorities = &qprio;
+    if (sparseQf != gfxQf) {
+        qcis[1].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qcis[1].queueFamilyIndex = sparseQf;
+        qcis[1].queueCount = 1;
+        qcis[1].pQueuePriorities = &qprio;
+        qciCount = 2;
+    }
+
+    VkPhysicalDeviceFeatures enableFeats = {};
+    enableFeats.sparseBinding = VK_TRUE;
+    enableFeats.sparseResidencyBuffer = VK_TRUE;
+    enableFeats.sparseResidencyAliased = feats.sparseResidencyAliased;
+
+    VkDeviceCreateInfo dci = {};
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.queueCreateInfoCount = qciCount;
+    dci.pQueueCreateInfos = qcis;
+    dci.pEnabledFeatures = &enableFeats;
+
+    VkDevice dev = VK_NULL_HANDLE;
+    VkResult r = pCreateDevice(pdev, &dci, NULL, &dev);
+    if (r != VK_SUCCESS) return fail_vk("vkCreateDevice(sparse-prr)", r);
+
+#define LOAD_D(fn) auto p##fn = (PFN_vk##fn)pGetDeviceProcAddr(dev, "vk" #fn); if (!p##fn) { printf("FAIL: missing dev vk%s\n", #fn); pDestroyDevice(dev, NULL); return 1; }
+    auto pDestroyDevice = (PFN_vkDestroyDevice)pGetDeviceProcAddr(dev, "vkDestroyDevice");
+    if (!pDestroyDevice) { printf("FAIL: missing dev vkDestroyDevice\n"); return 1; }
+    LOAD_D(GetDeviceQueue)
+    LOAD_D(DeviceWaitIdle)
+    LOAD_D(CreateBuffer)
+    LOAD_D(DestroyBuffer)
+    LOAD_D(GetBufferMemoryRequirements)
+    LOAD_D(BindBufferMemory)
+    LOAD_D(AllocateMemory)
+    LOAD_D(FreeMemory)
+    LOAD_D(MapMemory)
+    LOAD_D(UnmapMemory)
+    LOAD_D(CreateCommandPool)
+    LOAD_D(DestroyCommandPool)
+    LOAD_D(AllocateCommandBuffers)
+    LOAD_D(ResetCommandBuffer)
+    LOAD_D(BeginCommandBuffer)
+    LOAD_D(EndCommandBuffer)
+    LOAD_D(CmdFillBuffer)
+    LOAD_D(CmdCopyBuffer)
+    LOAD_D(CmdPipelineBarrier)
+    LOAD_D(CreateFence)
+    LOAD_D(DestroyFence)
+    LOAD_D(ResetFences)
+    LOAD_D(WaitForFences)
+    LOAD_D(QueueSubmit)
+    LOAD_D(QueueBindSparse)
+#undef LOAD_D
+
+    VkQueue gfxQueue = VK_NULL_HANDLE;
+    VkQueue sparseQueue = VK_NULL_HANDLE;
+    pGetDeviceQueue(dev, gfxQf, 0, &gfxQueue);
+    pGetDeviceQueue(dev, sparseQf, 0, &sparseQueue);
+
+    const VkDeviceSize kBufSize = 256u * 1024u;  // 256 KiB sparse residency buffer
+    const VkDeviceSize kTileSize = 64u * 1024u;  // 64 KiB tiles
+    const VkDeviceSize kTile1Off = 64u * 1024u;  // tile 1 at 64 KiB (tile 0 stays unmapped)
+    const uint32_t kDwordsPerTile = (uint32_t)(kTileSize / sizeof(uint32_t));
+    const uint32_t kSentinel = 0xDEADBEEFu;
+    const uint32_t kUnmappedWrite = 0xCAFEBABEu;
+    const uint32_t kMappedPat = 0xA55A1234u;
+
+    VkBufferCreateInfo sbci = {};
+    sbci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    sbci.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
+    sbci.size = kBufSize;
+    sbci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    sbci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VkBuffer sparseBuf = VK_NULL_HANDLE;
+    r = pCreateBuffer(dev, &sbci, NULL, &sparseBuf);
+    if (r != VK_SUCCESS) return fail_vk("vkCreateBuffer(sparse-prr)", r);
+
+    VkMemoryRequirements sreq = {};
+    pGetBufferMemoryRequirements(dev, sparseBuf, &sreq);
+    uint32_t devMemType = find_mem_type(memProps, sreq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (devMemType == UINT32_MAX) devMemType = find_mem_type(memProps, sreq.memoryTypeBits, 0);
+    if (devMemType == UINT32_MAX) { printf("FAIL: no sparse memory type\n"); return 1; }
+
+    VkMemoryAllocateInfo tai = {};
+    tai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    tai.allocationSize = kTileSize;
+    tai.memoryTypeIndex = devMemType;
+    VkDeviceMemory tileMem = VK_NULL_HANDLE;
+    r = pAllocateMemory(dev, &tai, NULL, &tileMem);
+    if (r != VK_SUCCESS) return fail_vk("vkAllocateMemory(prr tile1)", r);
+
+    VkBufferCreateInfo rbci = {};
+    rbci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    rbci.size = kBufSize;
+    rbci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    rbci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer rbBuf = VK_NULL_HANDLE;
+    r = pCreateBuffer(dev, &rbci, NULL, &rbBuf);
+    if (r != VK_SUCCESS) return fail_vk("vkCreateBuffer(prr readback)", r);
+
+    VkMemoryRequirements rbreq = {};
+    pGetBufferMemoryRequirements(dev, rbBuf, &rbreq);
+    uint32_t rbMemType = find_mem_type(memProps, rbreq.memoryTypeBits,
+                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (rbMemType == UINT32_MAX)
+        rbMemType = find_mem_type(memProps, rbreq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    if (rbMemType == UINT32_MAX) { printf("FAIL: no host-visible readback mem type\n"); return 1; }
+
+    VkMemoryAllocateInfo rbai = {};
+    rbai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    rbai.allocationSize = rbreq.size;
+    rbai.memoryTypeIndex = rbMemType;
+    VkDeviceMemory rbMem = VK_NULL_HANDLE;
+    r = pAllocateMemory(dev, &rbai, NULL, &rbMem);
+    if (r != VK_SUCCESS) return fail_vk("vkAllocateMemory(prr readback)", r);
+    r = pBindBufferMemory(dev, rbBuf, rbMem, 0);
+    if (r != VK_SUCCESS) return fail_vk("vkBindBufferMemory(prr readback)", r);
+
+    void *rbMap = NULL;
+    r = pMapMemory(dev, rbMem, 0, kBufSize, 0, &rbMap);
+    if (r != VK_SUCCESS || !rbMap) return fail_vk("vkMapMemory(prr readback)", r);
+
+    VkCommandPoolCreateInfo cpci = {};
+    cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    cpci.queueFamilyIndex = gfxQf;
+    VkCommandPool cmdPool = VK_NULL_HANDLE;
+    r = pCreateCommandPool(dev, &cpci, NULL, &cmdPool);
+    if (r != VK_SUCCESS) return fail_vk("vkCreateCommandPool(prr)", r);
+
+    VkCommandBufferAllocateInfo cbai = {};
+    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbai.commandPool = cmdPool;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = 1;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    r = pAllocateCommandBuffers(dev, &cbai, &cmd);
+    if (r != VK_SUCCESS) return fail_vk("vkAllocateCommandBuffers(prr)", r);
+
+    VkFenceCreateInfo fci = {};
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence fence = VK_NULL_HANDLE;
+    r = pCreateFence(dev, &fci, NULL, &fence);
+    if (r != VK_SUCCESS) return fail_vk("vkCreateFence(prr)", r);
+
+    /* Bind ONLY tile 1 (offset 64 KiB); leave tile 0 (offset 0) unmapped -> PRR zero page */
+    {
+        VkSparseMemoryBind b1 = {};
+        b1.resourceOffset = kTile1Off;
+        b1.size = kTileSize;
+        b1.memory = tileMem;
+        b1.memoryOffset = 0;
+
+        VkSparseBufferMemoryBindInfo bi = {};
+        bi.buffer = sparseBuf;
+        bi.bindCount = 1;
+        bi.pBinds = &b1;
+
+        VkBindSparseInfo bsi = {};
+        bsi.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO;
+        bsi.bufferBindCount = 1;
+        bsi.pBufferBinds = &bi;
+
+        r = pQueueBindSparse(sparseQueue, 1, &bsi, fence);
+        if (r != VK_SUCCESS) return fail_vk("vkQueueBindSparse(prr tile1)", r);
+        r = pWaitForFences(dev, 1, &fence, VK_TRUE, 5000000000ull);
+        if (r != VK_SUCCESS) return fail_vk("vkWaitForFences(prr bind1)", r);
+        pResetFences(dev, 1, &fence);
+    }
+
+    uint32_t *rb = (uint32_t *)rbMap;
+
+    /* 2. GPU read from unmapped tile 0 -> must return exact 0x00000000 without fault */
+    {
+        for (uint32_t i = 0; i < kDwordsPerTile; ++i) rb[i] = kSentinel;
+        pResetCommandBuffer(cmd, 0);
+        VkCommandBufferBeginInfo cbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+        r = pBeginCommandBuffer(cmd, &cbi);
+        if (r != VK_SUCCESS) return fail_vk("vkBeginCommandBuffer(prr read0)", r);
+
+        VkBufferCopy c0 = { 0, 0, kTileSize };
+        pCmdCopyBuffer(cmd, sparseBuf, rbBuf, 1, &c0);
+        r = pEndCommandBuffer(cmd);
+        if (r != VK_SUCCESS) return fail_vk("vkEndCommandBuffer(prr read0)", r);
+
+        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        r = pQueueSubmit(gfxQueue, 1, &si, fence);
+        if (r != VK_SUCCESS) return fail_vk("vkQueueSubmit(prr read0)", r);
+        r = pWaitForFences(dev, 1, &fence, VK_TRUE, 5000000000ull);
+        if (r != VK_SUCCESS) return fail_vk("vkWaitForFences(prr read0)", r);
+        pResetFences(dev, 1, &fence);
+
+        uint32_t bad0 = 0;
+        for (uint32_t i = 0; i < kDwordsPerTile; ++i) {
+            if (rb[i] != 0u) ++bad0;
+        }
+        printf("[SPARSE-PRR 2/4] unmapped tile0 read: word0=0x%08X (exp=0x00000000 bad=%u)\n", rb[0], bad0);
+        if (bad0 != 0) {
+            printf("FAIL: unmapped tile0 read returned non-zero (bad=%u first=0x%08X)\n", bad0, rb[0]);
+            return 1;
+        }
+    }
+
+    /* 3. GPU write to unmapped tile 0 (must drop silently without fault) + GPU write to mapped tile 1 */
+    {
+        for (uint32_t i = 0; i < 2u * kDwordsPerTile; ++i) rb[i] = kSentinel;
+        pResetCommandBuffer(cmd, 0);
+        VkCommandBufferBeginInfo cbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+        r = pBeginCommandBuffer(cmd, &cbi);
+        if (r != VK_SUCCESS) return fail_vk("vkBeginCommandBuffer(prr write)", r);
+
+        pCmdFillBuffer(cmd, sparseBuf, 0, kTileSize, kUnmappedWrite);
+        pCmdFillBuffer(cmd, sparseBuf, kTile1Off, kTileSize, kMappedPat);
+
+        VkMemoryBarrier mb = {};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        pCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            0, 1, &mb, 0, NULL, 0, NULL);
+
+        VkBufferCopy cp = { 0, 0, 2u * kTileSize };
+        pCmdCopyBuffer(cmd, sparseBuf, rbBuf, 1, &cp);
+        r = pEndCommandBuffer(cmd);
+        if (r != VK_SUCCESS) return fail_vk("vkEndCommandBuffer(prr write)", r);
+
+        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        r = pQueueSubmit(gfxQueue, 1, &si, fence);
+        if (r != VK_SUCCESS) return fail_vk("vkQueueSubmit(prr write)", r);
+        r = pWaitForFences(dev, 1, &fence, VK_TRUE, 5000000000ull);
+        if (r != VK_SUCCESS) return fail_vk("vkWaitForFences(prr write)", r);
+        pResetFences(dev, 1, &fence);
+
+        uint32_t bad0 = 0, bad1 = 0;
+        const uint32_t *rb1 = rb + kDwordsPerTile;
+        for (uint32_t i = 0; i < kDwordsPerTile; ++i) {
+            if (rb[i] != 0u) ++bad0;
+            if (rb1[i] != kMappedPat) ++bad1;
+        }
+        printf("[SPARSE-PRR 3/4] post-write read: unmapped tile0=0x%08X (bad=%u) mapped tile1=0x%08X (exp=0x%08X bad=%u)\n",
+               rb[0], bad0, rb1[0], kMappedPat, bad1);
+        if (bad0 != 0 || bad1 != 0) {
+            printf("FAIL: post-write residency check failed (bad0=%u bad1=%u)\n", bad0, bad1);
+            return 1;
+        }
+    }
+
+    /* 4. Unbind tile 1 back to NULL (PRR zero) and verify readback returns exact 0x00000000 */
+    {
+        VkSparseMemoryBind unbind1 = {};
+        unbind1.resourceOffset = kTile1Off;
+        unbind1.size = kTileSize;
+        unbind1.memory = VK_NULL_HANDLE;
+        unbind1.memoryOffset = 0;
+
+        VkSparseBufferMemoryBindInfo bi = {};
+        bi.buffer = sparseBuf;
+        bi.bindCount = 1;
+        bi.pBinds = &unbind1;
+
+        VkBindSparseInfo bsi = {};
+        bsi.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO;
+        bsi.bufferBindCount = 1;
+        bsi.pBufferBinds = &bi;
+
+        r = pQueueBindSparse(sparseQueue, 1, &bsi, fence);
+        if (r != VK_SUCCESS) return fail_vk("vkQueueBindSparse(prr unbind1)", r);
+        r = pWaitForFences(dev, 1, &fence, VK_TRUE, 5000000000ull);
+        if (r != VK_SUCCESS) return fail_vk("vkWaitForFences(prr unbind1)", r);
+        pResetFences(dev, 1, &fence);
+
+        for (uint32_t i = 0; i < kDwordsPerTile; ++i) rb[i] = kSentinel;
+        pResetCommandBuffer(cmd, 0);
+        VkCommandBufferBeginInfo cbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+        r = pBeginCommandBuffer(cmd, &cbi);
+        if (r != VK_SUCCESS) return fail_vk("vkBeginCommandBuffer(prr post-unbind)", r);
+
+        VkBufferCopy c1 = { kTile1Off, 0, kTileSize };
+        pCmdCopyBuffer(cmd, sparseBuf, rbBuf, 1, &c1);
+        r = pEndCommandBuffer(cmd);
+        if (r != VK_SUCCESS) return fail_vk("vkEndCommandBuffer(prr post-unbind)", r);
+
+        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        r = pQueueSubmit(gfxQueue, 1, &si, fence);
+        if (r != VK_SUCCESS) return fail_vk("vkQueueSubmit(prr post-unbind)", r);
+        r = pWaitForFences(dev, 1, &fence, VK_TRUE, 5000000000ull);
+        if (r != VK_SUCCESS) return fail_vk("vkWaitForFences(prr post-unbind)", r);
+
+        uint32_t badUnbind = 0;
+        for (uint32_t i = 0; i < kDwordsPerTile; ++i) {
+            if (rb[i] != 0u) ++badUnbind;
+        }
+        printf("[SPARSE-PRR 4/4] unbound tile1 read: word0=0x%08X (exp=0x00000000 bad=%u)\n", rb[0], badUnbind);
+        if (badUnbind != 0) {
+            printf("FAIL: unbound tile1 read returned non-zero (bad=%u first=0x%08X)\n", badUnbind, rb[0]);
+            return 1;
+        }
+    }
+
+    pDeviceWaitIdle(dev);
+    pUnmapMemory(dev, rbMem);
+    pDestroyFence(dev, fence, NULL);
+    pDestroyCommandPool(dev, cmdPool, NULL);
+    pDestroyBuffer(dev, rbBuf, NULL);
+    pFreeMemory(dev, rbMem, NULL);
+    pDestroyBuffer(dev, sparseBuf, NULL);
+    pFreeMemory(dev, tileMem, NULL);
+    pDestroyDevice(dev, NULL);
+
+    printf("PASS: Sparse PRR residency (unmapped read=0, unmapped write dropped silently, mapped tile1 R/W exact, unbind->0)\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -1593,6 +1965,7 @@ int main(int argc, char **argv)
     int window_frames = 0;
     bool wsi_test = false;
     bool sparse_test = false;
+    bool sparse_prr_test = false;
     bool dll_explicit = false;
     uint32_t win_size = 720;
     const char *ppm_out = NULL;
@@ -1606,6 +1979,8 @@ int main(int argc, char **argv)
             wsi_test = true;
         } else if (strcmp(argv[i], "--sparse-test") == 0) {
             sparse_test = true;
+        } else if (strcmp(argv[i], "--sparse-prr-test") == 0) {
+            sparse_prr_test = true;
         } else if (strcmp(argv[i], "--size") == 0 && i + 1 < argc) {
             win_size = (uint32_t)atoi(argv[++i]);
         } else if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) {
@@ -1621,8 +1996,8 @@ int main(int argc, char **argv)
 
     const char *env_icd = getenv("VK_ICD_FILENAMES");
     const char *env_drv = getenv("VK_DRIVER_FILES");
-    printf("epivkprobe: loading %s (rounds=%d, wsi_test=%d, sparse_test=%d, TU_DEBUG=%s, VK_ICD_FILENAMES=%s, VK_DRIVER_FILES=%s)\n",
-           dll_name, rounds, (int)wsi_test, (int)sparse_test,
+    printf("epivkprobe: loading %s (rounds=%d, wsi_test=%d, sparse_test=%d, sparse_prr_test=%d, TU_DEBUG=%s, VK_ICD_FILENAMES=%s, VK_DRIVER_FILES=%s)\n",
+           dll_name, rounds, (int)wsi_test, (int)sparse_test, (int)sparse_prr_test,
            getenv("TU_DEBUG") ? getenv("TU_DEBUG") : "<unset>",
            env_icd ? env_icd : "<unset>",
            env_drv ? env_drv : "<unset>");
@@ -1754,6 +2129,13 @@ int main(int argc, char **argv)
         pDestroyInstance(inst, NULL);
         FreeLibrary(mod);
         return sr;
+    }
+
+    if (sparse_prr_test) {
+        int pr = run_sparse_prr_test(icd_gipa, inst, pdev, &memProps, gfxQf, qfCount, qfProps);
+        pDestroyInstance(inst, NULL);
+        FreeLibrary(mod);
+        return pr;
     }
 
     if (wsi_test) {

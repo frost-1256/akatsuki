@@ -313,6 +313,152 @@ static inline DXGI_FORMAT EpiVkImageFormat(DXGI_FORMAT f, bool depthStencil)
     }
 }
 
+static inline VkImageCreateFlags EpiVkImageBaseFlags(bool depth, uint32_t blockW)
+{
+    VkImageCreateFlags flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    if (!depth && blockW == 1u) flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+    return flags;
+}
+
+static inline bool EpiVkIsTypelessFormat(DXGI_FORMAT fmt)
+{
+    switch (fmt) {
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+    case DXGI_FORMAT_R32G32B32_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+    case DXGI_FORMAT_R32G32_TYPELESS:
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R16G16_TYPELESS:
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_R8G8_TYPELESS:
+    case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_R8_TYPELESS:
+    case DXGI_FORMAT_BC1_TYPELESS:
+    case DXGI_FORMAT_BC2_TYPELESS:
+    case DXGI_FORMAT_BC3_TYPELESS:
+    case DXGI_FORMAT_BC4_TYPELESS:
+    case DXGI_FORMAT_BC5_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+    case DXGI_FORMAT_BC6H_TYPELESS:
+    case DXGI_FORMAT_BC7_TYPELESS:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Compatible Vulkan view formats for a color typeless DXGI format. Passing an explicit VkImageFormatListCreateInfo
+// lets Turnip keep TILE6_3 + UBWC on B8G8R8A8/B8G8R8X8_TYPELESS and TILE6_3 macrotiling on other typeless formats
+// instead of falling back to TILE6_LINEAR when fmt_list == nullptr.
+static inline uint32_t EpiVkMutableFormatList(DXGI_FORMAT fmt, VkFormat out[6])
+{
+    switch (fmt) {
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+        out[0] = VK_FORMAT_B8G8R8A8_UNORM;
+        out[1] = VK_FORMAT_B8G8R8A8_SRGB;
+        return 2u;
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        out[0] = VK_FORMAT_R8G8B8A8_UNORM;
+        out[1] = VK_FORMAT_R8G8B8A8_SRGB;
+        out[2] = VK_FORMAT_R8G8B8A8_UINT;
+        out[3] = VK_FORMAT_R8G8B8A8_SNORM;
+        out[4] = VK_FORMAT_R8G8B8A8_SINT;
+        return 5u;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        out[0] = VK_FORMAT_R16G16B16A16_SFLOAT;
+        out[1] = VK_FORMAT_R16G16B16A16_UNORM;
+        out[2] = VK_FORMAT_R16G16B16A16_UINT;
+        out[3] = VK_FORMAT_R16G16B16A16_SNORM;
+        out[4] = VK_FORMAT_R16G16B16A16_SINT;
+        return 5u;
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+        out[0] = VK_FORMAT_R32G32B32A32_SFLOAT;
+        out[1] = VK_FORMAT_R32G32B32A32_UINT;
+        out[2] = VK_FORMAT_R32G32B32A32_SINT;
+        return 3u;
+    case DXGI_FORMAT_R32G32B32_TYPELESS:
+        out[0] = VK_FORMAT_R32G32B32_SFLOAT;
+        out[1] = VK_FORMAT_R32G32B32_UINT;
+        out[2] = VK_FORMAT_R32G32B32_SINT;
+        return 3u;
+    case DXGI_FORMAT_R32G32_TYPELESS:
+        out[0] = VK_FORMAT_R32G32_SFLOAT;
+        out[1] = VK_FORMAT_R32G32_UINT;
+        out[2] = VK_FORMAT_R32G32_SINT;
+        return 3u;
+    case DXGI_FORMAT_R32_TYPELESS:
+        out[0] = VK_FORMAT_R32_SFLOAT;
+        out[1] = VK_FORMAT_R32_UINT;
+        out[2] = VK_FORMAT_R32_SINT;
+        return 3u;
+    case DXGI_FORMAT_R16G16_TYPELESS:
+        out[0] = VK_FORMAT_R16G16_SFLOAT;
+        out[1] = VK_FORMAT_R16G16_UNORM;
+        out[2] = VK_FORMAT_R16G16_UINT;
+        out[3] = VK_FORMAT_R16G16_SNORM;
+        out[4] = VK_FORMAT_R16G16_SINT;
+        return 5u;
+    case DXGI_FORMAT_R16_TYPELESS:
+        out[0] = VK_FORMAT_R16_SFLOAT;
+        out[1] = VK_FORMAT_R16_UNORM;
+        out[2] = VK_FORMAT_R16_UINT;
+        out[3] = VK_FORMAT_R16_SNORM;
+        out[4] = VK_FORMAT_R16_SINT;
+        return 5u;
+    case DXGI_FORMAT_R8G8_TYPELESS:
+        out[0] = VK_FORMAT_R8G8_UNORM;
+        out[1] = VK_FORMAT_R8G8_UINT;
+        out[2] = VK_FORMAT_R8G8_SNORM;
+        out[3] = VK_FORMAT_R8G8_SINT;
+        return 4u;
+    case DXGI_FORMAT_R8_TYPELESS:
+        out[0] = VK_FORMAT_R8_UNORM;
+        out[1] = VK_FORMAT_R8_UINT;
+        out[2] = VK_FORMAT_R8_SNORM;
+        out[3] = VK_FORMAT_R8_SINT;
+        return 4u;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        out[0] = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        out[1] = VK_FORMAT_A2B10G10R10_UINT_PACK32;
+        return 2u;
+    case DXGI_FORMAT_BC1_TYPELESS:
+        out[0] = VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+        out[1] = VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
+        return 2u;
+    case DXGI_FORMAT_BC2_TYPELESS:
+        out[0] = VK_FORMAT_BC2_UNORM_BLOCK;
+        out[1] = VK_FORMAT_BC2_SRGB_BLOCK;
+        return 2u;
+    case DXGI_FORMAT_BC3_TYPELESS:
+        out[0] = VK_FORMAT_BC3_UNORM_BLOCK;
+        out[1] = VK_FORMAT_BC3_SRGB_BLOCK;
+        return 2u;
+    case DXGI_FORMAT_BC4_TYPELESS:
+        out[0] = VK_FORMAT_BC4_UNORM_BLOCK;
+        out[1] = VK_FORMAT_BC4_SNORM_BLOCK;
+        return 2u;
+    case DXGI_FORMAT_BC5_TYPELESS:
+        out[0] = VK_FORMAT_BC5_UNORM_BLOCK;
+        out[1] = VK_FORMAT_BC5_SNORM_BLOCK;
+        return 2u;
+    case DXGI_FORMAT_BC6H_TYPELESS:
+        out[0] = VK_FORMAT_BC6H_UFLOAT_BLOCK;
+        out[1] = VK_FORMAT_BC6H_SFLOAT_BLOCK;
+        return 2u;
+    case DXGI_FORMAT_BC7_TYPELESS:
+        out[0] = VK_FORMAT_BC7_UNORM_BLOCK;
+        out[1] = VK_FORMAT_BC7_SRGB_BLOCK;
+        return 2u;
+    default:
+        return 0u;
+    }
+}
+
 // Format of a view. An image with a depth format can only be read with that format, whatever the D3D view is called.
 static inline EpiVkFormatInfo EpiVkViewFormat(DXGI_FORMAT view, const EpiVkFormatInfo& image)
 {

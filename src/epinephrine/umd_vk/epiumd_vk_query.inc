@@ -129,11 +129,14 @@ static void APIENTRY VkQueryGetData(D3D10DDI_HDEVICE hDev, D3D10DDI_HQUERY h, VO
     if (!q) return;
     ReapCompletedSlots(d);
     if (q->endSerial > d->completed && !d->deviceLost) {
-        if (flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH) {
+        if (!(flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH) && d->cmdRecording && q->endSerial >= d->serial) {
+            (void)SubmitAsync(d, "query");
+            ReapCompletedSlots(d);
+        }
+        if (q->endSerial > d->completed && !d->deviceLost) {
             SetError(d, DXGI_DDI_ERR_WASSTILLDRAWING);
             return;
         }
-        EnsureSerialDone(d, q->endSerial, "query");
     }
     if (!pData || dataSize == 0) return;
 

@@ -189,7 +189,7 @@ static ULONGLONG EpiPteToDesc(_Inout_ EPI_WDDM* W, const DXGK_PTE& e, ULONG Leve
     {
         EPI_COUNT(W, PtZero);
         pa = W->ZeroPagePa;
-        readOnly = TRUE;
+        readOnly = W->PrrActive ? FALSE : TRUE;
     }
     else
     {

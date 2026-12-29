@@ -297,6 +297,57 @@ static inline void EpiVkMarkUse(EpiVkUse& u, uint64_t epoch, bool write)
     else u.read = epoch;
 }
 
+// A nonzero dynamic stride must cover the last attribute in its binding.
+static inline bool EpiVkDynamicStrideFits(uint32_t stride, uint32_t offset, uint32_t bytes)
+{
+    return !stride || (offset <= stride && bytes <= stride - offset);
+}
+
+// ---- Flush synchronization planning ----
+
+enum class EpiVkFlushAction : uint8_t {
+    AsyncOnly = 0,          // SubmitAsync only, zero GPU wait
+    WaitSharedSerial = 1,   // SubmitAsync + EnsureSerialDone(waitSerial)
+    PublishAndWait = 2,     // PublishAndSubmit (dirty KMD surfaces must be written back and waited)
+};
+
+struct EpiVkFlushSurface {
+    bool shared = false;
+    bool imgDirtyToKmd = false;
+    bool hasKmdBuf = false;
+    uint64_t lastUse = 0;
+    uint64_t stampSerial = 0;
+};
+
+struct EpiVkFlushPlan {
+    EpiVkFlushAction action = EpiVkFlushAction::AsyncOnly;
+    uint64_t waitSerial = 0;
+};
+
+static inline void EpiVkPlanFlushStep(EpiVkFlushPlan& plan, const EpiVkFlushSurface& s, uint64_t completed)
+{
+    if (plan.action == EpiVkFlushAction::PublishAndWait) return;
+    if (s.imgDirtyToKmd && (s.shared || !s.hasKmdBuf)) {
+        plan.action = EpiVkFlushAction::PublishAndWait;
+        plan.waitSerial = 0;
+        return;
+    }
+    if (s.shared) {
+        const uint64_t useSer = s.lastUse > s.stampSerial ? s.lastUse : s.stampSerial;
+        if (useSer > completed && useSer > plan.waitSerial) {
+            plan.action = EpiVkFlushAction::WaitSharedSerial;
+            plan.waitSerial = useSer;
+        }
+    }
+}
+
+static inline EpiVkFlushPlan EpiVkPlanFlush(const EpiVkFlushSurface* surfaces, size_t count, uint64_t completed)
+{
+    EpiVkFlushPlan plan = {};
+    for (size_t i = 0; i < count; ++i) EpiVkPlanFlushStep(plan, surfaces[i], completed);
+    return plan;
+}
+
 // ---- GPU probe state ----
 
 // Bits 0..1: 0 not known, 1 the GPU works, 2 it does not. The other bits count the probes, so that news about an old

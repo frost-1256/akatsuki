@@ -212,6 +212,12 @@ VOID BASIC_DISPLAY_DRIVER::EpiTrace(_In_z_ _Printf_format_string_ PCWSTR Format,
     EpiSetDword(hDiag, L"DsiBoostDetail", m_Dsi.BoostDetail);
     EpiSetDword(hDiag, L"TeSyncConfig", m_Dsi.TeConfig);
     EpiSetDword(hDiag, L"TeSyncWrites", m_Dsi.TeWrites);
+    EpiSetDword(hDiag, L"DeepStandbyRegistered", m_Dsi.Pofx.RegisteredWithDxgk);
+    EpiSetDword(hDiag, L"DeepStandbyCollapses", m_Dsi.Pofx.GdscCollapseCount);
+    EpiSetDword(hDiag, L"DeepStandbyWakes", m_Dsi.Pofx.ColdWakeCount);
+    EpiSetDword(hDiag, L"DeepStandbyWakeFails", m_Dsi.Pofx.ColdWakeFailCount);
+    EpiSetDword(hDiag, L"DeepStandbyLastStep", m_Dsi.Pofx.LastColdWakeStep);
+    EpiSetDword(hDiag, L"DeepStandbyF0State", m_Dsi.Pofx.FState[EPI_POFX_COMP_G0MD]);
     EpiSetDword(hDiag, L"TraceTimeMs", (ULONG)(KeQueryInterruptTime() / 10000));
     ZwClose(hDiag);
     ZwClose(hParams);

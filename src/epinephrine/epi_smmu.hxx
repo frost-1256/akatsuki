@@ -2,6 +2,7 @@
 #pragma once
 // Include after BDD.hxx / ntddk.h. All calls: PASSIVE_LEVEL, serialized by caller.
 // Exclusive adreno SMMU ownership (DSDT v34+, qcsmmu must not own MMU1).
+#include "epi_prr_probe.hxx"
 struct EPI_SMMU;
 // SMMUv2 CB_FSR: MULTI/SS and UUT/ASF/TLBLKF/TLBMCF/EF/PF/AFF/TF.
 // FORMAT[10:9] describes the table format, not a fault (0x400 is normal here).
@@ -102,3 +103,7 @@ NTSTATUS EpiSmmuQueryBankFault(EPI_SMMU* Context, ULONG Bank, ULONG* Fsr, ULONGL
 // Read-only GR0 snapshot: sGFSR, sGFSYNR0, sGFSYNR1, sGFSYNR2 (byte offsets 0x48/0x50/0x54/0x58).
 // No acknowledgement/clear writes. Values must have room for four ULONGs; unchanged on failure.
 NTSTATUS EpiSmmuQueryGlobalFault(EPI_SMMU* Context, ULONG* Values);
+
+// Software-only query of the SMMU HW PRR (Partially Resident Region) probe result (Milestone B2b).
+NTSTATUS EpiSmmuQueryPrr(EPI_SMMU* Context, EPI_PRR_STATUS* Status);
+BOOLEAN  EpiSmmuQueryLastPrr(EPI_PRR_STATUS* Status);

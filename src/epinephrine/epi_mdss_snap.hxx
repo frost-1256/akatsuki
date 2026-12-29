@@ -27,6 +27,60 @@
 #define EPI_MDSS_ERR_SNAP_INVALID       4u
 #define EPI_MDSS_ERR_PLL_TIMEOUT        5u
 #define EPI_MDSS_ERR_LP11_TIMEOUT       6u
+#define EPI_MDSS_ERR_IDLE_TIMEOUT       7u
+#define EPI_MDSS_ERR_RCG_TIMEOUT        8u
+
+// ---- SM7325 TLMM Panel Reset GPIO Constants (qcom,yupik-pinctrl) ----
+// Parent pinctrl@f000000; live-proven SM7325 pin tile starts at 0x0F100000 (spacewar-woa/docs/specs/README.md):
+//   GPIO n CTL = 0x0F100000 + n * 0x1000 (+0x00), IN_OUT = +0x04.
+//   RM692E5 Reset GPIO = 44 (0x2C) -> 0x0F12C000.
+#define EPI_TLMM_TILE_PA_BASE           0x0F100000ULL
+#define EPI_TLMM_PIN_STRIDE             0x1000ULL
+#define EPI_TLMM_GPIO_MAX               200u
+#define EPI_TLMM_GPIO_CTL               0x00u   // [1:0]=pull, [5:2]=func_sel(0=GPIO), [8:6]=drv, [9]=OE(0x200)
+#define EPI_TLMM_GPIO_IN_OUT            0x04u   // [0]=IN, [1]=OUT(0x2)
+#define EPI_TLMM_CTL_FUNC_MASK          0x0000003Cu
+#define EPI_TLMM_CTL_OE                 0x00000200u
+#define EPI_TLMM_IO_OUT                 0x00000002u
+#define EPI_PANEL_RESET_GPIO_SPACEWAR   44u
+
+// RM692E5 hardware reset timings (dtb_rm692e5_node.txt:25 <1 10, 0 1, 1 32>; PCFG 2 ms low pulse)
+#define EPI_PANEL_T6_RESET_LOW_MS       2u
+#define EPI_PANEL_R4_HIGH1_MS           10u
+#define EPI_PANEL_R4_LOW_MS             2u
+#define EPI_PANEL_R4_HIGH2_MS           32u
+
+inline unsigned long long EpiTlmmPinPhysAddr(unsigned int Gpio)
+{
+    return (Gpio < EPI_TLMM_GPIO_MAX)
+        ? (EPI_TLMM_TILE_PA_BASE + static_cast<unsigned long long>(Gpio) * EPI_TLMM_PIN_STRIDE)
+        : 0ULL;
+}
+
+typedef void (*EpiGpioSetFn)(void* Ctx, unsigned int Gpio, unsigned int High);
+typedef void (*EpiDelayMsFn)(void* Ctx, unsigned int Ms);
+
+// Step T6: Assert panel reset GPIO LOW before GDSC collapse to prevent back-powering via LDO12_C/LDO13_C.
+inline bool EpiPanelAssertResetLow(unsigned int Gpio, EpiGpioSetFn SetFn, EpiDelayMsFn DelayMsFn, void* Ctx)
+{
+    if (Gpio >= EPI_TLMM_GPIO_MAX || SetFn == nullptr) { return false; }
+    SetFn(Ctx, Gpio, 0u);
+    if (DelayMsFn != nullptr) { DelayMsFn(Ctx, EPI_PANEL_T6_RESET_LOW_MS); }
+    return true;
+}
+
+// Step R4: RM692E5 hardware reset pulse sequence: HIGH 10 ms -> LOW 2 ms -> HIGH 32 ms.
+inline bool EpiPanelRunResetSequence(unsigned int Gpio, EpiGpioSetFn SetFn, EpiDelayMsFn DelayMsFn, void* Ctx)
+{
+    if (Gpio >= EPI_TLMM_GPIO_MAX || SetFn == nullptr) { return false; }
+    SetFn(Ctx, Gpio, 1u);
+    if (DelayMsFn != nullptr) { DelayMsFn(Ctx, EPI_PANEL_R4_HIGH1_MS); }
+    SetFn(Ctx, Gpio, 0u);
+    if (DelayMsFn != nullptr) { DelayMsFn(Ctx, EPI_PANEL_R4_LOW_MS); }
+    SetFn(Ctx, Gpio, 1u);
+    if (DelayMsFn != nullptr) { DelayMsFn(Ctx, EPI_PANEL_R4_HIGH2_MS); }
+    return true;
+}
 
 // ---- Physical Bases & Block IDs (SM7325 / spacewar) ----
 #define EPI_MDSS_PA_BASE                0x0AE00000ULL
@@ -489,6 +543,108 @@ inline unsigned int EpiMdssCaptureSnapshot(const EPI_MDSS_MMIO_OPS* Ops, EPI_MDS
     return EPI_MDSS_OK;
 }
 
+// Alias matching tier8 spec naming.
+inline unsigned int EpiMdssSnapshotCapture(const EPI_MDSS_MMIO_OPS* Ops, EPI_MDSS_SNAPSHOT* OutSnap)
+{
+    return EpiMdssCaptureSnapshot(Ops, OutSnap);
+}
+
+// ---- T4 + T5: Quiesce MDP/INTF1 & DSI0, then Disable DSI0 Controller & PHY/PLL ----
+// Fail-closed: if INTF1/DSI0 does not become idle within IdleTimeoutUs, returns EPI_MDSS_ERR_IDLE_TIMEOUT
+// without shutting down PHY/PLL while an HS transfer may still be active.
+inline unsigned int EpiMdssTeardownDsiAndPhy(const EPI_MDSS_MMIO_OPS* Ops, unsigned int Lines,
+                                             unsigned int IdleTimeoutUs)
+{
+    if (Ops == nullptr || Ops->Read32 == nullptr || Ops->Write32 == nullptr)
+    {
+        return EPI_MDSS_ERR_INVALID_ARG;
+    }
+
+    // T4: Disconnect external TE and stop autorefresh so no new command-mode frame begins.
+    const unsigned int teCfg = Ops->Read32(Ops->Ctx, EPI_MDSS_BLK_INTF1, INTF_TE_CONFIG);
+    Ops->Write32(Ops->Ctx, EPI_MDSS_BLK_INTF1, INTF_TE_CONFIG, teCfg & ~INTF_TE_EXTERNAL);
+    const unsigned int autoRef = Ops->Read32(Ops->Ctx, EPI_MDSS_BLK_INTF1, INTF_AUTOREFRESH);
+    Ops->Write32(Ops->Ctx, EPI_MDSS_BLK_INTF1, INTF_AUTOREFRESH, autoRef & ~INTF_AUTOREFRESH_ON);
+    EpiSnapDelay(Ops, 2000u);
+
+    // Wait for 5 consecutive idle samples (0.5 ms stable idle, matching EpiDsiStopFrames).
+    unsigned int idleStreak = 0u;
+    for (unsigned int us = 0u; us < IdleTimeoutUs && idleStreak < 5u; us += 100u)
+    {
+        const unsigned int wrLine = Ops->Read32(Ops->Ctx, EPI_MDSS_BLK_INTF1, INTF_WR_LINE) & 0xFFFFu;
+        const unsigned int status0 = Ops->Read32(Ops->Ctx, EPI_MDSS_BLK_DSI0_CTRL, DSI_STATUS0);
+        const unsigned int laneSt = Ops->Read32(Ops->Ctx, EPI_MDSS_BLK_DSI0_CTRL, DSI_LANE_STATUS);
+        const bool lineIdle = (Lines == 0u) || (wrLine == 0u) || (wrLine >= Lines);
+        const bool dsiIdle = ((status0 & DSI_STATUS0_ANY_BUSY) == 0u) &&
+                             ((laneSt & DSI_LANES_STOPPED) == DSI_LANES_STOPPED);
+        idleStreak = (lineIdle && dsiIdle) ? (idleStreak + 1u) : 0u;
+        EpiSnapDelay(Ops, 100u);
+    }
+    if (idleStreak < 5u) { return EPI_MDSS_ERR_IDLE_TIMEOUT; }
+
+    // T5: Disable DSI0 controller modes, gate PHY clocks, stop PLL, disable RBUF, power down PHY analog.
+    const unsigned int dsiCtrl = Ops->Read32(Ops->Ctx, EPI_MDSS_BLK_DSI0_CTRL, DSI_CTRL);
+    Ops->Write32(Ops->Ctx, EPI_MDSS_BLK_DSI0_CTRL, DSI_CTRL, dsiCtrl & ~DSI_CTRL_MODES);
+    const unsigned int clkCfg1 = Ops->Read32(Ops->Ctx, EPI_MDSS_BLK_DSI0_PHY, DSI_PHY_CLK_CFG1);
+    Ops->Write32(Ops->Ctx, EPI_MDSS_BLK_DSI0_PHY, DSI_PHY_CLK_CFG1, clkCfg1 & ~DSI_PHY_CLKS_ON);
+    EpiSnapDelay(Ops, 10u);
+    Ops->Write32(Ops->Ctx, EPI_MDSS_BLK_DSI0_PHY, DSI_PHY_PLL_CNTRL, 0u);
+    Ops->Write32(Ops->Ctx, EPI_MDSS_BLK_DSI0_PHY, DSI_PHY_RBUF_CTRL, 0u);
+    Ops->Write32(Ops->Ctx, EPI_MDSS_BLK_DSI0_PHY, DSI_PHY_CTRL0, 0u);
+    EpiSnapDelay(Ops, 10u);
+    return EPI_MDSS_OK;
+}
+
+// ---- R2b: Verify / Restore DISP_CC BYTE0 / PCLK0 / ESC0 RCG Muxes After PLL Lock ----
+// Performs ZERO writes to DISP_CC if PEP0 F0 exit already preserved the golden RCG mux values.
+inline unsigned int EpiMdssRestoreDispCcMuxes(const EPI_MDSS_MMIO_OPS* Ops, const EPI_MDSS_SNAPSHOT* Snap,
+                                              unsigned int UpdateTimeoutUs)
+{
+    if (Ops == nullptr || Ops->Read32 == nullptr || Ops->Write32 == nullptr || Snap == nullptr)
+    {
+        return EPI_MDSS_ERR_INVALID_ARG;
+    }
+    if (Snap->Valid == 0u || Snap->Version != EPI_MDSS_SNAPSHOT_VERSION) { return EPI_MDSS_ERR_SNAP_INVALID; }
+
+    auto updateRcg = [&](unsigned int cmdOff, unsigned int cfgOff, bool hasMnd) -> unsigned int {
+        const unsigned int wantCfg = EpiSnapFindValue(g_EpiSnapDispCcOffs, Snap->DispCc, EPI_SNAP_DISPCC_COUNT, cfgOff, 0u);
+        if (wantCfg == 0u) { return EPI_MDSS_OK; }
+        bool dirty = (Ops->Read32(Ops->Ctx, EPI_MDSS_BLK_DISP_CC, cfgOff) != wantCfg);
+        if (hasMnd)
+        {
+            const unsigned int wantM = EpiSnapFindValue(g_EpiSnapDispCcOffs, Snap->DispCc, EPI_SNAP_DISPCC_COUNT, EPI_DISPCC_PCLK0_M, 0u);
+            const unsigned int wantN = EpiSnapFindValue(g_EpiSnapDispCcOffs, Snap->DispCc, EPI_SNAP_DISPCC_COUNT, EPI_DISPCC_PCLK0_N, 0u);
+            const unsigned int wantD = EpiSnapFindValue(g_EpiSnapDispCcOffs, Snap->DispCc, EPI_SNAP_DISPCC_COUNT, EPI_DISPCC_PCLK0_D, 0u);
+            if (Ops->Read32(Ops->Ctx, EPI_MDSS_BLK_DISP_CC, EPI_DISPCC_PCLK0_M) != wantM ||
+                Ops->Read32(Ops->Ctx, EPI_MDSS_BLK_DISP_CC, EPI_DISPCC_PCLK0_N) != wantN ||
+                Ops->Read32(Ops->Ctx, EPI_MDSS_BLK_DISP_CC, EPI_DISPCC_PCLK0_D) != wantD)
+            {
+                Ops->Write32(Ops->Ctx, EPI_MDSS_BLK_DISP_CC, EPI_DISPCC_PCLK0_M, wantM);
+                Ops->Write32(Ops->Ctx, EPI_MDSS_BLK_DISP_CC, EPI_DISPCC_PCLK0_N, wantN);
+                Ops->Write32(Ops->Ctx, EPI_MDSS_BLK_DISP_CC, EPI_DISPCC_PCLK0_D, wantD);
+                dirty = true;
+            }
+        }
+        if (!dirty) { return EPI_MDSS_OK; }
+        Ops->Write32(Ops->Ctx, EPI_MDSS_BLK_DISP_CC, cfgOff, wantCfg);
+        const unsigned int cmd = Ops->Read32(Ops->Ctx, EPI_MDSS_BLK_DISP_CC, cmdOff);
+        Ops->Write32(Ops->Ctx, EPI_MDSS_BLK_DISP_CC, cmdOff, cmd | 1u);
+        for (unsigned int us = 0u; ; us += 10u)
+        {
+            if ((Ops->Read32(Ops->Ctx, EPI_MDSS_BLK_DISP_CC, cmdOff) & 1u) == 0u) { return EPI_MDSS_OK; }
+            if (us >= UpdateTimeoutUs) { return EPI_MDSS_ERR_RCG_TIMEOUT; }
+            EpiSnapDelay(Ops, 10u);
+        }
+    };
+
+    unsigned int rc = updateRcg(EPI_DISPCC_BYTE0_CMD, EPI_DISPCC_BYTE0_CFG, false);
+    if (rc != EPI_MDSS_OK) { return rc; }
+    rc = updateRcg(EPI_DISPCC_PCLK0_CMD, EPI_DISPCC_PCLK0_CFG, true);
+    if (rc != EPI_MDSS_OK) { return rc; }
+    rc = updateRcg(EPI_DISPCC_ESC0_CMD, EPI_DISPCC_ESC0_CFG, false);
+    return rc;
+}
+
 // ---- R2: Restore DSI0 PHY v4.1 + 5 nm PLL and Wait for PLL Lock ----
 inline unsigned int EpiMdssRestorePhyPll(const EPI_MDSS_MMIO_OPS* Ops, const EPI_MDSS_SNAPSHOT* Snap,
                                          unsigned int PllTimeoutUs)
@@ -718,11 +874,20 @@ inline unsigned int EpiMdssRestoreMdpPipeline(const EPI_MDSS_MMIO_OPS* Ops, cons
 #define EPI_ATOMIC_INC(ptr)           _InterlockedIncrement((ptr))
 #define EPI_ATOMIC_DEC(ptr)           _InterlockedDecrement((ptr))
 #define EPI_ATOMIC_LOAD_ACQ(ptr)      _InterlockedCompareExchange((ptr), 0L, 0L)
+#define EPI_GUARD_INLINE              __forceinline
 #else
 #define EPI_ATOMIC_XCHG(ptr, val)     __atomic_exchange_n((ptr), (val), __ATOMIC_SEQ_CST)
 #define EPI_ATOMIC_INC(ptr)           __atomic_add_fetch((ptr), 1L, __ATOMIC_SEQ_CST)
 #define EPI_ATOMIC_DEC(ptr)           __atomic_sub_fetch((ptr), 1L, __ATOMIC_SEQ_CST)
 #define EPI_ATOMIC_LOAD_ACQ(ptr)      __atomic_load_n((ptr), __ATOMIC_SEQ_CST)
+#define EPI_GUARD_INLINE              inline
+#endif
+
+// Resident non-paged code placement for DIRQL/DISPATCH_LEVEL callers (InterruptRoutine, EpiVsyncIsr,
+// EpiVsyncTimer, GetScanLine) even when included in a TU with #pragma code_seg("PAGE").
+#ifdef _KERNEL_MODE
+#pragma code_seg(push)
+#pragma code_seg()
 #endif
 
 struct EPI_MDSS_POWER_GUARD
@@ -733,7 +898,7 @@ struct EPI_MDSS_POWER_GUARD
     volatile long CollapseCount;   // diagnostic: completed power-collapse transitions
     volatile long RestoreCount;    // diagnostic: completed power-restore transitions
 
-    void Init(bool InitiallyPowered = true)
+    EPI_GUARD_INLINE void Init(bool InitiallyPowered = true)
     {
         EPI_ATOMIC_XCHG(&MdssPowered, InitiallyPowered ? 1L : 0L);
         EPI_ATOMIC_XCHG(&ActiveReaders, 0L);
@@ -743,7 +908,7 @@ struct EPI_MDSS_POWER_GUARD
     }
 
     // Returns true iff MDSS is powered and caller now holds a reader lease (MUST call LeaveMmio()).
-    bool TryEnterMmio()
+    EPI_GUARD_INLINE bool TryEnterMmio()
     {
         if (EPI_ATOMIC_LOAD_ACQ(&MdssPowered) == 0L)
         {
@@ -760,14 +925,15 @@ struct EPI_MDSS_POWER_GUARD
         return true;
     }
 
-    void LeaveMmio()
+    EPI_GUARD_INLINE void LeaveMmio()
     {
         EPI_ATOMIC_DEC(&ActiveReaders);
     }
 
     // Blocks new MMIO entries immediately and waits up to TimeoutUs for all in-flight readers to drain.
     // Returns true iff ActiveReaders reached 0 (safe to collapse GDSC).
-    bool BeginPowerCollapse(EpiDelayUsFn DelayUs = nullptr, void* DelayCtx = nullptr, unsigned int TimeoutUs = 50000u)
+    EPI_GUARD_INLINE bool BeginPowerCollapse(EpiDelayUsFn DelayUs = nullptr, void* DelayCtx = nullptr,
+                                             unsigned int TimeoutUs = 50000u)
     {
         EPI_ATOMIC_XCHG(&MdssPowered, 0L);
         for (unsigned int us = 0; ; us += 10u)
@@ -783,19 +949,68 @@ struct EPI_MDSS_POWER_GUARD
     }
 
     // Re-enables MMIO entries after GDSC is verified ON and pipeline restore is complete.
-    void EndPowerRestore()
+    EPI_GUARD_INLINE void EndPowerRestore()
     {
         EPI_ATOMIC_XCHG(&MdssPowered, 1L);
         EPI_ATOMIC_INC(&RestoreCount);
     }
 
-    bool IsPowered()
+    EPI_GUARD_INLINE bool IsPowered() const
     {
-        return EPI_ATOMIC_LOAD_ACQ(&MdssPowered) != 0L;
+        return EPI_ATOMIC_LOAD_ACQ(const_cast<volatile long*>(&MdssPowered)) != 0L;
     }
 
-    long GetActiveReaders()
+    EPI_GUARD_INLINE long GetActiveReaders() const
     {
-        return EPI_ATOMIC_LOAD_ACQ(&ActiveReaders);
+        return EPI_ATOMIC_LOAD_ACQ(const_cast<volatile long*>(&ActiveReaders));
     }
 };
+
+// Free C++ wrappers & RAII lease helper (callable at any IRQL up to DIRQL).
+EPI_GUARD_INLINE bool EpiMdssGuardIsPowered(const EPI_MDSS_POWER_GUARD* Guard)
+{
+    return (Guard != nullptr) && Guard->IsPowered();
+}
+
+EPI_GUARD_INLINE bool EpiMdssGuardTryEnter(EPI_MDSS_POWER_GUARD* Guard)
+{
+    return (Guard != nullptr) && Guard->TryEnterMmio();
+}
+
+EPI_GUARD_INLINE void EpiMdssGuardLeave(EPI_MDSS_POWER_GUARD* Guard)
+{
+    if (Guard != nullptr) { Guard->LeaveMmio(); }
+}
+
+EPI_GUARD_INLINE bool EpiMdssGuardBeginCollapse(EPI_MDSS_POWER_GUARD* Guard, EpiDelayUsFn DelayUs = nullptr,
+                                                void* DelayCtx = nullptr, unsigned int TimeoutUs = 50000u)
+{
+    return (Guard != nullptr) && Guard->BeginPowerCollapse(DelayUs, DelayCtx, TimeoutUs);
+}
+
+EPI_GUARD_INLINE void EpiMdssGuardEndRestore(EPI_MDSS_POWER_GUARD* Guard)
+{
+    if (Guard != nullptr) { Guard->EndPowerRestore(); }
+}
+
+struct EPI_MDSS_MMIO_LEASE
+{
+    EPI_MDSS_POWER_GUARD* Guard;
+    bool                  Held;
+
+    EPI_GUARD_INLINE explicit EPI_MDSS_MMIO_LEASE(EPI_MDSS_POWER_GUARD* G)
+        : Guard(G), Held(EpiMdssGuardTryEnter(G)) {}
+    EPI_GUARD_INLINE ~EPI_MDSS_MMIO_LEASE()
+    {
+        if (Held) { EpiMdssGuardLeave(Guard); }
+    }
+    EPI_GUARD_INLINE bool Acquired() const { return Held; }
+    EPI_GUARD_INLINE explicit operator bool() const { return Held; }
+
+    EPI_MDSS_MMIO_LEASE(const EPI_MDSS_MMIO_LEASE&) = delete;
+    EPI_MDSS_MMIO_LEASE& operator=(const EPI_MDSS_MMIO_LEASE&) = delete;
+};
+
+#ifdef _KERNEL_MODE
+#pragma code_seg(pop)
+#endif

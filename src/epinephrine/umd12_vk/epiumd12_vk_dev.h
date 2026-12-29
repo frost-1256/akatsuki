@@ -30,6 +30,7 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
 #include "epiumd12_vk_util.h"
 #include "epiumd12_vk_rs.h"
 #include "epiumd12_vk_dxil.h"
+#include "epiumd12_vk_cache.h"
 
 #include <atomic>
 #include <vector>
@@ -44,6 +45,7 @@ void EpiVk12LogVerbose(const char* fmt, ...);
 
 static constexpr ULONG EPI_VK12_INFO_MAGIC    = 0x4D555045u; // 'EPUM'
 static constexpr ULONG EPI_VK12_ALLOC_MAGIC   = 0x43415045u; // 'EPAC'
+static constexpr ULONG EPI_VK12_WARP_MAGIC    = 0x52575045u; // 'EPWR'
 
 static constexpr ULONG EPI_VK12_ALLOC_PRIMARY = 0x01u;
 static constexpr ULONG EPI_VK12_ALLOC_SHADOW  = 0x02u;
@@ -71,6 +73,25 @@ struct EPI_VK12_ALLOC_DESC {
     ULONG SizeBytes;
 };
 static_assert(sizeof(EPI_VK12_ALLOC_DESC) == 40, "EPI_VK12_ALLOC_DESC size");
+
+// Matches EPI_VK_WARP_BLOB / EPI_VK_WARP_RES_DESC in epiumd_vk_fmt.h so DWM (epiumd_vk / WARP)
+// opens D3D12 shared swapchain surfaces with exact DXGI_FORMAT, dimensions, and pitch.
+struct EPI_VK12_WARP_BLOB {
+    UINT Dim;
+    UINT Width, Height, Depth;
+    UINT Format;
+    UINT Pitch;
+    UINT Bytes;
+    UINT ArraySize, MipLevels, Usage, BindFlags, Samples;
+    UINT Rest[12];
+};
+static_assert(sizeof(EPI_VK12_WARP_BLOB) == 96, "EPI_VK12_WARP_BLOB size");
+
+struct EPI_VK12_WARP_RES_DESC {
+    ULONG Magic;
+    ULONG Bytes;
+    EPI_VK12_WARP_BLOB Blob;
+};
 
 // Zero-copy Turnip GpuMmu VA import extension (tu_knl.h).
 #define VK_STRUCTURE_TYPE_IMPORT_EPINEPHRINE_GPUVA_INFO_EPI ((VkStructureType)1000999001)
@@ -106,6 +127,7 @@ struct VkImportEpinephrineGpuVaInfoEPI {
     X(CreateDescriptorPool) X(DestroyDescriptorPool) X(ResetDescriptorPool) \
     X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
     X(CreateGraphicsPipelines) X(CreateComputePipelines) X(DestroyPipeline) \
+    X(CreateQueryPool) X(DestroyQueryPool) X(ResetQueryPool) \
     X(CmdPipelineBarrier2) X(CmdClearColorImage) X(CmdClearDepthStencilImage) X(CmdClearAttachments) \
     X(CmdBeginRendering) X(CmdEndRendering) \
     X(CmdCopyBuffer) X(CmdFillBuffer) X(CmdUpdateBuffer) X(CmdCopyImage) X(CmdCopyBufferToImage) X(CmdCopyImageToBuffer) \
@@ -114,7 +136,9 @@ struct VkImportEpinephrineGpuVaInfoEPI {
     X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) \
     X(CmdBindVertexBuffers2) X(CmdBindIndexBuffer) \
     X(CmdSetPrimitiveTopology) X(CmdSetPrimitiveRestartEnable) \
-    X(CmdDraw) X(CmdDrawIndexed) X(CmdDispatch)
+    X(CmdDraw) X(CmdDrawIndexed) X(CmdDispatch) \
+    X(CmdDrawIndirect) X(CmdDrawIndexedIndirect) X(CmdDispatchIndirect) \
+    X(CmdResetQueryPool) X(CmdBeginQuery) X(CmdEndQuery) X(CmdWriteTimestamp2) X(CmdCopyQueryPoolResults)
 
 struct EpiVk12Funcs {
     HMODULE hMod = nullptr;
@@ -124,6 +148,9 @@ struct EpiVk12Funcs {
     EPI_VK12_INSTANCE_FUNCS(X)
     EPI_VK12_DEVICE_FUNCS(X)
 #undef X
+    // Optional Vulkan 1.2 draw-indirect-count entry points
+    PFN_vkCmdDrawIndirectCount CmdDrawIndirectCount = nullptr;
+    PFN_vkCmdDrawIndexedIndirectCount CmdDrawIndexedIndirectCount = nullptr;
 };
 
 // ---- Adapter ----
@@ -186,13 +213,17 @@ struct EpiVk12Resource {
     D3DKMT_HANDLE hAlloc = 0;
     D3DKMT_HANDLE hKMResource = 0;
     D3DGPU_VIRTUAL_ADDRESS kmdGpuVa = 0;
-    ULONG kmdBytes = 0;
+    ULONG kmdBytes = 0;      // pixel bytes (page-aligned)
+    ULONG kmdAllocBytes = 0; // total KMD allocation bytes (includes trailer page if present)
     ULONG kmdPitch = 0;
     uint8_t* kmdMap = nullptr;
     EPI_SURFACE_TRAILER* trailer = nullptr;
     VkBuffer kmdBuf = VK_NULL_HANDLE;
     VkDeviceMemory kmdMem = VK_NULL_HANDLE;
     bool kmdOpened = false;
+    bool kmdCached = false;
+    bool isPrimary = false;
+    bool isShared = false;
     bool imgDirtyToKmd = false;
 };
 
@@ -386,6 +417,13 @@ struct EpiVk12CommandList {
     EpiVk12RootArgState gfxRoot;
     EpiVk12RootArgState cmpRoot;
 
+    // Active occlusion query state (deferred across lazy vkCmdBeginRendering)
+    struct EpiVk12QueryHeap* activeOccHeap = nullptr;
+    uint32_t activeOccIndex = 0;
+    bool activeOccBinary = false;
+    bool activeOccStartedInVk = false;
+    bool activeOccCompletedAny = false;
+
     std::vector<EpiVk12Resource*> kmdDirtyOnSubmit;
 };
 
@@ -403,7 +441,25 @@ struct EpiVk12CommandQueue {
     SRWLOCK submitLock = SRWLOCK_INIT;
 };
 
-// ---- Remaining Stub Objects (QueryHeap, CommandSignature, PipelineLibrary) ----
+// ---- Query Heaps & Command Signatures ----
+
+struct EpiVk12QueryHeap {
+    ULONG magic = 0x51483231u; // '12HQ'
+    D3D12DDI_QUERY_HEAP_TYPE type = D3D12DDI_QUERY_HEAP_TYPE_TIMESTAMP;
+    VkQueryType vkType = VK_QUERY_TYPE_TIMESTAMP;
+    uint32_t count = 0;
+    VkQueryPool pool = VK_NULL_HANDLE;
+};
+
+struct EpiVk12CommandSignature {
+    ULONG magic = 0x43533231u; // '12SC'
+    uint32_t byteStride = 0;
+    EpiVk12CmdSigLayout layout;
+    EpiVk12RootSignature* rootSig = nullptr;
+    std::vector<D3D12DDI_INDIRECT_ARGUMENT_DESC> args;
+};
+
+// ---- Remaining Stub Objects (PipelineLibrary) ----
 
 struct EpiVk12StubObject {
     ULONG magic = 0x53323145u; // 'E12S'
@@ -437,12 +493,21 @@ struct EpiVk12Device {
     bool hasTimeline = false;
     bool hasSync2 = false;
     bool hasDynRender = false;
+    bool hasHostQueryReset = false;
+    bool hasDrawIndirectCount = false;
+    bool hasMultiDrawIndirect = false;
+    bool hasDrawIndirectFirstInstance = false;
+    bool hasOcclusionQueryPrecise = false;
+    bool hasPipelineStatisticsQuery = false;
     bool hasDescriptorPartiallyBound = false;
     bool hasScalarBlockLayout = false;
     bool hasDemoteToHelper = false;
     bool hasStorageImageReadWithoutFormat = false;
     bool deviceLost = false;
     bool ready = false;
+
+    // Persistent on-disk VkPipelineCache (AppContainer/LPAC-safe)
+    EpiVk12CacheStore pipeCache;
 
     // Fallback dummy resources for null descriptors when partially-bound is unavailable
     VkBuffer dummyBuf = VK_NULL_HANDLE;
@@ -469,6 +534,8 @@ struct EpiVk12Device {
     volatile LONG cntPresents = 0;
     volatile LONG cntDraws = 0;
     volatile LONG cntDispatches = 0;
+    volatile LONG cntIndirect = 0;
+    volatile LONG cntQueries = 0;
     volatile LONG cntPsos = 0;
     volatile LONG cntRootSigs = 0;
 };

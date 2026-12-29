@@ -718,15 +718,210 @@ static int run_test_window(IDXGIFactory4 *factory, ID3D12Device *dev,
     return rc;
 }
 
+static int run_test_indirect_and_queries(ID3D12Device *dev, ID3D12CommandQueue *queue,
+                                         ID3D12CommandAllocator *alloc,
+                                         ID3D12GraphicsCommandList *cmd,
+                                         ID3D12Fence *fence, HANDLE fenceEvent,
+                                         UINT64 &fenceValue, bool doIndirect, bool doQueries) {
+    int rc = 1;
+    ID3D12RootSignature *rs = nullptr;
+    ID3DBlob *rsBlob = nullptr, *errBlob = nullptr;
+    ID3D12PipelineState *pso = nullptr;
+    ID3D12DescriptorHeap *rtvHeap = nullptr;
+    ID3D12Resource *rt = nullptr, *rb = nullptr, *argBuf = nullptr, *qBuf = nullptr;
+    ID3D12CommandSignature *drawSig = nullptr;
+    ID3D12QueryHeap *tsHeap = nullptr, *occHeap = nullptr;
+
+    do {
+        printf("\n[Test 5: M5.4 indirect=%d queries=%d]\n", (int)doIndirect, (int)doQueries);
+        const UINT W = 128, H = 128, pitch = 512;
+
+        D3D12_ROOT_SIGNATURE_DESC rsDesc = {};
+        rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        HRESULT hr = D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &errBlob);
+        if (FAILED(hr)) { fail_hr("SerializeRS(m54)", hr); break; }
+        hr = dev->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&rs));
+        if (FAILED(hr)) { fail_hr("CreateRS(m54)", hr); break; }
+
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
+        pd.pRootSignature = rs;
+        pd.VS = { g_TriVs, sizeof(g_TriVs) };
+        pd.PS = { g_TriPs, sizeof(g_TriPs) };
+        pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        pd.SampleMask = UINT_MAX;
+        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pd.NumRenderTargets = 1;
+        pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        pd.SampleDesc.Count = 1;
+        hr = dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso));
+        if (FAILED(hr)) { fail_hr("CreatePSO(m54)", hr); break; }
+
+        D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        hd.NumDescriptors = 1;
+        hr = dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap));
+        if (FAILED(hr)) { fail_hr("CreateRTVHeap(m54)", hr); break; }
+
+        D3D12_HEAP_PROPERTIES defHp = make_heap_props(D3D12_HEAP_TYPE_DEFAULT);
+        D3D12_HEAP_PROPERTIES upHp = make_heap_props(D3D12_HEAP_TYPE_UPLOAD);
+        D3D12_HEAP_PROPERTIES rbHp = make_heap_props(D3D12_HEAP_TYPE_READBACK);
+
+        D3D12_RESOURCE_DESC rtd = {};
+        rtd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rtd.Width = W; rtd.Height = H; rtd.DepthOrArraySize = 1; rtd.MipLevels = 1;
+        rtd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        rtd.SampleDesc.Count = 1;
+        rtd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        hr = dev->CreateCommittedResource(&defHp, D3D12_HEAP_FLAG_NONE, &rtd,
+                                          D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rt));
+        if (FAILED(hr)) { fail_hr("CreateRT(m54)", hr); break; }
+        dev->CreateRenderTargetView(rt, nullptr, rtvHeap->GetCPUDescriptorHandleForHeapStart());
+
+        D3D12_RESOURCE_DESC rbd = make_buffer_desc((UINT64)pitch * H);
+        hr = dev->CreateCommittedResource(&rbHp, D3D12_HEAP_FLAG_NONE, &rbd,
+                                          D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb));
+        if (FAILED(hr)) { fail_hr("CreateRB(m54)", hr); break; }
+
+        if (doIndirect) {
+            D3D12_INDIRECT_ARGUMENT_DESC arg = {};
+            arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+            D3D12_COMMAND_SIGNATURE_DESC csd = {};
+            csd.ByteStride = sizeof(D3D12_DRAW_ARGUMENTS);
+            csd.NumArgumentDescs = 1;
+            csd.pArgumentDescs = &arg;
+            hr = dev->CreateCommandSignature(&csd, nullptr, IID_PPV_ARGS(&drawSig));
+            if (FAILED(hr)) { fail_hr("CreateCommandSignature(draw)", hr); break; }
+
+            D3D12_RESOURCE_DESC ad = make_buffer_desc(64);
+            hr = dev->CreateCommittedResource(&upHp, D3D12_HEAP_FLAG_NONE, &ad,
+                                              D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&argBuf));
+            if (FAILED(hr)) { fail_hr("CreateArgBuf(m54)", hr); break; }
+            void *pMap = nullptr;
+            D3D12_RANGE none = { 0, 0 };
+            hr = argBuf->Map(0, &none, &pMap);
+            if (FAILED(hr)) { fail_hr("Map(argBuf)", hr); break; }
+            D3D12_DRAW_ARGUMENTS da = { 3, 1, 0, 0 };
+            memcpy(pMap, &da, sizeof(da));
+            argBuf->Unmap(0, nullptr);
+        }
+
+        if (doQueries) {
+            D3D12_QUERY_HEAP_DESC qd = {};
+            qd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qd.Count = 2;
+            hr = dev->CreateQueryHeap(&qd, IID_PPV_ARGS(&tsHeap));
+            if (FAILED(hr)) { fail_hr("CreateQueryHeap(TIMESTAMP)", hr); break; }
+            qd.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION; qd.Count = 1;
+            hr = dev->CreateQueryHeap(&qd, IID_PPV_ARGS(&occHeap));
+            if (FAILED(hr)) { fail_hr("CreateQueryHeap(OCCLUSION)", hr); break; }
+            D3D12_RESOURCE_DESC qbd = make_buffer_desc(64);
+            hr = dev->CreateCommittedResource(&rbHp, D3D12_HEAP_FLAG_NONE, &qbd,
+                                              D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&qBuf));
+            if (FAILED(hr)) { fail_hr("CreateQueryRB", hr); break; }
+        }
+
+        hr = alloc->Reset();
+        if (FAILED(hr)) { fail_hr("Reset(alloc,m54)", hr); break; }
+        hr = cmd->Reset(alloc, pso);
+        if (FAILED(hr)) { fail_hr("Reset(cmd,m54)", hr); break; }
+
+        if (doQueries) cmd->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+        const float bg[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        cmd->ClearRenderTargetView(rtv, bg, 0, nullptr);
+        cmd->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        D3D12_VIEWPORT vp = { 0.0f, 0.0f, (float)W, (float)H, 0.0f, 1.0f };
+        D3D12_RECT sc = { 0, 0, (LONG)W, (LONG)H };
+        cmd->RSSetViewports(1, &vp);
+        cmd->RSSetScissorRects(1, &sc);
+        cmd->SetGraphicsRootSignature(rs);
+        cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+        if (doQueries) cmd->BeginQuery(occHeap, D3D12_QUERY_TYPE_OCCLUSION, 0);
+        if (doIndirect) cmd->ExecuteIndirect(drawSig, 1, argBuf, 0, nullptr, 0);
+        else cmd->DrawInstanced(3, 1, 0, 0);
+        if (doQueries) {
+            cmd->EndQuery(occHeap, D3D12_QUERY_TYPE_OCCLUSION, 0);
+            cmd->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            cmd->ResolveQueryData(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, qBuf, 0);
+            cmd->ResolveQueryData(occHeap, D3D12_QUERY_TYPE_OCCLUSION, 0, 1, qBuf, 16);
+        }
+
+        D3D12_RESOURCE_BARRIER toCopy = make_transition(rt, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                        D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmd->ResourceBarrier(1, &toCopy);
+        D3D12_TEXTURE_COPY_LOCATION srcLoc = {}, dstLoc = {};
+        srcLoc.pResource = rt; srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dstLoc.pResource = rb; dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dstLoc.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, W, H, 1, pitch };
+        cmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+
+        hr = cmd->Close();
+        if (FAILED(hr)) { fail_hr("Close(cmd,m54)", hr); break; }
+        ID3D12CommandList *lists[] = { cmd };
+        queue->ExecuteCommandLists(1, lists);
+        hr = wait_for_gpu(queue, fence, fenceEvent, fenceValue);
+        if (FAILED(hr)) { fail_hr("wait_for_gpu(m54)", hr); break; }
+
+        void *px = nullptr;
+        D3D12_RANGE rdRange = { 0, (SIZE_T)pitch * H };
+        hr = rb->Map(0, &rdRange, &px);
+        if (FAILED(hr)) { fail_hr("Map(rb,m54)", hr); break; }
+        const uint8_t *center = (const uint8_t *)px + (H / 2) * pitch + (W / 2) * 4;
+        const bool centerLit = (center[0] > 40 || center[1] > 40 || center[2] > 40);
+        printf("  M5.4 center pixel=(%u,%u,%u,%u) lit=%d\n", center[0], center[1], center[2], center[3], (int)centerLit);
+        D3D12_RANGE zeroWr = { 0, 0 };
+        rb->Unmap(0, &zeroWr);
+        if (!centerLit) { printf("FAIL: M5.4 indirect draw produced black center\n"); break; }
+
+        if (doQueries) {
+            void *qp = nullptr;
+            D3D12_RANGE qRange = { 0, 24 };
+            hr = qBuf->Map(0, &qRange, &qp);
+            if (FAILED(hr)) { fail_hr("Map(qBuf)", hr); break; }
+            const UINT64 *qv = (const UINT64 *)qp;
+            printf("  M5.4 queries: ts0=%llu ts1=%llu dt=%llu occ=%llu\n",
+                   (unsigned long long)qv[0], (unsigned long long)qv[1],
+                   (unsigned long long)(qv[1] >= qv[0] ? qv[1] - qv[0] : 0ULL),
+                   (unsigned long long)qv[2]);
+            const bool qOk = (qv[1] >= qv[0]) && (qv[2] > 0ULL);
+            qBuf->Unmap(0, &zeroWr);
+            if (!qOk) { printf("FAIL: M5.4 query values invalid\n"); break; }
+        }
+        printf("PASS: m54_indirect_queries\n");
+        rc = 0;
+    } while (false);
+
+    safe_release(qBuf);
+    safe_release(occHeap);
+    safe_release(tsHeap);
+    safe_release(argBuf);
+    safe_release(drawSig);
+    safe_release(rb);
+    safe_release(rt);
+    safe_release(rtvHeap);
+    safe_release(pso);
+    safe_release(rs);
+    safe_release(rsBlob);
+    safe_release(errBlob);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
 
     bool runWindow = false;
+    bool runIndirect = false;
+    bool runQueries = false;
     int frames = 60;
     int winSize = 640;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--window") == 0) runWindow = true;
+        else if (strcmp(argv[i], "--indirect") == 0) runIndirect = true;
+        else if (strcmp(argv[i], "--queries") == 0) runQueries = true;
+        else if (strcmp(argv[i], "--all") == 0) { runIndirect = true; runQueries = true; }
         else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) frames = atoi(argv[++i]);
         else if (strcmp(argv[i], "--size") == 0 && i + 1 < argc) winSize = atoi(argv[++i]);
     }
@@ -857,6 +1052,12 @@ int main(int argc, char **argv) {
 
         if (run_test_compute_cs6(dev, queue, alloc, cmd, fence, fenceEvent, fenceValue) != 0)
             break;
+
+        if (runIndirect || runQueries) {
+            if (run_test_indirect_and_queries(dev, queue, alloc, cmd, fence, fenceEvent, fenceValue,
+                                              runIndirect, runQueries) != 0)
+                break;
+        }
 
         if (runWindow) {
             if (run_test_window(factory, dev, queue, alloc, cmd, fence, fenceEvent, fenceValue,

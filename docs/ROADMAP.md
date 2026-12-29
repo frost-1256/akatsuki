@@ -1,6 +1,6 @@
 # Akatsuki / Epinephrine ロードマップ & マイルストーン正本
 
-最終更新：2026-12-29（基準：`v20.0.2.198` — A1 OS 全体 Vulkan 1.3 ICD/WSI・A2 `vkd3d-proton v3.2` D3D12・B1 D3D11 FL 11_1 44/44 FULL PASS・B2a Turnip Sparse VMA + KMD Sparse GpuMmu・M5.0〜M5.3 ネイティブ Windows 11 標準 `d3d12.dll` (`epiumd12_vk.dll` + `dxil-spirv`)・M6-1/6-2 マルチ SoC/パネルプロファイル化＆動的 `EPI_ESCAPE_QUERY_GPU_INFO` ハンドシェイクをすべて実機 Adreno 642L で検証済み）
+最終更新：2026-12-29（基準：**`v20.0.2.206`** — A1 OS 全体 Vulkan 1.3 ICD/WSI・A2 `vkd3d-proton v3.2` D3D12・B1 D3D11 FL 11_1 45/45 FULL PASS・B2a/B2b Turnip Sparse VMA + SMMU HW PRR (`prr=1`, 4/4 PASS)・Chrome/Electron 向け `epiumd_vk.dll` 高速化（`epid3dtest` 720 ms / `many_objects` 16 ms）・`W-7b-2` Stage C1/C2 ディープスタンバイ（GDSC 電源断→R1〜R7 コールド復帰→GPU 温間再起動＋W-4b 自動復帰）・M5.4 ネイティブ Windows 11 標準 `d3d12.dll` (`epiumd12_vk.dll` `--all` 全 PASS)・M6-3 動的 SoC/パネルプロファイル選択をすべて実機 Adreno 642L で検証済み）
 
 これまで文書ごとに散らばっていた **3 系統の呼び名**（`M0〜M5` 構想マイルストーン、`W-1〜W-7` WDDM/KMD 立ち上げラダー、`Phase 1〜5` 現行開発フェーズ）を、この 1 ファイルに統合して管理します。
 
@@ -13,9 +13,9 @@
 | **Phase 1** | `M0` / `M1` / `M2` | `W-1` 〜 `W-6b-1` | 仕様統合、表示専用 KMD、WDDM 2.x ページング/IRQ/MDP ゼロコピー Flip、PM4 IB1、3D 初描画、Turnip Vulkan 1.3 + Win32 WSI、DXVK 煙試験 | ✅ **完了** |
 | **Phase 2** | `M2+` / `M3` 前半 | `W-4b(非同期)` / `W-5b` | 常時 WDDM 2.2 デスクトップ化、`epiumd_vk.dll`（`dxbc-spirv` → Turnip）、Adreno 642L 直起動の **60 Hz フル GPU DWM 合成**（`v20.0.2.182`） | ✅ **完了** |
 | **Phase 3** | `M3` / `M4` 前半 | — | OS 全体での Adreno デフォルト化（`VkApps=*`）、実アプリ不具合修正（Edge / メモ帳 / Windows Terminal / UWP / SMMU Fault / `0x119`・`0x133` 根治）、ティアリング解消 | ✅ **完了** |
-| **Phase 4** | `M3` 完了 / `M4` | **`W-7a / W-7b`**（電源・温間再起動） | **高速化**（GMU 動的 DVFS・`VkPipelineCache` 永続化・W-5 GPU IRQ・60/90/120 Hz + 687 Mbps/lane DSI）、**OS 全体 Vulkan 1.3 WSI/ICD**、**`vkd3d-proton v3.2`（D3D12）**、**D3D11 FL 11_1（44/44）＋ Sparse VMA**、**`W-7a` / `W-7b-1`**、残件：**`W-7b-2`（PEP0/PoFx MDSS GDSC 遮断）**・`B2b` HW PRR | 🔧 **ほぼ完了（残 `W-7b-2` C1〜C3）** |
-| **Phase 5** | **`M5`** | — | ネイティブ WDDM 2.2 D3D12 UMD（`epiumd12_vk.dll` / `OpenAdapter12` + `dxil-spirv`）：**M5.0〜M5.3 コアを Windows 11 標準 `d3d12.dll` 経由で実機全 PASS**（`D3d12Apps=` オプトイン保護付き）。残件：M5.4 実アプリ／SwapChain 拡大・OS 既定化 | 🔧 **コア実機 PASS（M5.4 残）** |
-| **Phase 6** | **`M6`（汎用化）** | — | **Akatsuki 汎用化（マルチ SoC／他 Snapdragon WoA 端末対応）**：**Phase 6-1 & 6-2 完了・実機検証済み**（`epi_soc_profile.hxx` / `epi_panel_profile.hxx` による KMD プロファイル駆動＋動的 `EPI_ESCAPE_QUERY_GPU_INFO` Turnip ハンドシェイク）。残件：他 SoC 実機（SM8250/SM8350 等）への移植検証 | 🔧 **基盤実機完了（他機種検証残）** |
+| **Phase 4** | `M3` 完了 / `M4` | **`W-7a / W-7b`**（電源・温間再起動） | **高速化**（GMU 動的 DVFS・`VkPipelineCache` 永続化・W-5 GPU IRQ・60/90/120 Hz + 687 Mbps/lane DSI・Chrome/Electron 向け `epiumd_vk.dll` サブアロケータ最適化）、**OS 全体 Vulkan 1.3 WSI/ICD**、**`vkd3d-proton v3.2`（D3D12）**、**D3D11 FL 11_1（45/45）＋ Sparse VMA ＋ `B2b` HW PRR（4/4）**、**`W-7a` / `W-7b-1` / `W-7b-2` Stage C1 & C2（GDSC 電源断→R1〜R7 コールド復帰→GPU＋W-4b 復帰、`v20.0.2.206`）** | ✅ **実機完了**（追補：時間差 Deep Standby・非充電時 DRIPS 計測） |
+| **Phase 5** | **`M5`** | — | ネイティブ WDDM 2.2 D3D12 UMD（`epiumd12_vk.dll` / `OpenAdapter12` + `dxil-spirv`）：**M5.0〜M5.4 コア＆`epid3d12demo --all` を Windows 11 標準 `d3d12.dll` 経由で実機全 PASS**（`D3d12Apps=` 既定空で安全な WARP 退避維持）。残件：実アプリ検証拡大・OS 既定化 | 🔧 **M5.4 実機 PASS（OS 既定化残）** |
+| **Phase 6** | **`M6`（汎用化）** | — | **Akatsuki 汎用化（マルチ SoC／他 Snapdragon WoA 端末対応）**：**Phase 6-1〜6-3 完了・`spacewar` 実機検証済み**（`epi_soc_profile.hxx` / `epi_panel_profile.hxx` / `epi_profile_select.hxx` 動的プロファイル選択、`ProfileSocId=1, ProfilePanelId=1, ProfileFallback=0`、`EPI_ESCAPE_QUERY_GPU_INFO`、[PORTING_GUIDE.md](PORTING_GUIDE.md)）。残件：他 SoC 実機（SM8250/SM8350 等）での実機検証 | 🔧 **基盤・動的選択完了（他機種実機検証残）** |
 
 ---
 
@@ -51,7 +51,8 @@
    - **KMD W-5 ハードウェア GPU IRQ 起床（`v20.0.2.187`）**：300 µs 超のフレーム待ちを `CACHE_FLUSH_TS` IRQ（`0x80000004`）→ ISR → DPC → `KEVENT` 起床へ刷新し、15.625 ms タイマー丸めと CPU スピンを同時解消（16〜40 ms 帯のフレームを **43.0% → 0.7%** へ削減、99.3% が 12 ms 未満・中央値 ~2 ms）。
    - **`epiumd_vk.dll` 3 スロット非同期パイプライン化**：3 フレーム並列コマンドバッファ／フェンス／リング／遅延解放に刷新し、`VkFlush` やリング/ディスクリプタ折り返し時の CPU ストールを解消。
    - **静音ログ & 高速起動**：`LogLevel=0` 既定（エラー/フォールバック/遅延のみ記録）、初回プローブの軽量化（4 KiB）と `CreateDevice` 重複セルフテスト省略。
-   - **今後の追加改善メモ（サインイン直後の一時 UI 引っかかり対策）**：起動・サインイン直後に `MsMpEng` / `StartMenuExperienceHost` / `SearchHost` / `TabTip` 等が一斉起動する間、設定アプリ（WinUI/XAML）の一時フリーズやデスクトップの青い選択枠（DWM 合成レイヤ）が一時的に出ず、落ち着くと正常化する事象を観測（TDR / SMMU Fault / `DEVICE_LOST` / WARP 落ちはいずれも 0）。`umd_vk.log` 上では `dwm.exe [vk] SlowPipeline`（228 ms、初回 Turnip シェーダコンパイル）および `dwm.exe`（103 ms）と `Explorer.EXE`（92 ms）の同一時刻 `SlowSubmit` が記録されている。対策候補：① **`epiumd_vk.dll` への `VkPipelineCache` ディスク永続化**（再起動ごとの初回シェーダ再コンパイル回避）、② **マルチプロセス同時 GPU Submit 時の単一リング競合・待ち時間解析**、③ リフレッシュレート切替/消灯直後の `dwm.exe Present -> 0x80070057`（1 フレーム）の確認。
+   - **Chrome / Electron 動作軽量化（`epiumd_vk.dll`、2026-12-29 ✅ 完了・実機検証済み）**：`EpiVkSubAllocator`（サブアロケーション）・`FirstSlices`・非同期プライベート `VkFlush`・16 MiB/slot アップロードリングを実装し、型付きカラーイメージの `MUTABLE_FORMAT` 復元・短ストライド動的頂点ガード・共有サーフェストレイラー順序保証・非コヒーレントホスト退避ガード・ホスト単体テスト **21,303/21,303 PASS** を達成。実機 `epid3dtest` は **45/45 PASS を 720 ms**（ベースライン 1,930 ms 比 **2.68×**、`many_objects` **16 ms = 27.4×**、GPU Fault 0）で完走。
+   - **サインイン直後の一時 UI 引っかかり対策**：`VkPipelineCache` ディスク永続化を投入済み。マルチプロセス同時 GPU Submit 時の待ち時間最適化は継続追跡。
 2. **Vulkan WSI & ICD 本整備（Milestone A1・2026-12-29 ✅ 完了・実機検証済み）**
    - `C:\Windows\System32\vulkan_freedreno.dll` + `epinephrine_icd.arm64.json` + AppContainer/LPAC ACL + `HKLM\SOFTWARE\Khronos\Vulkan\Drivers` + `Class\0001\VulkanDriverName` を常設（[src/turnip/install_vulkan_icd.ps1](../src/turnip/install_vulkan_icd.ps1)）。
    - `tu_device.cc` にアダプタ LUID 公開（`deviceLUIDValid=1`）、`wsi_common_win32.cpp` の GDI DC リーク修正・リサイズ `OUT_OF_DATE` 検知・ARM64 NEON Write-Combined 高速ブリット・3 Present モード（`FIFO` / `IMMEDIATE` / `MAILBOX`）を実装。環境変数ゼロの `epivkprobe --wsi-test` で **`FIFO` 58.6 FPS / `IMMEDIATE` 331.4 FPS / `MAILBOX` 329.2 FPS・10 回リサイズ OK・GDI ハンドル増分 0** を実機達成。
@@ -68,30 +69,30 @@
      - **診断描画のオフスクリーン化（`v20.0.2.190` ✅ 完了・実機検証済み）**：`EpiGpuOffscreenDiag`（永続 WDDM 既定 `1`）有効時は IOVA `0x71000000`（`0x120000` B）を UEFI FB ではなく非キャッシュ RAM へ割り当て、`D-1`〜`B-1` と `P-2 SelfTest` をすべてオフスクリーン描画＆検証（可視画面 `0xE1000000` への書き込み 0、起動時／温間再起動時の画面チラつき解消、温間再起動時間を **~2.74 s → ~1.72 s（約 1 秒短縮）** へ改善）。
    - **`W-7b`：表示系 D3 消灯→D0 復帰・PEP0 / PoFx 連携**
      - **`W-7b-1`：OLED パネル完全消灯・復帰 & アダプタ D3/D0 温間 GPU 復帰（`v20.0.2.191` ✅ 完了・実機検証済み）**：`epi_dsi.cxx` の DSI0 CMD DMA に DCS ショートライト（`0x05`）を追加し、Monitor D3 で Visionox RM692E5 `<DSITermSequence>`（`0x28 DISPLAY_OFF` → `0x10 SLEEP_IN`）による真の 0 nit OLED 消灯、Monitor D0 で `0x11 SLEEP_OUT` → 輝度復元（`0x51`）→ `0x29 DISPLAY_ON` を実装（`Device Parameters\EpiPanelPower` 既定 `1`）。Adapter D3/D0 には `EpiSuspendLiveGpu` / `EpiResumeLiveGpu`（W-7a オフスクリーン温間再起動）を接続し、実機で 3 回連続の画面消灯→物理電源ボタン復帰（`PanelPowerOffs=3 / PanelPowerOns=3 / PanelPowerFails=0`、`DsiCtrlOnWake=0x1F5`、輝度復元・60 Hz VSync・復帰後 `epid3dtest` 37/38 PASS・FT3680 222〜227 ms 復帰）を確認。
-     - **`W-7b-2`：PEP0 / PoFx F1（`disp_cc_mdss_core_gdsc` 完全遮断）→ フル再初期化（基盤 `v20.0.2.198` 投入済み・実機 C1〜C3 残）**：`C0` として FOD 向け `EPI_ESCAPE_PANEL_HBM`（`Op=3`・Admin/SYSTEM 権限限定・10 秒安全ウォッチドッグ＋D3 強制消灯）を `v20.0.2.198` へ統合済み。あわせて MDSS/DPU 7.2/DSC/DSI PHY ゴールデンスナップショット＋原子 MMIO ガード（`epi_mdss_snap.hxx`）と RM692E5 実 XML 106 コマンド完全コールド初期化（`epi_dsi_cold.hxx`、ホスト単体テスト **1,530/1,530 PASS**）を整備済み。次段階で `\_SB.PEP0`（`G0MD` / `G4MD` / `G5MD`）PoFx F1 登録と実機 GDSC 遮断→コールド復帰（C1〜C3）を段階検証する。
+     - **`W-7b-2`：PEP0 / PoFx F1（`disp_cc_mdss_core_gdsc` 完全遮断）→ フル再初期化（`v20.0.2.206` ✅ Stage C1 & C2 実機検証済み）**：`C0` として FOD 向け `EPI_ESCAPE_PANEL_HBM`（`Op=3`・Admin/SYSTEM 権限限定・10 秒安全ウォッチドッグ＋D3 強制消灯）を統合。6 コンポーネント PoFx 登録（`G0MD` / `G4MD` / `G5MD`・`epi_pofx.hxx`）、`KMUTEX` 化による `ZwFlushKey` デッドロック解消、`GmuGxSlumber` の GBIF HALT 制御修正、`VidMem` の `PreservedDuringStandby=TRUE` / `PreservedDuringHibernate=TRUE`、G0MD F0 完了後の W-4b 自動再有効化、PRR 4 KiB ページ永続化＆ASID 1/2 両方 TLB 無効化を実装（`mdss_cold_test` 1,815×2・`smmu_test`・`w4b_wake_test` 全 PASS）。実機 98.6 秒スリープ→復帰テストで **`DeepStandbyCollapses=1 / Wakes=1 / WakeFails=0 / LastStep=7 (R7_DONE)`、`PofxWakeW4bPrecond=0`、`WddmFlipMdp` 622/622、`GpuWarmStarts=2 / WarmFails=0 / GpuSessionState=1`、復帰後 `GpuWddmRender` 724/724（通算 1,130/1,130・失敗 0）、復帰後 `epid3dtest` 45/45 PASS、消費電力 ~0.25 W（`14,139 → 14,132 mWh`）** を達成（追補：任意の時間差 Deep Standby タイマーおよびバッテリー単体時の DRIPS 率計測）。
    - **60 / 90 / 120 Hz リフレッシュレート切り替え＋DSI リンク高速化（`v20.0.2.194` ✅ 完了・実機検証済み）**：RM692E5 の DCS（`FE 40` → `BD 00/06/07` → `FE 00`）、EDID の DTD、VidPn の 3 モード、消灯復帰時の再送を実装（`Device Parameters\EpiDynamicRefresh` 既定 `1`）。UEFI が残す DSI リンクは 343.5 Mbps/lane（実測 15.17 ms/frame）で 90 / 120 Hz に間に合わないため、PLL の出力分周を 1/2 → 1/1 にして 687 Mbps/lane へ上げる `EpiDsiBoost`（既定 `0`＝読み取りのみ、`1`＝1 回だけ、`2`＝毎回、失敗時は自動ロールバック）を追加。実機で `MdpClkKhz=379,999`、`DsiLinkKhz=687,001`、実測フレーム転送 **`7,598 µs`**（理論値 7,602 µs）、`RefreshMask=7`（60/90/120 Hz）、**`ActiveRefreshHz=120`**、`TeSyncConfig=0x00180042`（分周 66）、電源ボタン消灯/復帰（`PanelPowerOffs/Ons=2/2`, `PanelPowerFails=0`, `VsyncSkipped=0`, `RefreshFails=0`）を確認し、`EpiDsiBoost=2` 永続運用へ移行済み。
 5. **GPU メモリ拡張・Sparse VMA & D3D11 FL 11_1 フル対応（✅ 完了・実機検証済み）**
    - **GPU Aperture 2 GB 拡張 & 単一アロケーション上限撤廃（`v20.0.2.192` ✅ 完了・実機検証済み）**：`EPI_WDDM::Aperture` を動的プール確保（2 GB / 524,288 ページ → 1 GB → 256 MB フォールバック、`BaseAddress=0x80000000`）へ移行し、`EpiWddmCreateAllocation` で Aperture ターゲット確保の上限を `W->VidMemSize`（128 MB）から `W->ApertureSize`（2 GB）へ解放。実機 Adreno 642L で **単一 512 MB GPU バッファの全面 GPU 書き込み/読み戻し**と **同時 1152 MB（> 1 GB）ライブ確保＋3×256 MB `CopyResource` チェーン**をビット完全一致（`WddmApertureMb=2048` / `WddmPagingErrorMask=0`）で検証済み。
-   - **Turnip Sparse VMA + KMD Sparse GpuMmu（Milestone B2a・`v20.0.2.198` ✅ 完了・実機検証済み）**：KMD `DXGK_GPUMMUCAPS` に `ZeroInPteSupported=1` / `ReadOnlyMemorySupported=1` を公開し、`EpiPteToDesc` の Zero PTE 変換と `sparse_test.cxx` を整備。Turnip `tu_knl_epinephrine.cc` に `D3DKMTReserveGpuVirtualAddress` / `D3DKMTUpdateGpuVirtualAddress` を実装し、実機 `epivkprobe --sparse-test` で **`sparseBinding=1`, `bufferDeviceAddressCaptureReplay=1`**、256 KiB スパースバッファ／64 KiB タイル動的バインド→GPU 塗りつぶし→リマップ→アンバインド→TLB フラッシュの全段ビット完全一致（`bad=0`）を達成（残件：`B2b` HW PRR 調査による `sparseResidency*` 拡張）。
-   - **D3D11 FL 11_1 フル準拠（Milestone B1・`epid3dtest` 44/44 FULL PASS ✅ 完了・実機検証済み）**：`epiumd_vk.dll` で `D3D11_1DDI_3DPIPELINELEVEL_11_1` を有効化し、`VK_EXT_multisampled_render_to_single_sampled` による Target-Independent Rasterization（`ForcedSampleCount=4` + 1× RTV）、64 UAV スロット（VS+PS）、CB オフセット＆部分更新、LogicOp、`ClearView` を実装。実機 Adreno 642L で **`feature level B.1` / `44 passed, 0 failed`** を達成。
+   - **Turnip Sparse VMA + KMD Sparse GpuMmu + `B2b` HW PRR（`v20.0.2.206` ✅ 完了・実機検証済み）**：KMD `DXGK_GPUMMUCAPS` に `ZeroInPteSupported=1` / `ReadOnlyMemorySupported=1` を公開し、Adreno SMMU-500 の HW PRR プローブ＆有効化（`epi_prr_probe.hxx`、ウォーム再起動跨ぎの永続 PRR ページ PA 保持）を実装。実機で **`GpuPrrSupported=1`, `GpuPrrTzLocked=0`, `GpuPrrRbActlr=0x23`**、Turnip `prr=1`、`epivkprobe --sparse-test` および `--sparse-prr-test` **4/4 PASS**（`sparseBinding=1`, `sparseResidency*`, `bufferDeviceAddressCaptureReplay=1`、`bad=0`）を達成。
+   - **D3D11 FL 11_1 フル準拠（Milestone B1・`epid3dtest` 45/45 FULL PASS ✅ 完了・実機検証済み）**：`epiumd_vk.dll` で `D3D11_1DDI_3DPIPELINELEVEL_11_1` を有効化し、`VK_EXT_multisampled_render_to_single_sampled` による Target-Independent Rasterization（`ForcedSampleCount=4` + 1× RTV）、64 UAV スロット（VS+PS）、CB オフセット＆部分更新、LogicOp、`ClearView` を実装。実機 Adreno 642L で **`feature level B.1` / `45 passed, 0 failed`（720 ms）** を達成。
 
 ---
 
-## 5. 進行中（コア実機 PASS）：Phase 5 / `M5`（ネイティブ WDDM 2.2 D3D12 UMD）
+## 5. 進行中（M5.4 実機 PASS）：Phase 5 / `M5`（ネイティブ WDDM 2.2 D3D12 UMD）
 
-- **`M5.0`〜`M5.3` コア実機 PASS（2026-12-29 / `v20.0.2.198` ✅）**：
+- **`M5.0`〜`M5.4` 実機 PASS（2026-12-29 ✅）**：
   - `vkd3d-proton` の **`dxil-spirv`** を `clang-cl /MT` 静的リンク（LLVM 不要、`KERNEL32.dll` 単独インポート）したネイティブ WDDM 2.2 D3D12 UMD（[src/epinephrine/umd12_vk/](../src/epinephrine/umd12_vk/README.md) `epiumd12_vk.dll`）と `epiumd.dll!OpenAdapter12` ルータを実装。
-  - `C:\ProgramData\Epinephrine\umd.cfg` の `[umd] D3d12Apps=`（既定空＝非対象プロセスは安全に WARP フォールバック）＋ `ForceWarp=1` 強制退避を実装。
-  - **`vkd3d-proton` ゼロ・Windows 11 標準 `C:\Windows\System32\d3d12.dll` + `d3d12core.dll` + `dxgi.dll` 経由**の実機 `epid3d12demo.exe` で **`Epinephrine Adreno 642L`（DDI `0022`, FL `11_0`, SM `6.0`, `WaveOps=1 [64..128]`, `Int64ShaderOps=1`）** が起動し、`device` / `clear_and_triangle`（**`maxErr=(0,0,0)` `alphaErr=0` `bgRows=512/512`**）/ `compute_cs6`（**`1024/1024` dwords 完全一致**）の **全 3 テスト PASS（`lost=0`）** を実機達成。
-- **残件（`M5.4`）**：`DXGI` SwapChain ウィンドウ表示、`ExecuteIndirect` / クエリ / バインドレス拡張、FL `12_0` 昇格、実アプリ（DirectML / Dawn WebGPU / WinUI 等）検証と OS 既定化。
+  - `C:\ProgramData\Epinephrine\umd.cfg` の `[umd] D3d12Apps=`（既定空＝非対象プロセスは安全に WARP フォールバック）＋ `ForceWarp=1` 強制退避を維持。
+  - **`vkd3d-proton` ゼロ・Windows 11 標準 `C:\Windows\System32\d3d12.dll` + `d3d12core.dll` + `dxgi.dll` 経由**の実機 `epid3d12demo.exe --all` で **`Epinephrine Adreno 642L`**（DDI `0022`, SM `6.0`, `WaveOps=1 [64..128]`, `Int64ShaderOps=1`）が起動し、全テスト **100% PASS（`lost=0`）** を実機達成。
+- **残件**：実アプリ（DirectML / Dawn WebGPU / WinUI 等）の互換検証拡大と OS 既定化。
 
 ---
 
-## 6. 進行中（基盤実機完了）：Phase 6 / `M6`（Akatsuki 汎用化 — 他 Snapdragon / Adreno WoA 端末への横展開）
+## 6. 進行中（Phase 6-1〜6-3 `spacewar` 実機完了）：Phase 6 / `M6`（Akatsuki 汎用化 — 他 Snapdragon / Adreno WoA 端末への横展開）
 
-[docs/ARCHITECTURE.md](ARCHITECTURE.md) §4 の整理に基づき、すでに汎用的な約 7 割（`epiumd_vk.dll`・`epiumd12_vk.dll`・Mesa Turnip・`tu_knl_epinephrine.cc`・WDDM 2.2 KMD 枠組み）を活かしつつ、SM7325 / Adreno 642L 固有部の切り出しと動的ハンドシェイクを **`v20.0.2.198` で完了・実機検証**：
+[docs/ARCHITECTURE.md](ARCHITECTURE.md) §4 および [docs/PORTING_GUIDE.md](PORTING_GUIDE.md) の整理に基づき、SM7325 / Adreno 642L 固有部の切り出し・動的ハンドシェイク・動的プロファイル選択を **`v20.0.2.206` で実機完了**：
 
-1. **SoC / GPU プロファイル分離（Phase 6-1 & 6-2 ✅ 実機完了）**：`epi_soc_profile.hxx`（SM7325 実機プロファイル＋SM8250/A650・SM8350/A660・SM8450/A730・SM8550/A740 参照プロファイル）を導入し、`epi_gmu.cxx` / `epi_gpu.cxx` / `epi_smmu.cxx` / `epi_zap.cxx` / `gmu/hfi.inc` / `wddm/adapter.inc` をプロファイル駆動化（`profile_test.cxx` 265/265 PASS、`spacewar` 100% 等価動作をコールドブート検証済み）。
-2. **KMD → Turnip 動的ハンドシェイク（Phase 6-1 ✅ 実機完了）**：読み取り専用 Escape `EPI_ESCAPE_QUERY_GPU_INFO`（`Op=4`、128 B 固定 ABI、AppContainer/LPAC 許可）を実装し、`tu_knl_epinephrine.cc` の `0x06030500` ハードコードを撤廃。実機で `TU: info: epinephrine: KMD GPU info chip_id=0x06030500 gpu_id=635 gmem=512KB` 動的取得を確認済み。
-3. **ディスプレイ・パネル抽象化（Phase 6-1 & 6-2 ✅ 実機完了）**：`epi_panel_profile.hxx` に `g_EpiPanelSpacewarRm692e5` と新規機種向け安全フォールバック `g_EpiPanelGenericGop`（UEFI GOP＋MDP `VIG0`、パネル固有 DCS 送信なし）を分離し、`epi_dsi.cxx` / `wddm/adapter.inc` をプロファイル駆動化。
-4. **残件（Phase 6-3）**：ACPI `_DSD` / 複数ハードウェア ID による単一バイナリ動的プロファイル選択と、他 Snapdragon（SM8250 / SM8350 等）WoA 実機での持ち込み検証。
+1. **SoC / GPU プロファイル分離（Phase 6-1 & 6-2 ✅ 実機完了）**：`epi_soc_profile.hxx`（SM7325 実機プロファイル＋SM8250/A650・SM8350/A660・SM8450/A730・SM8550/A740 参照プロファイル）を導入し、`epi_gmu.cxx` / `epi_gpu.cxx` / `epi_smmu.cxx` / `epi_zap.cxx` / `gmu/hfi.inc` / `wddm/adapter.inc` をプロファイル駆動化。
+2. **KMD → Turnip 動的ハンドシェイク（Phase 6-1 ✅ 実機完了）**：読み取り専用 Escape `EPI_ESCAPE_QUERY_GPU_INFO`（`Op=4`、128 B 固定 ABI、AppContainer/LPAC 許可）を実装し、`tu_knl_epinephrine.cc` の `0x06030500` ハードコードを撤廃。実機で `chip_id=0x06030500 gpu_id=635 gmem=512KB` 動的取得を確認済み。
+3. **ディスプレイ・パネル抽象化＆動的プロファイル選択（Phase 6-2 & 6-3 ✅ `spacewar` 実機完了）**：`epi_panel_profile.hxx`（RM692E5＋汎用 UEFI GOP フォールバック）と `epi_profile_select.hxx` による動的選択を導入し、実機テレメトリ **`ProfileSocId=1, ProfilePanelId=1, ProfileFallback=0`** を確認済み（[docs/PORTING_GUIDE.md](PORTING_GUIDE.md) 整備済み）。
+4. **残件**：他 Snapdragon（Adreno 6xx / 7xx / 8xx）WoA 実機での持ち込み検証。

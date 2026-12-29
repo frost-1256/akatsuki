@@ -290,6 +290,19 @@ static VOID EpiWddmWatch(_In_ PVOID Context)
         EpiWddmProbeFrame(W, thumb, EPI_FRAME_THUMB_MAX);
         if (priority) { KeSetPriorityThread(KeGetCurrentThread(), old); }
         EpiWddmWriteTrace(W);
+        // Probe protection also applies to nonpersistent WDDM boots. Retry failed writes.
+        EPI_POFX_STATE* probe = W->Bdd ? &W->Bdd->EpiDsiMut()->Pofx : NULL;
+        if (EpiPofxProbeHealthy(probe, W->T.WatchWrites, W->T.ScanCopies >= 1) &&
+            NT_SUCCESS(EpiOpenDiag(W->Pdo, &hParams, &hDiag)))
+        {
+            if (NT_SUCCESS(EpiSetDword(hParams, L"EpiDeepStandbyInProgress", 0)) &&
+                NT_SUCCESS(ZwFlushKey(hParams)))
+            {
+                probe->InProgress = 0u;
+            }
+            ZwClose(hDiag);
+            ZwClose(hParams);
+        }
         if (g_EpiWddmPersistent && !W->BootStrikesCleared && W->T.WatchWrites >= 15 && W->T.ScanCopies >= 1)
         {
             EpiClearWddmBootStrikes();

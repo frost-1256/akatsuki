@@ -235,6 +235,7 @@ static void APIENTRY VkCreateSampler(D3D10DDI_HDEVICE hDev, const D3D10_DDI_SAMP
     EpiVkSampler* s = new (h.pDrvPrivate) EpiVkSampler();
     const UINT flt = (UINT)c->Filter;
     const bool aniso = (flt & 0x40u) != 0;
+    const UINT reduction = (flt >> D3DWDDM1_3DDI_FILTER_REDUCTION_TYPE_SHIFT) & D3DWDDM1_3DDI_FILTER_REDUCTION_TYPE_MASK;
     VkSamplerCreateInfo sci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
     sci.minFilter = (aniso || (flt & 0x10u)) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     sci.magFilter = (aniso || (flt & 0x04u)) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
@@ -245,10 +246,19 @@ static void APIENTRY VkCreateSampler(D3D10DDI_HDEVICE hDev, const D3D10_DDI_SAMP
     sci.mipLodBias = std::max(-d->limits.maxSamplerLodBias, std::min(d->limits.maxSamplerLodBias, c->MipLODBias));
     sci.anisotropyEnable = (aniso && d->feats.samplerAnisotropy && c->MaxAnisotropy > 1u) ? VK_TRUE : VK_FALSE;
     sci.maxAnisotropy = (float)std::max(1u, std::min(c->MaxAnisotropy, 16u));
-    sci.compareEnable = (flt & 0x80u) ? VK_TRUE : VK_FALSE;
+    sci.compareEnable = (reduction == D3DWDDM1_3DDI_FILTER_REDUCTION_TYPE_COMPARISON) ? VK_TRUE : VK_FALSE;
     sci.compareOp = EpiVkCompareOp(c->ComparisonFunc);
     sci.minLod = c->MinLOD;
     sci.maxLod = std::max(c->MinLOD, c->MaxLOD);
+
+    VkSamplerReductionModeCreateInfo redInfo = { VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO };
+    const bool useReduction = d->hasSamplerFilterMinmax &&
+        (reduction == D3DWDDM1_3DDI_FILTER_REDUCTION_TYPE_MINIMUM || reduction == D3DWDDM1_3DDI_FILTER_REDUCTION_TYPE_MAXIMUM);
+    if (useReduction) {
+        redInfo.reductionMode = (reduction == D3DWDDM1_3DDI_FILTER_REDUCTION_TYPE_MINIMUM)
+            ? VK_SAMPLER_REDUCTION_MODE_MIN : VK_SAMPLER_REDUCTION_MODE_MAX;
+        sci.pNext = &redInfo;
+    }
 
     const float* bc = c->BorderColor;
     const bool black = bc[0] == 0.0f && bc[1] == 0.0f && bc[2] == 0.0f, white = bc[0] == 1.0f && bc[1] == 1.0f && bc[2] == 1.0f;
@@ -262,10 +272,11 @@ static void APIENTRY VkCreateSampler(D3D10DDI_HDEVICE hDev, const D3D10_DDI_SAMP
         memcpy(custom.customBorderColor.float32, bc, sizeof(custom.customBorderColor.float32));
         const VkBorderColor nearest = sci.borderColor;
         sci.borderColor = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
+        custom.pNext = useReduction ? &redInfo : nullptr;
         sci.pNext = &custom;
         if (d->vk.CreateSampler(d->dev, &sci, nullptr, &s->sampler) == VK_SUCCESS) return;
         s->sampler = VK_NULL_HANDLE;   // there is a limited number of custom colours
-        sci.pNext = nullptr;
+        sci.pNext = useReduction ? &redInfo : nullptr;
         sci.borderColor = nearest;
     }
     const VkResult vr = d->vk.CreateSampler(d->dev, &sci, nullptr, &s->sampler);
@@ -362,7 +373,7 @@ static void APIENTRY VkIaSetVertexBuffers(D3D10DDI_HDEVICE h, UINT start, UINT n
     EpiVkDevice* d = Dev(h);
     for (UINT i = 0; i < num && start + i < 32u; ++i) {
         Set(d, d->vb[start + i], pBufs ? Res(pBufs[i]) : nullptr, EpiVkDirtyVertex);
-        Set(d, d->vbStride[start + i], pStrides ? pStrides[i] : 0u, EpiVkDirtyPipeline);
+        Set(d, d->vbStride[start + i], pStrides ? pStrides[i] : 0u, EpiVkDirtyPipeline | EpiVkDirtyVertex);
         Set(d, d->vbOffset[start + i], pOffsets ? pOffsets[i] : 0u, EpiVkDirtyVertex);
     }
 }
@@ -523,7 +534,7 @@ static void FillVertexState(const EpiVkDevice* d, const EpiVkPipeKey& key, EpiVk
         if (!(slots & (1u << e.InputSlot))) {
             slots |= 1u << e.InputSlot;
             const bool instance = e.InputSlotClass == D3D10_DDI_INPUT_PER_INSTANCE_DATA;
-            s.bindings.push_back({ e.InputSlot, key.vbStride[e.InputSlot], instance ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX });
+            s.bindings.push_back({ e.InputSlot, key.fallbackStride[e.InputSlot], instance ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX });
             if (instance && e.InstanceDataStepRate != 1u && d->hasDivisor) s.divisors.push_back({ e.InputSlot, e.InstanceDataStepRate });
         }
         const VkFormat f = EpiVkGetFormatInfo(e.Format).vkFmt;
@@ -667,6 +678,7 @@ static void CreateGraphicsPipeline(EpiVkDevice* d, const EpiVkPipeKey& key, EpiV
 
     EpiVkVertexState vertex;
     FillVertexState(d, key, vertex);
+    e.staticStride = key.staticStride != 0;
     VkPipelineVertexInputDivisorStateCreateInfoEXT div = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT };
     div.vertexBindingDivisorCount = (uint32_t)vertex.divisors.size();
     div.pVertexBindingDivisors = vertex.divisors.data();
@@ -709,9 +721,9 @@ static void CreateGraphicsPipeline(EpiVkDevice* d, const EpiVkPipeKey& key, EpiV
     }
 
     const VkDynamicState dynStates[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
-                                         VK_DYNAMIC_STATE_STENCIL_REFERENCE };
+                                         VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE };
     VkPipelineDynamicStateCreateInfo dyn = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
-    dyn.dynamicStateCount = (uint32_t)(sizeof(dynStates) / sizeof(dynStates[0]));
+    dyn.dynamicStateCount = (uint32_t)(sizeof(dynStates) / sizeof(dynStates[0])) - (e.staticStride ? 1u : 0u); // stride is last
     dyn.pDynamicStates = dynStates;
 
     VkPipelineRenderingCreateInfo ri = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO };
@@ -771,6 +783,15 @@ static EpiVkPipeEntry* GetPipeline(EpiVkDevice* d)
     memset(&key, 0, sizeof(key));
     for (uint32_t s = 0; s < 5u; ++s) key.shader[s] = d->stage[s].sh;
     key.il = d->il;
+    if (d->il) {
+        for (const auto& a : d->il->elems) {
+            if (EpiVkDynamicStrideFits(d->vbStride[a.InputSlot], a.AlignedByteOffset, EpiVkGetFormatInfo(a.Format).blockBytes)) continue;
+            // D3D allows overlapping records. Bake all bindings for this layout in that case.
+            key.staticStride = 1;
+            for (const auto& b : d->il->elems) key.fallbackStride[b.InputSlot] = d->vbStride[b.InputSlot];
+            break;
+        }
+    }
     key.blend = d->blend;
     key.dss = d->dss;
     key.rast = d->rast;
@@ -810,9 +831,6 @@ static EpiVkPipeEntry* GetPipeline(EpiVkDevice* d)
     }
     key.sampleMask = EpiVkSampleMask(d->sampleMask, key.samples);
     key.dualSource = d->blend && d->blend->usesDualSource && d->feats.dualSrcBlend;
-    for (uint32_t s = 0; d->il && s < 32u; ++s) {
-        if ((d->il->slotMask >> s) & 1u) key.vbStride[s] = d->vbStride[s];
-    }
 
     auto it = d->pipeCache.find(key);
     if (it == d->pipeCache.end()) {
@@ -1046,7 +1064,7 @@ static void SetDynamicState(EpiVkDevice* d, const EpiVkPipeEntry& e)
     d->vk.CmdSetStencilReference(d->cmd, VK_STENCIL_FACE_FRONT_AND_BACK, d->stencilRef);
 }
 
-static void BindVertexState(EpiVkDevice* d)
+static void BindVertexState(EpiVkDevice* d, bool staticStride)
 {
     const uint32_t mask = d->il ? d->il->slotMask : 0u;
     for (uint32_t s = 0; s < 32u; ++s) {
@@ -1059,7 +1077,8 @@ static void BindVertexState(EpiVkDevice* d)
             off = r->b.store.offset + d->vbOffset[s];
             size = r->b.store.bytes - d->vbOffset[s];
         }
-        d->vk.CmdBindVertexBuffers2(d->cmd, s, 1, &buf, &off, &size, nullptr);
+        const VkDeviceSize stride = buf ? d->vbStride[s] : 0u;
+        d->vk.CmdBindVertexBuffers2(d->cmd, s, 1, &buf, &off, &size, staticStride ? nullptr : &stride);
     }
     if (d->ib && d->ib->b.store.buf && d->ibOffset < d->ib->b.store.bytes) {
         d->vk.CmdBindIndexBuffer(d->cmd, d->ib->b.store.buf, d->ib->b.store.offset + d->ibOffset,
@@ -1125,7 +1144,7 @@ static EpiVkPrepared TryPrepareDraw(EpiVkDevice* d, EpiVkResource* indirect, boo
     if (e != d->boundPipe) d->vk.CmdBindPipeline(d->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, e->pipeline);
     if (newSet) d->vk.CmdBindDescriptorSets(d->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, e->layout, 0, 1, &set, 0, nullptr);
     if (e != d->boundPipe || (d->dirty & EpiVkDirtyDynamic)) SetDynamicState(d, *e);
-    if (d->dirty & EpiVkDirtyVertex) BindVertexState(d);
+    if (e != d->boundPipe || (d->dirty & EpiVkDirtyVertex)) BindVertexState(d, e->staticStride);
     d->boundPipe = e;
     d->dirty &= EpiVkDirtyCompute;
     return EpiVkPrepared::Ready;

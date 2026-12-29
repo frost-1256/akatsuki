@@ -14,6 +14,7 @@
 // GPU MMIO stays on the GPU owner thread; W-2b and W-3c borrow resident paging roots and data.
 
 #include "BDD.hxx"
+#include "epi_smmu.hxx"
 #include "epi_wddm.hxx"
 
 #define EPI_WDDM_TAG 'dWpE'
@@ -148,7 +149,8 @@ struct _EPI_WDDM
     PUCHAR           VidMem;
     PHYSICAL_ADDRESS VidMemPa;
     SIZE_T           VidMemSize;
-    ULONGLONG        ZeroPagePa;                          // section 9.21.95: target of Zero PTEs (read only)
+    ULONGLONG        ZeroPagePa;                          // section 9.21.95: target of Zero PTEs (read only unless PrrActive)
+    BOOLEAN          PrrActive;                           // Milestone B2b: TRUE when SMMU HW PRR write-verified on ZeroPagePa
     PFN_NUMBER*      Aperture;                            // PFN table for the aperture segment (AperturePages entries)
     SIZE_T           AperturePages;                       // 524288 (2 GB) -> 262144 (1 GB) -> 65536 (256 MB)
     ULONGLONG        ApertureSize;                        // AperturePages * PAGE_SIZE
@@ -213,6 +215,12 @@ struct _EPI_WDDM
     EPI_W4B_STATE W4b;
     EPI_W5_WORKER_TRACE W5;
     KEVENT ScanLock;             // synchronization event used as a PASSIVE_LEVEL mutex: scanout vs CommitVidPn
+    // Milestone C (W-7b-2): PASSIVE_LEVEL PoFx G0MD F-state transition worker (safe at DISPATCH_LEVEL).
+    PIO_WORKITEM  PofxWorkItem;
+    KEVENT        PofxWorkIdle;
+    KEVENT        PofxF0Event;
+    volatile LONG PofxPendingFState;
+    volatile LONG PofxWorkQueued;
     // Diagnostics
     EPI_WDDM_TRACE T;
     EPI_FRAME_DIAG Frame;        // ScanLock

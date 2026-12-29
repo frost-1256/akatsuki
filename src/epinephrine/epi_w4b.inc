@@ -13,6 +13,9 @@ static __forceinline VOID EpiW4bWr(volatile ULONG* Base, ULONG ByteOff, ULONG Va
 
 static ULONG EpiW4bCheckHwPrecond(volatile ULONG* Vig0, volatile ULONG* Ctl0, volatile ULONG* Intf1, ULONG WantBootPa)
 {
+#ifndef EPI_W4B_HOST_TEST
+    if (!EpiMdssGuardIsPowered(&g_EpiMdssGuard)) { return EPI_W4B_PRE_PIPE_OFF; }
+#endif
     ULONG mask = 0;
     if (EpiW4bRd(Vig0, EPI_W4B_VIG0_SRC_SIZE) != EPI_W4B_WANT_SIZE) { mask |= EPI_W4B_PRE_SRC_SIZE; }
     if (EpiW4bRd(Vig0, EPI_W4B_VIG0_YSTRIDE0) != EPI_W4B_WANT_PITCH) { mask |= EPI_W4B_PRE_YSTRIDE; }
@@ -222,6 +225,7 @@ static BOOLEAN EpiW4bRestoreBootFb(_Inout_ EPI_WDDM* W, _In_opt_ PUCHAR BootFbVa
 {
     EPI_W4B_STATE* s = &W->W4b;
     if (!s->Active) { return TRUE; }
+    if (!EpiMdssGuardIsPowered(&g_EpiMdssGuard)) { return (s->CurrentPa == s->BootFbPa) ? TRUE : FALSE; }
     if (!EpiW4bFinishFlip(s, &W->Vsync->CrtcAddress, EPI_W4B_BUSY_MS, TRUE))   // replaced by the restore
     {
         s->Trace.RestoreOk = 0;
@@ -259,6 +263,7 @@ static VOID EpiW4bService(_Inout_ EPI_WDDM* W)
 {
     EPI_W4B_STATE* s = &W->W4b;
     if (!s->Active || s->Disabled || s->CurrentPa == s->BootFbPa || !W->Vsync->Enabled) { return; }
+    if (!EpiMdssGuardIsPowered(&g_EpiMdssGuard)) { return; }
     ULONGLONG qpc = 0;
     if (KeQueryInterruptTimePrecise(&qpc) - s->PendingAt < EPI_W4B_TIMEOUT_MS * 10000ULL) { return; }
     KeWaitForSingleObject(&W->ScanLock, Executive, KernelMode, FALSE, NULL);
@@ -276,7 +281,7 @@ static BOOLEAN EpiW4bScanout(_Inout_ EPI_WDDM* W, LONGLONG Address, ULONG Width,
                              _In_opt_ PUCHAR BootFbVa, ULONG FbWidth, ULONG FbHeight, ULONG FbPitch)
 {
     EPI_W4B_STATE* s = &W->W4b;
-    if (!s->Active || s->Disabled) { return FALSE; }
+    if (!s->Active || s->Disabled || !EpiMdssGuardIsPowered(&g_EpiMdssGuard)) { return FALSE; }
     if (Width != EPI_W4B_WANT_WIDTH || Height != EPI_W4B_WANT_HEIGHT || Pitch != EPI_W4B_WANT_PITCH ||
         FbWidth != EPI_W4B_WANT_WIDTH || FbHeight != EPI_W4B_WANT_HEIGHT || FbPitch != EPI_W4B_WANT_PITCH)
     {

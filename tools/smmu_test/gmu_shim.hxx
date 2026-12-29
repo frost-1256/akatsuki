@@ -564,7 +564,7 @@ inline ULONG* GmuAddrReg(ULONG i) {
 static bool bootCompletes=true, resetFails=false;
 static bool smmuEnableFails=false, smmuDisableFails=false;
 static ULONG gmuWrites=0;
-static bool dropHaltAck=false, dropSlumber=false;
+static bool dropDrainAck=false, dropHaltAck=false, dropSlumber=false;
 static std::vector<ULONG> haltWrites;
 static ULONG slumberCalls=0;
 static ULONG failGmuStep=0xFFFFFFFF;
@@ -1270,7 +1270,7 @@ inline void GmuMmioWrite(volatile ULONG* p,ULONG v) {
     }
     if(p==gPages[6]+0x45) {
         haltWrites.push_back(v);
-        gPages[6][0x46]=(dropHaltAck && v==3) ? 2 : v;
+        gPages[6][0x46]=(dropDrainAck && v==2) ? 0 : (dropHaltAck && v==3) ? 2 : v;
     }
     if(p==gPages[8]+0x16) gPages[8][0x17]=v;
     if(p==gPages[2]+0x307 && v==1) {
@@ -1293,7 +1293,7 @@ inline void GmuMmioWrite(volatile ULONG* p,ULONG v) {
         const ULONG header=hfiMemory[0x400+cmd[10]], w=rsp[11];
         if((header&0xFF)==33) {
             ++slumberCalls;
-            assert(gPages[6][0x45]==3 && gPages[6][0x46]==3);
+            assert(gPages[6][0x45]==0 && gPages[6][0x46]==0);
             if(dropSlumber) return;
         }
         ULONG* data=hfiMemory+0x800;

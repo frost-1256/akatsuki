@@ -41,9 +41,10 @@ static void ReleaseResource(EpiVkDevice* d, EpiVkResource* r)
         }
         b.hAlloc = 0;
     }
+    ReleaseTiledResource(d, r);
     StoreDiscard(d, b.store);
     Discard(d, VK_OBJECT_TYPE_IMAGE, b.img);
-    Discard(d, VK_OBJECT_TYPE_DEVICE_MEMORY, b.imgMem, b.imgBytes);
+    DiscardSubAlloc(d, b.imgAlloc, b.imgBytes);
     if (d->slots[d->curSlot].trashBytes > EPI_VK_TRASH_BYTES) SubmitAsync(d, "trash");
 }
 
@@ -130,11 +131,15 @@ static HRESULT CreateSurface(EpiVkDevice* d, EpiVkResource* r, const D3D11DDIARG
     return usable ? S_OK : E_OUTOFMEMORY;
 }
 
-// Slices for a new buffer. Dynamic buffers get some in advance: applications replace the contents of small ones for
-// nearly every draw.
+// Slices for a new buffer. Dynamic buffers and small DEFAULT constant buffers (updated via UpdateSubresourceUP) get
+// multiple slices in advance so per-draw updates rename in CPU memory without stalling or growing mid-frame.
 static uint32_t FirstSlices(const EpiVkResource* r)
 {
-    if (r->usage != D3D10_DDI_USAGE_DYNAMIC) return 1u;
+    const bool dynamic = r->usage == D3D10_DDI_USAGE_DYNAMIC;
+    const bool smallDefaultCb = r->usage == D3D10_DDI_USAGE_DEFAULT &&
+                                (r->bindFlags & D3D10_DDI_BIND_CONSTANT_BUFFER) != 0u &&
+                                r->width <= 4096u;
+    if (!dynamic && !smallDefaultCb) return 1u;
     return std::max<UINT>(1u, std::min<UINT>(16u, 4096u / (UINT)EpiVkAlignUp(std::max<UINT>(r->width, 1u), 256u)));
 }
 
@@ -157,6 +162,8 @@ static void APIENTRY VkCreateResource(D3D10DDI_HDEVICE hDev, const D3D11DDIARG_C
     r->byteStride = c->ByteStride;
     r->isBuffer = c->ResourceDimension == D3D10DDIRESOURCE_BUFFER;
     r->isStaging = !r->isBuffer && c->Usage == D3D10_DDI_USAGE_STAGING;
+    r->isTilePool = (c->MiscFlags & D3DWDDM1_3DDI_RESOURCE_MISC_TILE_POOL) != 0u;
+    r->isTiled = (c->MiscFlags & D3DWDDM1_3DDI_RESOURCE_MISC_TILED) != 0u;
     if (c->pMipInfoList) {
         r->width = std::max(1u, c->pMipInfoList[0].TexelWidth);
         r->height = std::max(1u, c->pMipInfoList[0].TexelHeight);
@@ -164,7 +171,17 @@ static void APIENTRY VkCreateResource(D3D10DDI_HDEVICE hDev, const D3D11DDIARG_C
     }
 
     HRESULT hr = S_OK;
-    if (r->isBuffer) {
+    if ((r->isTilePool || r->isTiled) && !d->hasSparseResidency) {
+        SetError(d, E_INVALIDARG);
+        return;
+    }
+    if (r->isTilePool) {
+        // Tile pool buffers may start at 0 bytes and grow via ResizeTilePool.
+        r->width = c->pMipInfoList ? c->pMipInfoList[0].TexelWidth : 0u;
+        if (!CreateTilePool(d, r)) hr = E_OUTOFMEMORY;
+    } else if (r->isBuffer && r->isTiled) {
+        if (!CreateTiledBuffer(d, r)) hr = E_OUTOFMEMORY;
+    } else if (r->isBuffer) {
         if (!StoreInit(d, r->b.store, r->width, 256u, FirstSlices(r))) hr = E_OUTOFMEMORY;
         else if (c->pInitialDataUP && c->pInitialDataUP[0].pSysMem) memcpy(r->b.store.map, c->pInitialDataUP[0].pSysMem, r->width);
     } else if (r->isStaging) {

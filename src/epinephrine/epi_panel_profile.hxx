@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Epinephrine (Akatsuki Project) - Declarative Panel / Display profile table (Milestone E / M6).
-// Pure C/C++ POD header: no kernel or WDK headers, zero floating-point, host-test-safe.
+// Pure C/C++ POD/inline header: no kernel or WDK headers, zero floating-point, host-test-safe.
 //
 // Separates the board-specific Visionox RM692E5 command-mode AMOLED profile (spacewar) from a
 // safe day-1 generic UEFI GOP fallback profile so new WoA devices boot accelerated WDDM 2.x
@@ -122,6 +122,55 @@ static const EPI_PANEL_PROFILE* const g_EpiPanelProfiles[EPI_PANEL_PROFILE_COUNT
     &g_EpiPanelSpacewarRm692e5,
 };
 
+#ifndef EPI_ASCII_HELPERS_DEFINED
+#define EPI_ASCII_HELPERS_DEFINED
+static inline char EpiAsciiToUpper(char c)
+{
+    return (c >= 'a' && c <= 'z') ? (char)(c - ('a' - 'A')) : c;
+}
+
+static inline int EpiAsciiEqNoCase(const char* a, const char* b)
+{
+    if (a == NULL || b == NULL)
+    {
+        return 0;
+    }
+    while (*a != '\0' && *b != '\0')
+    {
+        if (EpiAsciiToUpper(*a) != EpiAsciiToUpper(*b))
+        {
+            return 0;
+        }
+        ++a;
+        ++b;
+    }
+    return (*a == '\0' && *b == '\0') ? 1 : 0;
+}
+
+static inline int EpiAsciiContainsNoCase(const char* haystack, const char* needle)
+{
+    if (haystack == NULL || needle == NULL || needle[0] == '\0')
+    {
+        return 0;
+    }
+    for (const char* h = haystack; *h != '\0'; ++h)
+    {
+        const char* p = h;
+        const char* q = needle;
+        while (*p != '\0' && *q != '\0' && EpiAsciiToUpper(*p) == EpiAsciiToUpper(*q))
+        {
+            ++p;
+            ++q;
+        }
+        if (*q == '\0')
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+#endif /* EPI_ASCII_HELPERS_DEFINED */
+
 static inline const EPI_PANEL_PROFILE* EpiFindPanelProfile(enum EPI_PANEL_ID PanelId)
 {
     for (unsigned int i = 0u; i < EPI_PANEL_PROFILE_COUNT; ++i)
@@ -132,6 +181,49 @@ static inline const EPI_PANEL_PROFILE* EpiFindPanelProfile(enum EPI_PANEL_ID Pan
         }
     }
     return NULL;
+}
+
+static inline const EPI_PANEL_PROFILE* EpiFindPanelProfileByName(const char* Name)
+{
+    if (Name == NULL || Name[0] == '\0')
+    {
+        return NULL;
+    }
+    for (unsigned int i = 0u; i < EPI_PANEL_PROFILE_COUNT; ++i)
+    {
+        if (EpiAsciiEqNoCase(g_EpiPanelProfiles[i]->Name, Name))
+        {
+            return g_EpiPanelProfiles[i];
+        }
+    }
+    if (EpiAsciiEqNoCase(Name, "spacewar") || EpiAsciiEqNoCase(Name, "rm692e5"))
+    {
+        return &g_EpiPanelSpacewarRm692e5;
+    }
+    if (EpiAsciiEqNoCase(Name, "generic") || EpiAsciiEqNoCase(Name, "gop") ||
+        EpiAsciiEqNoCase(Name, "generic-gop"))
+    {
+        return &g_EpiPanelGenericGop;
+    }
+    return NULL;
+}
+
+// Selects the safe panel profile for a PnP / ACPI Hardware ID.
+// Returns g_EpiPanelSpacewarRm692e5 ONLY for Nothing Phone (1) "spacewar" (AKAT0001 / IDP07325).
+// Every other HWID safely receives g_EpiPanelGenericGop (UEFI GOP + optional MDP VIG0, zero
+// board-specific DSI/DCS/PLL/GPIO writes) so any new WoA device boots safely on Day 1.
+static inline const EPI_PANEL_PROFILE* EpiSelectPanelProfileForHwid(const char* Hwid)
+{
+    if (Hwid != NULL && Hwid[0] != '\0')
+    {
+        if (EpiAsciiContainsNoCase(Hwid, "AKAT0001") ||
+            EpiAsciiContainsNoCase(Hwid, "VEN_AKAT&DEV_0001") ||
+            EpiAsciiContainsNoCase(Hwid, "IDP07325"))
+        {
+            return &g_EpiPanelSpacewarRm692e5;
+        }
+    }
+    return &g_EpiPanelGenericGop;
 }
 
 static inline const EPI_PANEL_PROFILE* EpiDefaultPanelProfile(void)

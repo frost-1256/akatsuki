@@ -12,6 +12,8 @@ static VOID EpiSegmentVidMem4(_In_ const EPI_WDDM* W, _Out_ DXGK_SEGMENTDESCRIPT
     d->Flags.CpuVisible = TRUE;
     d->Flags.CacheCoherent = FALSE;
     d->Flags.DirectFlip = TRUE;
+    d->Flags.PreservedDuringStandby = TRUE;
+    d->Flags.PreservedDuringHibernate = TRUE;
     d->CpuTranslatedAddress = W->VidMemPa;
     d->Size = W->VidMemSize;
 }
@@ -87,6 +89,11 @@ NTSTATUS APIENTRY EpiWddmQueryAdapterInfo(IN_CONST_HANDLE hAdapter, IN_CONST_PDX
         c->SupportSmoothRotation = TRUE;
         c->SupportPerEngineTDR = TRUE;                       // ROS and COS (QueryEngineStatus, ResetEngine)
         c->SupportDirectFlip = 1;
+        // Milestone C (W-7b-2): opt into WDDM runtime PoFx only when EpiDeepStandby >= 1 (Mode 0 stays untouched).
+        if (W->Bdd != NULL && EpiPofxGetNumComponents(&W->Bdd->EpiDsiMut()->Pofx) > 0u)
+        {
+            c->SupportRuntimePowerManagement = TRUE;
+        }
         // EpiCapsX (section 9.21.85)
         if (g_EpiCapsX & 0x01) { c->MemoryManagementCaps.CrossAdapterResource = 1; }
         // W-3d: retired the 0x02 capability experiment. A CP job can only
@@ -131,6 +138,8 @@ NTSTATUS APIENTRY EpiWddmQueryAdapterInfo(IN_CONST_HANDLE hAdapter, IN_CONST_PDX
         d[1].Flags.CpuVisible = TRUE;
         d[1].Flags.CacheCoherent = FALSE;
         d[1].Flags.DirectFlip = TRUE;
+        d[1].Flags.PreservedDuringStandby = TRUE;
+        d[1].Flags.PreservedDuringHibernate = TRUE;
         d[1].CpuTranslatedAddress = W->VidMemPa;
         d[1].Size = W->VidMemSize;
         return STATUS_SUCCESS;
@@ -157,8 +166,20 @@ NTSTATUS APIENTRY EpiWddmQueryAdapterInfo(IN_CONST_HANDLE hAdapter, IN_CONST_PDX
     case DXGKQAITYPE_NUMPOWERCOMPONENTS:
     {
         if (p->OutputDataSize < sizeof(UINT)) { EPI_QAI_SMALL(W); }
-        *static_cast<UINT*>(p->pOutputData) = 0;
+        *static_cast<UINT*>(p->pOutputData) = (W->Bdd != NULL) ? EpiPofxGetNumComponents(&W->Bdd->EpiDsiMut()->Pofx) : 0u;
         return STATUS_SUCCESS;
+    }
+    case DXGKQAITYPE_POWERCOMPONENTINFO:
+    {
+        if (p->InputDataSize < sizeof(UINT) || p->pInputData == NULL) { return STATUS_INVALID_PARAMETER; }
+        if (p->OutputDataSize < sizeof(DXGK_POWER_RUNTIME_COMPONENT)) { EPI_QAI_SMALL(W); }
+        if (W->Bdd == NULL) { return STATUS_DEVICE_NOT_READY; }
+        const UINT idx = *static_cast<const UINT*>(p->pInputData);
+        EPI_POFX_STATE* pofx = &W->Bdd->EpiDsiMut()->Pofx;
+        const NTSTATUS st = EpiPofxFillComponentInfo(pofx, idx,
+                                static_cast<DXGK_POWER_RUNTIME_COMPONENT*>(p->pOutputData));
+        if (NT_SUCCESS(st)) { EpiPofxMarkRegistered(pofx); }
+        return st;
     }
     case DXGKQAITYPE_GPUMMUCAPS:
     {
@@ -168,7 +189,7 @@ NTSTATUS APIENTRY EpiWddmQueryAdapterInfo(IN_CONST_HANDLE hAdapter, IN_CONST_PDX
         DXGK_GPUMMUCAPS mmu;
         DXGK_GPUMMUCAPS* m = &mmu;
         RtlZeroMemory(m, sizeof(*m));
-        const EPI_SOC_PROFILE* soc = EpiDefaultSocProfile();
+        const EPI_SOC_PROFILE* soc = EpiActiveSocProfile(&g_EpiActiveProfiles);
         m->ReadOnlyMemorySupported = 1;
         m->ZeroInPteSupported = 1;
         m->CacheCoherentMemorySupported = 1;
@@ -267,7 +288,7 @@ NTSTATUS APIENTRY EpiWddmQueryAdapterInfo(IN_CONST_HANDLE hAdapter, IN_CONST_PDX
         RtlZeroMemory(g, sizeof(*g));
         if (mode != 3)
         {
-            const EPI_SOC_PROFILE* soc = EpiDefaultSocProfile();
+            const EPI_SOC_PROFILE* soc = EpiActiveSocProfile(&g_EpiActiveProfiles);
             static const WCHAR none[] = L"none", one[] = L"1.0";
             static_assert(sizeof(none) <= sizeof(g->BiosVersion), "name");
             if (mode == 1) { RtlCopyMemory(g->BiosVersion, one, sizeof(one)); }

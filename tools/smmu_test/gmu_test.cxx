@@ -286,7 +286,7 @@ static ULONG failStepAfterDetach=0xFFFFFFFF; static bool failUnmap=false; static
 NTSTATUS EpiSmmuUnmap(EPI_SMMU*,ULONGLONG iova,SIZE_T) { if(failUnmap) return STATUS_IO_DEVICE_ERROR; if(iova==0x71000000) d1Offscreen=nullptr; return 0; }
 NTSTATUS EpiSmmuEnable(EPI_SMMU* c,volatile ULONG*,volatile ULONG*) {
     if(smmuEnableFails) return STATUS_IO_DEVICE_ERROR;
-    if(w2DetachFault && (dropHaltAck || dropSlumber)) {
+    if(w2DetachFault && (dropDrainAck || dropHaltAck || dropSlumber)) {
         w2Owner->W2Pending=TRUE; w2Owner->W2Job=w2Request; w2Queued=w2Taken=true;
     }
     c->enabled=true; return 0;
@@ -330,6 +330,7 @@ NTSTATUS EpiSmmuQueryGlobalFault(EPI_SMMU* c,ULONG* values) {
     return STATUS_SUCCESS;
 }
 NTSTATUS EpiSmmuQueryLastError(EPI_SMMU*,ULONG*,ULONG*,ULONG*,ULONG*) {return STATUS_NOT_FOUND;}
+NTSTATUS EpiSmmuQueryPrr(EPI_SMMU*,EPI_PRR_STATUS* st) { if (st) { memset(st,0,sizeof(*st)); } return STATUS_NOT_FOUND; }
 static bool testHasSmmuIdSnapshot=false;
 static EPI_SMMU_ID_SNAPSHOT testSmmuIdSnapshot={};
 NTSTATUS EpiSmmuQueryIdSnapshot(EPI_SMMU* c,EPI_SMMU_ID_SNAPSHOT* snap) {
@@ -4448,15 +4449,18 @@ int main(int argc,char** argv) {
         // The SMMU could not be detached: the GPU may still use the root, so the request must stay pinned.
         assert(run(true)==EPI_GMU_E_TEARDOWN && keep && w2Completes==0 && w2Closes==1 && EpiGpuQuarantined() && g_KeptGmu->W2Pending);
         ClearQuarantine();
-        for(int failure=0;failure<2;++failure) {
-            dropHaltAck=failure==0; dropSlumber=failure==1; haltWrites.clear(); slumberCalls=0;
+        for(int failure=0;failure<3;++failure) {
+            dropDrainAck=failure==0; dropHaltAck=failure==2; dropSlumber=failure==1; haltWrites.clear(); slumberCalls=0;
             assert(run()==EPI_GMU_E_TEARDOWN && keep && EpiGpuQuarantined());
             assert(w2Closes==1 && !w2Completes && !w2Taken && w2Request.Status==STATUS_DEVICE_NOT_READY && g_KeptGmu->W2Pending);
-            assert(haltWrites.size()>=2 && haltWrites[haltWrites.size()-2]==1 && haltWrites.back()==3);
+            const ULONG expected[]={1,2,0,1,3};
+            const size_t count=failure==0 ? 2 : failure==1 ? 3 : 5;
+            assert(haltWrites.size()>=count);
+            for(size_t i=0;i<count;++i) assert(haltWrites[haltWrites.size()-count+i]==expected[i]);
             assert(slumberCalls==(failure==0 ? 0u : 1u));
             assert(gPages[1][0]==0 && gPages[2][0x307]==0);
             for(auto step:stepHistory) assert(step.second!=0x630 && step.second!=0x7F4);
-            dropHaltAck=dropSlumber=false; ClearQuarantine();
+            dropDrainAck=dropHaltAck=dropSlumber=false; ClearQuarantine();
         }
         std::printf("W-2b teardown tests passed: %u restore steps, %u of them kept the GMU, each released the worker once\n",
                     static_cast<unsigned>(steps.size()),static_cast<unsigned>(kept));

@@ -176,14 +176,8 @@ static NTSTATUS APIENTRY EpiWddmSetPowerState(
     {
         // W-7b-1: verify whether MDSS/DSI survived D3 intact (PEP0 has no DSTATE for GPU0),
         // re-enable W-4b only if MDP VIG0 preconditions still hold, and warm-restart the GPU.
-        ULONG w4bPre = 0xFFFFFFFFUL;
-        if (W->W4b.Active && W->W4b.Vig0 != NULL && W->W4b.Ctl0 != NULL && W->W4b.Intf1 != NULL)
-        {
-            KeWaitForSingleObject(&W->ScanLock, Executive, KernelMode, FALSE, NULL);
-            w4bPre = EpiW4bCheckHwPrecond(W->W4b.Vig0, W->W4b.Ctl0, W->W4b.Intf1, W->W4b.BootFbPa);
-            W->W4b.Disabled = (w4bPre == 0) ? FALSE : TRUE;
-            KeSetEvent(&W->ScanLock, 0, FALSE);
-        }
+        ULONG w4bPre;
+        EpiW4bRefreshAfterWake(W, &w4bPre);
         const ULONG dsiCtrl = (W->Bdd != NULL) ? EpiDsiReadCtrl(W->Bdd->EpiDsiMut()) : 0;
         NTSTATUS resSt = STATUS_SUCCESS;
         NTSTATUS warmSt = STATUS_NOT_FOUND;

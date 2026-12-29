@@ -2193,6 +2193,122 @@ static void TestFl111TirForcedSamples()
     PIXEL(iRtv, 13, 1, Rgba(0, 0, 255, 255));
 }
 
+static void TestFl112TiledResources()
+{
+    D3D11_FEATURE_DATA_D3D11_OPTIONS1 o1 = {};
+    if (FAILED(g_Dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS1, &o1, sizeof(o1))) ||
+        o1.TiledResourcesTier == D3D11_TILED_RESOURCES_NOT_SUPPORTED) {
+        printf("    skip (tier 0)\n");
+        return;
+    }
+
+    ComPtr<ID3D11Device2> d2;
+    ComPtr<ID3D11DeviceContext2> c2;
+    HR(g_Dev.As(&d2));
+    HR(g_Ctx.As(&c2));
+
+    constexpr UINT kTileBytes = 65536u;
+    constexpr UINT kTileDwords = kTileBytes / sizeof(UINT);
+
+    // 1. Create a 256 KiB (4-tile) tile pool and exercise ResizeTilePool (shrink -> grow).
+    const D3D11_BUFFER_DESC poolDesc = { 4u * kTileBytes, D3D11_USAGE_DEFAULT, 0, 0, D3D11_RESOURCE_MISC_TILE_POOL, 0 };
+    ComPtr<ID3D11Buffer> pool;
+    HR(g_Dev->CreateBuffer(&poolDesc, nullptr, &pool));
+    HR(c2->ResizeTilePool(pool.Get(), 2u * kTileBytes));
+    HR(c2->ResizeTilePool(pool.Get(), 4u * kTileBytes));
+
+    // 2. Tiled Buffer (256 KiB = 4 tiles): tile 0 -> NULL, tile 1 -> pool[0]; UpdateTiles + CopyTiles + CopyTileMappings.
+    const D3D11_BUFFER_DESC tbDesc = {
+        4u * kTileBytes, D3D11_USAGE_DEFAULT,
+        D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
+        0, D3D11_RESOURCE_MISC_TILED | D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0
+    };
+    ComPtr<ID3D11Buffer> tiledBuf;
+    HR(g_Dev->CreateBuffer(&tbDesc, nullptr, &tiledBuf));
+
+    const D3D11_TILED_RESOURCE_COORDINATE bufCoord0 = { 0, 0, 0, 0 };
+    const D3D11_TILE_REGION_SIZE bufReg2 = { 2, FALSE, 0, 0, 0 };
+    const UINT bufRangeFlags[2] = { D3D11_TILE_RANGE_NULL, 0u };
+    const UINT bufPoolOffs[2] = { 0u, 0u };
+    const UINT bufRangeCounts[2] = { 1u, 1u };
+    HR(c2->UpdateTileMappings(tiledBuf.Get(), 1, &bufCoord0, &bufReg2, pool.Get(), 2, bufRangeFlags, bufPoolOffs, bufRangeCounts, 0));
+
+    const UINT kBufPat = 0x13572468u;
+    std::vector<UINT> tileData(kTileDwords, kBufPat);
+    const D3D11_TILED_RESOURCE_COORDINATE bufCoord1 = { 1, 0, 0, 0 };
+    const D3D11_TILE_REGION_SIZE bufReg1 = { 1, FALSE, 0, 0, 0 };
+    c2->UpdateTiles(tiledBuf.Get(), &bufCoord1, &bufReg1, tileData.data(), 0);
+    c2->TiledResourceBarrier(nullptr, tiledBuf.Get());
+
+    ComPtr<ID3D11Buffer> linBuf = Buffer(std::vector<UINT>(2u * kTileDwords, 0xDEADBEEFu), D3D11_BIND_SHADER_RESOURCE);
+    c2->CopyTiles(tiledBuf.Get(), &bufCoord0, &bufReg2, linBuf.Get(), 0, D3D11_TILE_COPY_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER);
+
+    Image<UINT> iBuf;
+    if (!Read(linBuf.Get(), 0, iBuf)) return;
+    UINT badNull = 0, badMap = 0;
+    for (UINT i = 0; i < kTileDwords; ++i) {
+        if (iBuf.at(i, 0) != 0u) ++badNull;
+        if (iBuf.at(kTileDwords + i, 0) != kBufPat) ++badMap;
+    }
+    EXPECT(badNull == 0u, "tiled buffer NULL tile0 readback had %u non-zero dwords (first=0x%08X)", badNull, iBuf.at(0, 0));
+    EXPECT(badMap == 0u, "tiled buffer mapped tile1 readback had %u mismatches (first=0x%08X, exp=0x%08X)", badMap, iBuf.at(kTileDwords, 0), kBufPat);
+
+    // CopyTileMappings: alias tile 1 -> tile 2, copy tile 2 back and verify kBufPat.
+    const D3D11_TILED_RESOURCE_COORDINATE bufCoord2 = { 2, 0, 0, 0 };
+    HR(c2->CopyTileMappings(tiledBuf.Get(), &bufCoord2, tiledBuf.Get(), &bufCoord1, &bufReg1, 0));
+    c2->TiledResourceBarrier(tiledBuf.Get(), tiledBuf.Get());
+    c2->CopyTiles(tiledBuf.Get(), &bufCoord2, &bufReg1, linBuf.Get(), 0, D3D11_TILE_COPY_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER);
+    Image<UINT> iBufAlias;
+    if (!Read(linBuf.Get(), 0, iBufAlias)) return;
+    EXPECT(iBufAlias.at(0, 0) == kBufPat && iBufAlias.at(kTileDwords - 1u, 0) == kBufPat,
+           "CopyTileMappings tile2 readback = 0x%08X..0x%08X, exp 0x%08X",
+           iBufAlias.at(0, 0), iBufAlias.at(kTileDwords - 1u, 0), kBufPat);
+
+    // 3. Tiled Texture2D (256x256 RGBA8 = 2x2 tiles of 128x128): tile (0,0) -> NULL, tile (1,0) -> pool[1].
+    const D3D11_TEXTURE2D_DESC td = {
+        256, 256, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, { 1, 0 },
+        D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_TILED
+    };
+    ComPtr<ID3D11Texture2D> tiledTex;
+    HR(g_Dev->CreateTexture2D(&td, nullptr, &tiledTex));
+
+    UINT numTilesTotal = 0, numSubTilings = 1;
+    D3D11_PACKED_MIP_DESC packed = {};
+    D3D11_TILE_SHAPE shape = {};
+    D3D11_SUBRESOURCE_TILING subTiling = {};
+    d2->GetResourceTiling(tiledTex.Get(), &numTilesTotal, &packed, &shape, &numSubTilings, 0, &subTiling);
+    EXPECT(numTilesTotal == 4u && shape.WidthInTexels == 128u && shape.HeightInTexels == 128u,
+           "GetResourceTiling unexpected: total=%u shape=%ux%u", numTilesTotal, shape.WidthInTexels, shape.HeightInTexels);
+
+    const D3D11_TILED_RESOURCE_COORDINATE texCoords[2] = { { 0, 0, 0, 0 }, { 1, 0, 0, 0 } };
+    const D3D11_TILE_REGION_SIZE texRegs[2] = { { 1, TRUE, 1, 1, 1 }, { 1, TRUE, 1, 1, 1 } };
+    const UINT texRangeFlags[2] = { D3D11_TILE_RANGE_NULL, 0u };
+    const UINT texPoolOffs[2] = { 0u, 1u };
+    const UINT texRangeCounts[2] = { 1u, 1u };
+    HR(c2->UpdateTileMappings(tiledTex.Get(), 2, texCoords, texRegs, pool.Get(), 2, texRangeFlags, texPoolOffs, texRangeCounts, 0));
+
+    const UINT kRed = Rgba(255, 0, 0, 255);
+    std::vector<UINT> redTile(128u * 128u, kRed);
+    c2->UpdateTiles(tiledTex.Get(), &texCoords[1], &texRegs[1], redTile.data(), 0);
+    c2->TiledResourceBarrier(nullptr, tiledTex.Get());
+
+    // CopyTiles (tiled texture -> linear buffer) for tile (0,0) [NULL] and tile (1,0) [mapped red].
+    c2->CopyTiles(tiledTex.Get(), &texCoords[0], &texRegs[0], linBuf.Get(), 0, D3D11_TILE_COPY_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER);
+    c2->CopyTiles(tiledTex.Get(), &texCoords[1], &texRegs[1], linBuf.Get(), kTileBytes, D3D11_TILE_COPY_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER);
+    Image<UINT> iTexCopy;
+    if (!Read(linBuf.Get(), 0, iTexCopy)) return;
+    EXPECT(iTexCopy.at(0, 0) == 0u && iTexCopy.at(128u * 10u + 10u, 0) == 0u,
+           "tiled Texture2D NULL tile(0,0) CopyTiles = 0x%08X, exp 0x00000000", iTexCopy.at(0, 0));
+    EXPECT(iTexCopy.at(kTileDwords, 0) == kRed && iTexCopy.at(kTileDwords + 128u * 10u + 10u, 0) == kRed,
+           "tiled Texture2D mapped tile(1,0) CopyTiles = 0x%08X, exp 0x%08X", iTexCopy.at(kTileDwords, 0), kRed);
+
+    // Whole-texture readback via CopySubresourceRegion: verify NULL tile(0,0) reads 0 and mapped tile(1,0) reads red.
+    Image<UINT> iTex;
+    if (!Read(tiledTex.Get(), 0, iTex)) return;
+    PIXEL(iTex, 10, 10, 0u);
+    PIXEL(iTex, 138, 10, kRed);
+}
+
 // ---- Main ----
 
 static const struct { const char* name; void (*run)(); bool window = false; } c_Tests[] = {
@@ -2206,6 +2322,7 @@ static const struct { const char* name; void (*run)(); bool window = false; } c_
     { "predication", TestPredication }, { "shared", TestShared }, { "many_objects", TestManyObjects },
     { "fl11_1_caps", TestFl111Caps }, { "fl11_1_cb_offset", TestFl111CbOffset }, { "fl11_1_logic_op", TestFl111LogicOp },
     { "fl11_1_uav_64_keep", TestFl111Uav64Keep }, { "fl11_1_clear_view", TestFl111ClearView }, { "fl11_1_tir_forced_samples", TestFl111TirForcedSamples },
+    { "fl11_2_tiled_resources", TestFl112TiledResources },
     { "present", TestPresent, true }, { "tearing", TestTearing, true } };
 
 static HRESULT NewDevice(ComPtr<ID3D11Device>& dev, ComPtr<ID3D11DeviceContext>& ctx)

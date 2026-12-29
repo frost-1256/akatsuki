@@ -675,6 +675,19 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
         EPI_SMMU_ID_SNAPSHOT idSnap={};
         if (NT_SUCCESS(EpiSmmuQueryIdSnapshot(s->Smmu,&idSnap)))
         { EpiSetValue(Diag,L"GpuSmmuIdSnapshot",REG_BINARY,&idSnap,sizeof(idSnap)); }
+        EPI_PRR_STATUS prr={};
+        if (NT_SUCCESS(st) && NT_SUCCESS(EpiSmmuQueryPrr(s->Smmu,&prr)))
+        {
+            EpiSetDword(Diag,L"GpuPrrSupported",prr.Supported);
+            EpiSetDword(Diag,L"GpuPrrTzLocked",prr.TzLocked);
+            EpiSetDword(Diag,L"GpuPrrFailStage",prr.FailStage);
+            EpiSetDword(Diag,L"GpuPrrRawLaddr",prr.RawLaddr);
+            EpiSetDword(Diag,L"GpuPrrRawUaddr",prr.RawUaddr);
+            EpiSetDword(Diag,L"GpuPrrRawActlr",prr.RawActlr);
+            EpiSetDword(Diag,L"GpuPrrRbLaddr",prr.ReadbackLaddr);
+            EpiSetDword(Diag,L"GpuPrrRbUaddr",prr.ReadbackUaddr);
+            EpiSetDword(Diag,L"GpuPrrRbActlr",prr.ReadbackActlr);
+        }
     }
     if (!NT_SUCCESS(st))
     {
@@ -849,7 +862,7 @@ cleanup:
         KeStallExecutionProcessor(100);
         if (GxOn && p->gx.Attempted)
         { rpmhStopIssued=GmuGxRpmhStop(s,Params,&p->gx); GmuGxSnap(s,Cc,&p->gx,3); }
-        if (p->hfi.BwPublished)
+        if (p->hfi.BwPublished || (GxOn && p->gx.Attempted))
         {
             // Accept confirmed RSCC sleep only after this run actually issued rpmh_stop.
             GmuStep(Params,0x730);

@@ -61,9 +61,27 @@ static uint8_t* LockKmdAlloc(EpiVk12Device* d, D3DKMT_HANDLE hAlloc)
     return nullptr;
 }
 
+static D3DDDIFORMAT EpiVk12DdiFormat(DXGI_FORMAT f)
+{
+    switch (f) {
+    case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        return D3DDDIFMT_A8R8G8B8;
+    case DXGI_FORMAT_B8G8R8X8_UNORM: case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+        return D3DDDIFMT_X8R8G8B8;
+    case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        return D3DDDIFMT_A8B8G8R8;
+    case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        return D3DDDIFMT_A2B10G10R10;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        return D3DDDIFMT_A16B16G16R16F;
+    default:
+        return D3DDDIFMT_UNKNOWN;
+    }
+}
+
 static bool ImportKmdGpuVaBuffer(EpiVk12Device* d, EpiVk12Resource* r, uint64_t bytes)
 {
-    if (!r->kmdGpuVa || !bytes) return false;
+    if (!r->kmdGpuVa || !bytes || r->kmdCached) return false;
     VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
     bci.size = bytes;
     bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -91,15 +109,16 @@ static bool ImportKmdGpuVaBuffer(EpiVk12Device* d, EpiVk12Resource* r, uint64_t 
     return false;
 }
 
-static bool AttachKmdSurface(EpiVk12Device* d, EpiVk12Resource* r, uint64_t allocBytes, bool hasTrailer)
+static bool AttachKmdSurface(EpiVk12Device* d, EpiVk12Resource* r, uint64_t allocBytes, bool hasTrailer, bool cpuVisible)
 {
     const HRESULT hrRes = MakeKmdAllocResident(d, r->hAlloc);
     bool imported = false;
-    if (SUCCEEDED(hrRes)) {
+    if (SUCCEEDED(hrRes) && !r->kmdCached) {
         const HRESULT hrVa = MapKmdGpuVa(d, r->hAlloc, allocBytes, &r->kmdGpuVa);
         if (SUCCEEDED(hrVa) && r->kmdGpuVa) imported = ImportKmdGpuVaBuffer(d, r, allocBytes);
+        else EpiVk12Log("MapKmdGpuVa hAlloc=0x%X -> 0x%08X", r->hAlloc, (UINT)hrVa);
     }
-    if (hasTrailer || !imported) r->kmdMap = LockKmdAlloc(d, r->hAlloc);
+    if (cpuVisible && (hasTrailer || !imported)) r->kmdMap = LockKmdAlloc(d, r->hAlloc);
     if (hasTrailer && r->kmdMap && allocBytes >= EPI_SURFACE_TRAILER_BYTES) {
         r->trailer = reinterpret_cast<EPI_SURFACE_TRAILER*>(r->kmdMap + allocBytes - EPI_SURFACE_TRAILER_BYTES);
     }
@@ -111,46 +130,100 @@ static bool AttachKmdSurface(EpiVk12Device* d, EpiVk12Resource* r, uint64_t allo
 
 static bool CreateKmdSurfaceAlloc(EpiVk12Device* d, EpiVk12Resource* r, bool isPrimary, bool isShared)
 {
-    if (!d->um22 || !d->um22->pfnAllocateCb) return false;
+    if (!d->um22 || !d->um22->pfnAllocateCb || !r || r->hAlloc) return r && r->hAlloc != 0;
+    const D3DDDIFORMAT ddiFmt = EpiVk12DdiFormat(r->desc.Format);
+    if (ddiFmt == D3DDDIFMT_UNKNOWN) return false;
+
     const UINT w = (UINT)(r->desc.Width ? r->desc.Width : 1u);
     const UINT h = r->desc.Height ? r->desc.Height : 1u;
-    const bool hasTrailer = true;
-    const ULONG pitch = EpiSurfacePitch32(w);
-    const ULONG bytes = EpiSurfaceBytes32(w, h, hasTrailer ? 1 : 0);
+    const bool rgb32 = (r->fmtInfo.blockW == 1u && r->fmtInfo.blockBytes == 4u);
+    const ULONG pitch = rgb32 ? EpiSurfacePitch32(w)
+                              : (ULONG)EpiVk12AlignUp((uint64_t)w * (r->fmtInfo.blockBytes ? r->fmtInfo.blockBytes : 4u), 4u);
+    const ULONG rows = rgb32 ? EpiSurfaceRows(h) : h;
+    const ULONG rawBytes = pitch * rows;
+    const ULONG pixelBytes = (rawBytes + 0xFFFu) & ~0xFFFu;
+    if (pixelBytes == 0u) return false;
+
+    EPI_VK12_WARP_RES_DESC rd = {};
+    rd.Magic = EPI_VK12_WARP_MAGIC;
+    rd.Bytes = sizeof(rd);
+    rd.Blob.Dim = 3u; // D3D10DDIRESOURCE_TEXTURE2D
+    rd.Blob.Width = w;
+    rd.Blob.Height = h;
+    rd.Blob.Depth = 1u;
+    rd.Blob.Format = (UINT)r->desc.Format;
+    rd.Blob.Pitch = pitch;
+    rd.Blob.Bytes = rawBytes;
+    rd.Blob.ArraySize = 1u;
+    rd.Blob.MipLevels = 1u;
+    rd.Blob.Usage = 0u; // D3D10_DDI_USAGE_DEFAULT
+    rd.Blob.BindFlags = 0x28u; // D3D10_DDI_BIND_SHADER_RESOURCE (0x08) | D3D10_DDI_BIND_RENDER_TARGET (0x20)
+    rd.Blob.Samples = 1u;
+    rd.Blob.Rest[10] = 0x00280080u;
+
+    // Match epiumd_vk & epi_wddm (wddm/objects.inc) segment rules:
+    // - Primary surfaces live in non-CPU-visible VidMem (required by dxgkrnl for shareable primaries & DirectFlip).
+    // - Non-primary shared surfaces live in uncached CPU-visible Aperture with EPI_SURFACE_TRAILER so DWM/WARP
+    //   and Turnip share them cleanly with stamp-based coherence.
+    auto tryAlloc = [&](bool usePrimary, EPI_VK12_ALLOC_DESC& outAd, D3D12DDI_ALLOCATION_INFO_0022& outAi,
+                        D3D12DDICB_ALLOCATE_0022& outAlloc) -> HRESULT {
+        outAd = {};
+        outAd.Magic = EPI_VK12_ALLOC_MAGIC;
+        outAd.Flags = (usePrimary ? EPI_VK12_ALLOC_PRIMARY : (EPI_VK12_ALLOC_CPUVIS | EPI_VK12_ALLOC_TRAILER)) |
+                      (isShared ? EPI_VK12_ALLOC_SHARED : 0u);
+        outAd.Width = w;
+        outAd.Height = h;
+        outAd.Pitch = pitch;
+        outAd.Format = ddiFmt;
+        outAd.SizeBytes = pixelBytes + (usePrimary ? 0u : EPI_SURFACE_TRAILER_BYTES);
+
+        outAi = {};
+        outAi.pPrivateDriverData = &outAd;
+        outAi.PrivateDriverDataSize = sizeof(outAd);
+        if (usePrimary) outAi.Flags |= D3D12DDI_ALLOCATION_INFO_FLAGS_0022_PRIMARY;
+
+        outAlloc = {};
+        outAlloc.pPrivateDriverData = &rd;
+        outAlloc.PrivateDriverDataSize = sizeof(rd);
+        outAlloc.hResource = r->hRt.handle;
+        outAlloc.NumAllocations = 1;
+        outAlloc.pAllocationInfo = &outAi;
+        return d->um22->pfnAllocateCb(d->hRtDevice, &outAlloc);
+    };
 
     EPI_VK12_ALLOC_DESC ad = {};
-    ad.Magic = EPI_VK12_ALLOC_MAGIC;
-    ad.Flags = EPI_VK12_ALLOC_CPUVIS | EPI_VK12_ALLOC_TRAILER |
-               (isPrimary ? EPI_VK12_ALLOC_PRIMARY : 0u) |
-               (isShared ? EPI_VK12_ALLOC_SHARED : 0u);
-    ad.Width = w;
-    ad.Height = h;
-    ad.Pitch = pitch;
-    ad.Format = (r->desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || r->desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
-                    ? D3DDDIFMT_A8B8G8R8
-                    : D3DDDIFMT_A8R8G8B8;
-    ad.SizeBytes = bytes;
-
     D3D12DDI_ALLOCATION_INFO_0022 ai = {};
-    ai.pPrivateDriverData = &ad;
-    ai.PrivateDriverDataSize = sizeof(ad);
-    if (isPrimary) ai.Flags |= D3D12DDI_ALLOCATION_INFO_FLAGS_0022_PRIMARY;
-
     D3D12DDICB_ALLOCATE_0022 alloc = {};
-    alloc.hResource = r->hRt.handle;
-    alloc.NumAllocations = 1;
-    alloc.pAllocationInfo = &ai;
-
-    const HRESULT hr = d->um22->pfnAllocateCb(d->hRtDevice, &alloc);
+    bool usedPrimary = isPrimary;
+    HRESULT hr = tryAlloc(usedPrimary, ad, ai, alloc);
+    if ((FAILED(hr) || !ai.hAllocation) && usedPrimary) {
+        EpiVk12Log("pfnAllocateCb primary %ux%u fmt=%u -> 0x%08X; retrying shared aperture",
+                   w, h, (UINT)r->desc.Format, (UINT)hr);
+        usedPrimary = false;
+        hr = tryAlloc(false, ad, ai, alloc);
+    }
     if (FAILED(hr) || !ai.hAllocation) {
-        EpiVk12Log("pfnAllocateCb %ux%u bytes=%u -> 0x%08X", w, h, bytes, (UINT)hr);
+        EpiVk12Log("pfnAllocateCb %ux%u fmt=%u prim=%d sh=%d bytes=0x%X -> 0x%08X",
+                   w, h, (UINT)r->desc.Format, (int)usedPrimary, (int)isShared, ad.SizeBytes, (UINT)hr);
         return false;
     }
+
     r->hAlloc = ai.hAllocation;
     r->hKMResource = alloc.hKMResource;
     r->kmdPitch = pitch;
-    r->kmdBytes = bytes;
-    return AttachKmdSurface(d, r, bytes, hasTrailer);
+    r->kmdBytes = pixelBytes;
+    r->kmdAllocBytes = ad.SizeBytes;
+    r->isPrimary = usedPrimary;
+    r->isShared = isShared;
+
+    const bool hasTrailer = !usedPrimary;
+    const bool cpuVisible = !usedPrimary;
+    const bool usable = AttachKmdSurface(d, r, ad.SizeBytes, hasTrailer, cpuVisible);
+    EpiVk12LogVerbose("CreateKmdSurface %ux%u fmt=%u pitch=%u prim=%d sh=%d hAlloc=0x%X va=0x%llX imp=%d trailer=%d ok=%d",
+                      w, h, (UINT)r->desc.Format, pitch, (int)usedPrimary, (int)isShared,
+                      r->hAlloc, (unsigned long long)r->kmdGpuVa,
+                      (int)(r->kmdBuf != VK_NULL_HANDLE), (int)(r->trailer != nullptr), (int)usable);
+    return usable;
 }
 
 static uint64_t AllocSyntheticVa(EpiVk12Device* d, uint64_t sizeBytes)
@@ -265,7 +338,7 @@ static bool CreateVkBufferFor(EpiVk12Device* d, uint64_t bytes, bool hostVisible
     return true;
 }
 
-static bool CreateVkImageFor(EpiVk12Device* d, EpiVk12Resource* r)
+static bool CreateVkImageFor(EpiVk12Device* d, EpiVk12Resource* r, bool forceColorAttachment = false)
 {
     if (r->fmtInfo.vkFmt == 0u) {
         EpiVk12Log("Unsupported DXGI_FORMAT %u for texture %llux%u",
@@ -295,7 +368,9 @@ static bool CreateVkImageFor(EpiVk12Device* d, EpiVk12Resource* r)
     if (r->fmtInfo.isDepth || r->fmtInfo.isStencil || (r->desc.Flags & D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL)) {
         ici.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     } else if (r->fmtInfo.blockW == 1u) {
-        if (r->desc.Flags & D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET) ici.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        if (forceColorAttachment || (r->desc.Flags & D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET)) {
+            ici.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        }
         if (r->desc.Flags & D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS) ici.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
         ici.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
     }
@@ -390,6 +465,7 @@ static HRESULT APIENTRY Vk12CreateHeapAndResource(
         const bool readback = heap && (heap->desc.CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_BACK);
         const bool isPrimary = heap && ((heap->desc.Flags & D3D12DDI_HEAP_FLAG_PRIMARY) != 0);
         const bool isCross = (pCreateResource->Flags & D3D12DDI_RESOURCE_FLAG_0003_CROSS_ADAPTER) != 0;
+        const bool isSimul = (pCreateResource->Flags & D3D12DDI_RESOURCE_FLAG_0003_SIMULTANEOUS_ACCESS) != 0;
 
         if (r->isBuffer) {
             if (!CreateVkBufferFor(d, pCreateResource->Width, hostVis, readback,
@@ -406,12 +482,27 @@ static HRESULT APIENTRY Vk12CreateHeapAndResource(
                 heap->cpuMap = r->cpuMap;
             }
         } else {
-            if (!CreateVkImageFor(d, r)) {
+            if (!CreateVkImageFor(d, r, isPrimary)) {
                 r->~EpiVk12Resource();
                 return E_OUTOFMEMORY;
             }
-            if (isPrimary || isCross) {
-                (void)CreateKmdSurfaceAlloc(d, r, isPrimary, isCross);
+            const bool isDisplayable2D = (pCreateResource->ResourceType == D3D12DDI_RT_TEXTURE2D) &&
+                                         (pCreateResource->SampleDesc.Count <= 1u) &&
+                                         (pCreateResource->MipLevels <= 1u) &&
+                                         (pCreateResource->DepthOrArraySize <= 1u) &&
+                                         (EpiVk12DdiFormat(pCreateResource->Format) != D3DDDIFMT_UNKNOWN);
+            if (isPrimary || isCross || (isSimul && isDisplayable2D)) {
+                EpiVk12LogVerbose("CreateHeapAndResource KMD-surface %llux%u fmt=%u heapFlags=0x%X resFlags=0x%X",
+                                  (unsigned long long)pCreateResource->Width, pCreateResource->Height,
+                                  (UINT)pCreateResource->Format, heap ? (UINT)heap->desc.Flags : 0u,
+                                  (UINT)pCreateResource->Flags);
+                if (!CreateKmdSurfaceAlloc(d, r, isPrimary, /*isShared=*/true) && isPrimary) {
+                    EpiVk12Log("CreateHeapAndResource: primary KMD alloc failed");
+                    if (r->img) { d->vk.DestroyImage(d->dev, r->img, nullptr); r->img = VK_NULL_HANDLE; }
+                    if (r->mem) { d->vk.FreeMemory(d->dev, r->mem, nullptr); r->mem = VK_NULL_HANDLE; }
+                    r->~EpiVk12Resource();
+                    return E_OUTOFMEMORY;
+                }
                 if (pCreateHeap && heap) {
                     heap->isKmdBacked = (r->hAlloc != 0);
                     heap->hAlloc = r->hAlloc;
@@ -435,6 +526,7 @@ static void APIENTRY Vk12DestroyHeapAndResource(D3D12DDI_HDEVICE hDev, D3D12DDI_
 
     if (r) {
         if (r->hAlloc) {
+            if (!d->deviceLost && d->vk.DeviceWaitIdle) (void)d->vk.DeviceWaitIdle(d->dev);
             AcquireSRWLockExclusive(&d->devLock);
             for (auto it = d->kmdResources.begin(); it != d->kmdResources.end(); ++it) {
                 if (*it == r) { d->kmdResources.erase(it); break; }
@@ -450,7 +542,7 @@ static void APIENTRY Vk12DestroyHeapAndResource(D3D12DDI_HDEVICE hDev, D3D12DDI_
             if (r->kmdGpuVa && d->kt->pfnFreeGpuVirtualAddressCb) {
                 D3DDDICB_FREEGPUVIRTUALADDRESS fva = {};
                 fva.BaseAddress = r->kmdGpuVa;
-                fva.Size = r->kmdBytes;
+                fva.Size = r->kmdAllocBytes ? r->kmdAllocBytes : r->kmdBytes;
                 (void)d->kt->pfnFreeGpuVirtualAddressCb(d->hRtDevice.handle, &fva);
             }
             if (!r->kmdOpened && d->um22 && d->um22->pfnDeallocateCb) {
@@ -545,24 +637,50 @@ static HRESULT APIENTRY Vk12OpenHeapAndResource(
         r->kmdOpened = true;
         if (pOpen->NumAllocations > 0 && pOpen->pOpenAllocationInfo) {
             r->hAlloc = pOpen->pOpenAllocationInfo[0].hAllocation;
-            if (pOpen->pOpenAllocationInfo[0].PrivateDriverDataSize >= sizeof(EPI_VK12_ALLOC_DESC) &&
-                pOpen->pOpenAllocationInfo[0].pPrivateDriverData) {
-                const auto* ad = static_cast<const EPI_VK12_ALLOC_DESC*>(pOpen->pOpenAllocationInfo[0].pPrivateDriverData);
-                if (ad->Magic == EPI_VK12_ALLOC_MAGIC) {
-                    r->desc.ResourceType = D3D12DDI_RT_TEXTURE2D;
-                    r->desc.Width = ad->Width ? ad->Width : 1u;
-                    r->desc.Height = ad->Height ? ad->Height : 1u;
-                    r->desc.DepthOrArraySize = 1;
-                    r->desc.MipLevels = 1;
-                    r->desc.Format = (ad->Format == D3DDDIFMT_A8B8G8R8) ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
-                    r->desc.SampleDesc = { 1, 0 };
-                    r->desc.Flags = D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET;
-                    r->fmtInfo = EpiVk12GetFormatInfo((uint32_t)r->desc.Format);
+            const auto* ad = (pOpen->pOpenAllocationInfo[0].PrivateDriverDataSize >= sizeof(EPI_VK12_ALLOC_DESC) &&
+                              pOpen->pOpenAllocationInfo[0].pPrivateDriverData)
+                                 ? static_cast<const EPI_VK12_ALLOC_DESC*>(pOpen->pOpenAllocationInfo[0].pPrivateDriverData)
+                                 : nullptr;
+            if (ad && ad->Magic != EPI_VK12_ALLOC_MAGIC) ad = nullptr;
+            const auto* rd = (pOpen->PrivateDriverDataSize >= sizeof(EPI_VK12_WARP_RES_DESC) &&
+                              pOpen->pPrivateDriverData)
+                                 ? static_cast<const EPI_VK12_WARP_RES_DESC*>(pOpen->pPrivateDriverData)
+                                 : nullptr;
+            if (rd && rd->Magic != EPI_VK12_WARP_MAGIC) rd = nullptr;
+
+            if (ad || rd) {
+                r->desc.ResourceType = D3D12DDI_RT_TEXTURE2D;
+                r->desc.Width = rd ? (rd->Blob.Width ? rd->Blob.Width : 1u) : (ad->Width ? ad->Width : 1u);
+                r->desc.Height = rd ? (rd->Blob.Height ? rd->Blob.Height : 1u) : (ad->Height ? ad->Height : 1u);
+                r->desc.DepthOrArraySize = 1;
+                r->desc.MipLevels = 1;
+                if (rd) {
+                    r->desc.Format = static_cast<DXGI_FORMAT>(rd->Blob.Format);
+                    r->kmdPitch = rd->Blob.Pitch;
+                } else {
+                    switch (ad->Format) {
+                    case D3DDDIFMT_X8R8G8B8:     r->desc.Format = DXGI_FORMAT_B8G8R8X8_UNORM; break;
+                    case D3DDDIFMT_A8B8G8R8:     r->desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; break;
+                    case D3DDDIFMT_A2B10G10R10:  r->desc.Format = DXGI_FORMAT_R10G10B10A2_UNORM; break;
+                    case D3DDDIFMT_A16B16G16R16F:r->desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; break;
+                    default:                     r->desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM; break;
+                    }
                     r->kmdPitch = ad->Pitch;
-                    r->kmdBytes = ad->SizeBytes;
-                    (void)CreateVkImageFor(d, r);
-                    (void)AttachKmdSurface(d, r, ad->SizeBytes, (ad->Flags & EPI_VK12_ALLOC_TRAILER) != 0);
                 }
+                r->desc.SampleDesc = { 1, 0 };
+                r->desc.Flags = D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET | D3D12DDI_RESOURCE_FLAG_0003_SHADER_RESOURCE;
+                r->fmtInfo = EpiVk12GetFormatInfo((uint32_t)r->desc.Format);
+                r->kmdCached = ad && ((ad->Flags & EPI_VK12_ALLOC_CACHED) != 0);
+                const uint64_t allocBytes = ad ? (((uint64_t)ad->SizeBytes + 0xFFFu) & ~0xFFFULL)
+                                               : (((uint64_t)rd->Blob.Bytes + 0xFFFu) & ~0xFFFULL);
+                const bool hasTrailer = ad && ((ad->Flags & EPI_VK12_ALLOC_TRAILER) != 0) &&
+                                        allocBytes > EPI_SURFACE_TRAILER_BYTES;
+                const bool cpuVisible = ad && ((ad->Flags & EPI_VK12_ALLOC_CPUVIS) != 0);
+                r->kmdAllocBytes = (ULONG)allocBytes;
+                r->kmdBytes = (ULONG)(allocBytes - (hasTrailer ? EPI_SURFACE_TRAILER_BYTES : 0u));
+                r->isShared = true;
+                (void)CreateVkImageFor(d, r, true);
+                (void)AttachKmdSurface(d, r, allocBytes, hasTrailer, cpuVisible);
             }
         }
     }
@@ -640,10 +758,20 @@ static D3D12DDI_GPU_VIRTUAL_ADDRESS APIENTRY Vk12CheckResourceVirtualAddress(
 }
 
 static D3DKMT_HANDLE APIENTRY Vk12CheckResourceAllocationHandle(
-    D3D12DDI_HDEVICE, D3D10DDI_HRESOURCE hResource)
+    D3D12DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hResource)
 {
+    EpiVk12Device* d = Dev(hDev);
     auto* r = static_cast<EpiVk12Resource*>(hResource.pDrvPrivate);
-    return r ? r->hAlloc : 0u;
+    if (!r) return 0u;
+    if (!r->hAlloc && d && !r->isBuffer && r->img && r->hRt.handle &&
+        EpiVk12DdiFormat(r->desc.Format) != D3DDDIFMT_UNKNOWN) {
+        EpiVk12LogVerbose("CheckResourceAllocationHandle: lazy KMD surface alloc %llux%u fmt=%u",
+                          (unsigned long long)r->desc.Width, r->desc.Height, (UINT)r->desc.Format);
+        if (CreateKmdSurfaceAlloc(d, r, false, true)) {
+            r->imgDirtyToKmd = true;
+        }
+    }
+    return r->hAlloc;
 }
 
 static HRESULT APIENTRY Vk12MakeResident(D3D12DDI_HDEVICE, D3D12DDIARG_MAKERESIDENT_0001* p)

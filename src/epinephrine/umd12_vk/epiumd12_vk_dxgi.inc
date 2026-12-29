@@ -1,18 +1,42 @@
 // SPDX-License-Identifier: MIT
-// Epinephrine Vulkan-backed D3D12 UMD - DXGI base DDI table (DXGI1_4 / DXGI1_5).
+// Epinephrine Vulkan-backed D3D12 UMD - DXGI base DDI table (DXGI1_4 / DXGI1_5 / DXGI1_6_1).
 // Included by epiumd12_vk_dev.cpp.
 
 static HRESULT APIENTRY Vk12DxgiNotImpl() { return E_NOTIMPL; }
 static HRESULT APIENTRY Vk12DxgiOk() { return S_OK; }
 
+static HRESULT Vk12DxgiPresentCommon(EpiVk12Device* d, EpiVk12Resource* src, UINT flags)
+{
+    if (!d) return E_INVALIDARG;
+    if (d->deviceLost) return D3DDDIERR_DEVICEREMOVED;
+    if (src && !src->hAlloc && !src->isBuffer && src->img && src->hRt.handle &&
+        EpiVk12DdiFormat(src->desc.Format) != D3DDDIFMT_UNKNOWN) {
+        if (CreateKmdSurfaceAlloc(d, src, false, true)) src->imgDirtyToKmd = true;
+    }
+    if (src && src->img && src->imgDirtyToKmd) {
+        PublishKmdSurfaceImmediate(d, src);
+    }
+    if (d->vk.DeviceWaitIdle) {
+        const VkResult vr = d->vk.DeviceWaitIdle(d->dev);
+        if (vr == VK_ERROR_DEVICE_LOST) {
+            d->deviceLost = true;
+            return D3DDDIERR_DEVICEREMOVED;
+        }
+    }
+    const LONG n = InterlockedIncrement(&d->cntPresents);
+    if (n <= 8 || (n % 300) == 0) {
+        EpiVk12LogVerbose("DxgiPresent #%ld src=0x%X kmdBuf=%d fl=0x%X",
+                          n, src ? src->hAlloc : 0u, (int)(src && src->kmdBuf != VK_NULL_HANDLE), flags);
+    }
+    return d->deviceLost ? D3DDDIERR_DEVICEREMOVED : S_OK;
+}
+
 static HRESULT APIENTRY Vk12DxgiPresent(DXGI_DDI_ARG_PRESENT* p)
 {
     if (!p) return E_INVALIDARG;
     auto* d = reinterpret_cast<EpiVk12Device*>(p->hDevice);
-    if (d && d->deviceLost) return D3DDDIERR_DEVICEREMOVED;
-    if (d && d->vk.DeviceWaitIdle) (void)d->vk.DeviceWaitIdle(d->dev);
-    if (d) InterlockedIncrement(&d->cntPresents);
-    return S_OK;
+    auto* src = reinterpret_cast<EpiVk12Resource*>(p->hSurfaceToPresent);
+    return Vk12DxgiPresentCommon(d, src, p->Flags.Value);
 }
 
 static HRESULT APIENTRY Vk12DxgiPresent1(DXGI_DDI_ARG_PRESENT1* p)
@@ -20,10 +44,10 @@ static HRESULT APIENTRY Vk12DxgiPresent1(DXGI_DDI_ARG_PRESENT1* p)
     if (!p) return E_INVALIDARG;
     p->BackBufferMultiplicity = 1;
     auto* d = reinterpret_cast<EpiVk12Device*>(p->hDevice);
-    if (d && d->deviceLost) return D3DDDIERR_DEVICEREMOVED;
-    if (d && d->vk.DeviceWaitIdle) (void)d->vk.DeviceWaitIdle(d->dev);
-    if (d) InterlockedIncrement(&d->cntPresents);
-    return S_OK;
+    EpiVk12Resource* src = (p->SurfacesToPresent > 0 && p->phSurfacesToPresent)
+                               ? reinterpret_cast<EpiVk12Resource*>(p->phSurfacesToPresent[0].hSurface)
+                               : nullptr;
+    return Vk12DxgiPresentCommon(d, src, p->Flags.Value);
 }
 
 static HRESULT APIENTRY Vk12DxgiSetDisplayMode(DXGI_DDI_ARG_SETDISPLAYMODE* p)
@@ -41,8 +65,14 @@ static HRESULT APIENTRY Vk12DxgiResolveShared(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE
 {
     if (!p) return E_INVALIDARG;
     auto* d = reinterpret_cast<EpiVk12Device*>(p->hDevice);
-    if (d && d->vk.DeviceWaitIdle) (void)d->vk.DeviceWaitIdle(d->dev);
-    return (d && d->deviceLost) ? D3DDDIERR_DEVICEREMOVED : S_OK;
+    auto* r = reinterpret_cast<EpiVk12Resource*>(p->hResource);
+    if (!d) return E_INVALIDARG;
+    if (r && r->img && r->imgDirtyToKmd) PublishKmdSurfaceImmediate(d, r);
+    if (d->vk.DeviceWaitIdle) {
+        const VkResult vr = d->vk.DeviceWaitIdle(d->dev);
+        if (vr == VK_ERROR_DEVICE_LOST) d->deviceLost = true;
+    }
+    return d->deviceLost ? D3DDDIERR_DEVICEREMOVED : S_OK;
 }
 
 static HRESULT APIENTRY Vk12DxgiQueryResidency(DXGI_DDI_ARG_QUERYRESOURCERESIDENCY* p)

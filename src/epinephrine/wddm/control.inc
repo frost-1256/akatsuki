@@ -93,8 +93,8 @@ NTSTATUS APIENTRY EpiWddmEscape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_ESCA
             return STATUS_BUFFER_TOO_SMALL;
         }
         EPI_ESCAPE_GPU_INFO* info = static_cast<EPI_ESCAPE_GPU_INFO*>(p->pPrivateDriverData);
-        const EPI_SOC_PROFILE* soc = EpiDefaultSocProfile();
-        const EPI_PANEL_PROFILE* panel = EpiDefaultPanelProfile();
+        const EPI_SOC_PROFILE* soc = EpiActiveSocProfile(&g_EpiActiveProfiles);
+        const EPI_PANEL_PROFILE* panel = EpiActivePanelProfile(&g_EpiActiveProfiles);
         RtlZeroMemory(info, sizeof(*info));
         info->Magic = EPI_ESCAPE_MAGIC;
         info->Op = EPI_ESCAPE_QUERY_GPU_INFO;
@@ -107,7 +107,7 @@ NTSTATUS APIENTRY EpiWddmEscape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_ESCA
         info->GmemBase = soc->GmemBase;
         info->VaBits = soc->VaBits;
         info->MaxFreqHz = soc->MaxFreqHz;
-        info->Features = soc->Features;
+        info->Features = soc->Features | (W->PrrActive ? EPI_GPU_FEAT_SPARSE_PRR : 0u);
         info->SocId = soc->SocId;
         info->PanelId = panel->PanelId;
         if (soc->AdapterDesc != NULL)
@@ -227,13 +227,133 @@ NTSTATUS APIENTRY EpiWddmCancelCommand(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKA
     return STATUS_NOT_IMPLEMENTED;     // CancelCommandAware is not set (ROS)
 }
 
+VOID EpiWddmResetPofxF0(_In_opt_ EPI_WDDM* W)
+{
+    if (W != NULL) { KeClearEvent(&W->PofxF0Event); }
+}
+
+BOOLEAN EpiWddmWaitPofxF0(_In_opt_ EPI_WDDM* W, ULONG TimeoutMs)
+{
+    if (W == NULL) { return TRUE; }
+    LARGE_INTEGER due;
+    due.QuadPart = -10000LL * static_cast<LONGLONG>(TimeoutMs);
+    const NTSTATUS st = KeWaitForSingleObject(&W->PofxF0Event, Executive, KernelMode, FALSE, &due);
+    return (st == STATUS_SUCCESS) ? TRUE : FALSE;
+}
+
+static VOID EpiWddmRescan(_Inout_ EPI_WDDM* W);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID EpiW4bRefreshAfterWake(_Inout_ EPI_WDDM* W, _Out_ ULONG* OutPrecond)
+{
+    ULONG pre = 0xFFFFFFFFUL;
+    KeWaitForSingleObject(&W->ScanLock, Executive, KernelMode, FALSE, NULL);
+    EPI_W4B_STATE* s = &W->W4b;
+    if (s->Active && s->Vig0 && s->Ctl0 && s->Intf1)
+    {
+        pre = EpiW4bCheckHwPrecond(s->Vig0, s->Ctl0, s->Intf1, s->BootFbPa);
+    }
+    // A cold restore replaces any pre-suspend flip. Never race an ISR claim.
+    s->Disabled = TRUE;
+    if (pre == 0 && (s->Pending == EPI_W4B_IDLE ||
+        (W->Vsync && EpiW4bFinishFlip(s, &W->Vsync->CrtcAddress, EPI_W4B_BUSY_MS, TRUE))))
+    {
+        s->CurrentPa = s->BootFbPa;
+        s->Disabled = FALSE;
+    }
+    KeSetEvent(&W->ScanLock, 0, FALSE);
+    *OutPrecond = pre;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID EpiPofxCompleteG0md(_In_ EPI_WDDM* W, ULONG FState)
+{
+    if (W->Bdd != NULL)
+    {
+        (void)EpiDsiHandlePofxFState(W->Bdd->EpiDsiMut(), W->Dxgk, W->Pdo, EPI_POFX_COMP_G0MD, FState);
+    }
+    if (FState == 0u)
+    {
+        ULONG pre;
+        EpiW4bRefreshAfterWake(W, &pre);
+        HANDLE params = NULL, diag = NULL;
+        if (NT_SUCCESS(EpiOpenDiag(W->Pdo, &params, &diag)))
+        {
+            EpiSetDword(diag, L"PofxWakeW4bPrecond", pre);
+            ZwClose(diag);
+            ZwClose(params);
+        }
+        KeSetEvent(&W->PofxF0Event, 0, FALSE);
+        EpiWddmRescan(W);
+    }
+    if (W->Dxgk != NULL && W->Dxgk->DxgkCbCompleteFStateTransition != NULL)
+    {
+        W->Dxgk->DxgkCbCompleteFStateTransition(W->Dxgk->DeviceHandle, EPI_POFX_COMP_G0MD);
+    }
+}
+
+static VOID EpiPofxWorkItemCb(_In_ PDEVICE_OBJECT DeviceObject, _In_opt_ PVOID Context)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+    EPI_WDDM* W = static_cast<EPI_WDDM*>(Context);
+    if (W == NULL) { return; }
+    for (;;)
+    {
+        const LONG fState = InterlockedExchange(&W->PofxPendingFState, -1L);
+        if (fState >= 0)
+        {
+            EpiPofxCompleteG0md(W, static_cast<ULONG>(fState));
+        }
+        InterlockedExchange(&W->PofxWorkQueued, 0L);
+        if (InterlockedCompareExchange(&W->PofxPendingFState, -1L, -1L) >= 0 &&
+            InterlockedCompareExchange(&W->PofxWorkQueued, 1L, 0L) == 0L)
+        {
+            continue;
+        }
+        break;
+    }
+    KeSetEvent(&W->PofxWorkIdle, 0, FALSE);
+}
+
 NTSTATUS APIENTRY EpiWddmSetPowerComponentFState(IN_CONST_HANDLE DriverContext, UINT ComponentIndex, UINT FState)
 {
-    UNREFERENCED_PARAMETER(ComponentIndex);
-    UNREFERENCED_PARAMETER(FState);
     EPI_WDDM* W = EpiW(DriverContext);
-    if (W != NULL) { EpiDdi(W, EpiDdiSetPowerComponentFState); }
-    return STATUS_SUCCESS;             // no power components (NUMPOWERCOMPONENTS = 0)
+    if (W == NULL) { return STATUS_SUCCESS; }
+    EpiDdi(W, EpiDdiSetPowerComponentFState);
+    if (W->Bdd == NULL) { return STATUS_SUCCESS; }
+
+    // Non-display components (1..5) have DriverCompletesFStateTransition = 0 and perform zero hardware I/O;
+    // update state directly in non-paged memory so DISPATCH_LEVEL calls never touch PAGE code or mutexes.
+    if (ComponentIndex != EPI_POFX_COMP_G0MD)
+    {
+        EPI_POFX_STATE* pofx = &W->Bdd->EpiDsiMut()->Pofx;
+        (void)EpiPofxHandleSetFState(pofx, ComponentIndex, FState, NULL);
+        return STATUS_SUCCESS;
+    }
+
+    // Component 0 (G0MD) has DriverCompletesFStateTransition = 1: run synchronously at PASSIVE_LEVEL or
+    // hop to the pre-allocated IO_WORKITEM when invoked at DISPATCH_LEVEL.
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL)
+    {
+        EpiPofxCompleteG0md(W, FState);
+        return STATUS_SUCCESS;
+    }
+
+    InterlockedExchange(&W->PofxPendingFState, static_cast<LONG>(FState));
+    if (W->PofxWorkItem != NULL && InterlockedCompareExchange(&W->PofxWorkQueued, 1L, 0L) == 0L)
+    {
+        KeClearEvent(&W->PofxWorkIdle);
+        IoQueueWorkItem(W->PofxWorkItem, EpiPofxWorkItemCb, DelayedWorkQueue, W);
+    }
+    else if (W->PofxWorkItem == NULL)
+    {
+        if (FState == 0u) { KeSetEvent(&W->PofxF0Event, 0, FALSE); }
+        if (W->Dxgk != NULL && W->Dxgk->DxgkCbCompleteFStateTransition != NULL)
+        {
+            W->Dxgk->DxgkCbCompleteFStateTransition(W->Dxgk->DeviceHandle, EPI_POFX_COMP_G0MD);
+        }
+    }
+    return STATUS_SUCCESS;             // WDDM requires STATUS_SUCCESS from SetPowerComponentFState
 }
 
 NTSTATUS APIENTRY EpiWddmPowerRuntimeControlRequest(IN_CONST_HANDLE DriverContext, IN LPCGUID PowerControlCode,
@@ -241,14 +361,44 @@ NTSTATUS APIENTRY EpiWddmPowerRuntimeControlRequest(IN_CONST_HANDLE DriverContex
                                                     OUT OPTIONAL PVOID OutBuffer, IN SIZE_T OutBufferSize,
                                                     OUT OPTIONAL PSIZE_T BytesReturned)
 {
-    UNREFERENCED_PARAMETER(PowerControlCode);
+
     UNREFERENCED_PARAMETER(InBuffer);
     UNREFERENCED_PARAMETER(InBufferSize);
     UNREFERENCED_PARAMETER(OutBuffer);
     UNREFERENCED_PARAMETER(OutBufferSize);
     if (BytesReturned != NULL) { *BytesReturned = 0; }
     EPI_WDDM* W = EpiW(DriverContext);
-    if (W != NULL) { EpiDdi(W, EpiDdiPowerRuntimeControlRequest); }
+    if (W != NULL)
+    {
+        EpiDdi(W, EpiDdiPowerRuntimeControlRequest);
+        if (W->Bdd == NULL || PowerControlCode == NULL) { return STATUS_NOT_SUPPORTED; }
+        // GUIDs in Windows memory order. Keep this path resident even at DISPATCH_LEVEL.
+        static const UCHAR codes[][16] = {
+            {0xd4,0x49,0xa5,0xcb,0x3a,0xcf,0x5c,0x44,0x94,0x68,0x23,0x83,0xfd,0x52,0x31,0x16},
+            {0x1d,0x9c,0x92,0x6c,0x76,0x7d,0x38,0x45,0x93,0xad,0x44,0x9d,0xc9,0xfd,0xc2,0x39},
+            {0x21,0x96,0x9d,0x0a,0x21,0xbc,0xd4,0x4d,0xa0,0xfc,0xd9,0x76,0xe4,0x28,0xf7,0x38}
+        };
+        const UCHAR* bytes = reinterpret_cast<const UCHAR*>(PowerControlCode);
+        EPI_POFX_REQUEST request = EpiPofxUnknown;
+        for (UINT i = 0; i < RTL_NUMBER_OF(codes); ++i)
+        {
+            UINT j = 0;
+            while (j < 16 && bytes[j] == codes[i][j]) { ++j; }
+            if (j == 16) { request = static_cast<EPI_POFX_REQUEST>(i + 1); break; }
+        }
+        auto* pofx = &W->Bdd->EpiDsiMut()->Pofx;
+        if (request != EpiPofxStopped && request != EpiPofxUnknown && EpiPofxGetNumComponents(pofx) &&
+            (!W->Dxgk || !W->Dxgk->DxgkCbSetPowerComponentActive)) { return STATUS_NOT_SUPPORTED; }
+        if (EpiPofxHandleControlRequest(pofx, request))
+        {
+            if (W->Dxgk->DxgkCbSetPowerComponentLatency)
+            {
+                W->Dxgk->DxgkCbSetPowerComponentLatency(W->Dxgk->DeviceHandle, EPI_POFX_COMP_G0MD, 0ULL);
+            }
+            W->Dxgk->DxgkCbSetPowerComponentActive(W->Dxgk->DeviceHandle, EPI_POFX_COMP_G0MD);
+        }
+        if (request != EpiPofxUnknown) { return STATUS_SUCCESS; }
+    }
     return STATUS_NOT_SUPPORTED;
 }
 

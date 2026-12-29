@@ -216,13 +216,14 @@ static NTSTATUS GmuGxSlumber(GMU_TEST* S, HANDLE Params, volatile ULONG* Cc,
     st=GmuGxStep(Params,0x7D3,T);
     if (NT_SUCCESS(st))
     {
-        WRITE_REGISTER_ULONG(halt,3);
-        st=GmuGxWait(ack,3,3,10,1000,&T->HaltPolls[1],&T->HaltAck[1]);
+        WRITE_REGISTER_ULONG(halt,2);
+        st=GmuGxWait(ack,2,2,10,1000,&T->HaltPolls[1],&T->HaltAck[1]);
     }
     if (!NT_SUCCESS(st) && NT_SUCCESS(T->HaltStatus)) { T->HaltStatus=st; }
-    // Keep both requests asserted through PREPARE_SLUMBER. Never power down a live bus.
+    // The GMU needs DDR access to consume PREPARE_SLUMBER from the HFI ring.
     if (!NT_SUCCESS(T->HaltStatus)) { return T->HaltStatus; }
     GmuGxStep(Params,0x7D4,T);
+    WRITE_REGISTER_ULONG(halt,0);
     st=GmuGxStep(Params,0x7D5,T);
     if (NT_SUCCESS(st))
     {
@@ -246,7 +247,15 @@ static NTSTATUS GmuGxSlumber(GMU_TEST* S, HANDLE Params, volatile ULONG* Cc,
         T->QueueEmpty[q]=h[10]==h[11] ? 1 : 0;
     }
     GmuHfiQueues(S,Hfi,7); GmuGxSnap(S,Cc,T,2);
-    return T->BusyStatus;
+    if (!NT_SUCCESS(T->BusyStatus)) { return T->BusyStatus; }
+
+    // Firmware is idle. Hold clients and arbiter through reset until GX is off.
+    WRITE_REGISTER_ULONG(halt,1);
+    T->HaltStatus=GmuGxWait(ack,1,1,10,1000,&T->HaltPolls[0],&T->HaltAck[0]);
+    if (!NT_SUCCESS(T->HaltStatus)) { return T->HaltStatus; }
+    WRITE_REGISTER_ULONG(halt,3);
+    T->HaltStatus=GmuGxWait(ack,3,3,10,1000,&T->HaltPolls[1],&T->HaltAck[1]);
+    return T->HaltStatus;
 }
 static BOOLEAN GmuGxRpmhStop(GMU_TEST* S, HANDLE Params, GMU_GX_TRACE* T)
 {

@@ -136,6 +136,15 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW,
     EpiW4bOpen(W, Res, W4bFlip);
     W->ZeroPagePa = (ULONGLONG)MmGetPhysicalAddress(W->ZeroPage).QuadPart;   // ExAllocatePool2 zeroed it
     EpiW2Cache(W->ZeroPage,PAGE_SIZE,FALSE);
+    W->PrrActive = FALSE;
+    {
+        EPI_PRR_STATUS prr = {};
+        if (EpiSmmuQueryLastPrr(&prr) && prr.Supported != 0u && prr.TzLocked == 0u && prr.PrrPa != 0ULL)
+        {
+            W->ZeroPagePa = prr.PrrPa;
+            W->PrrActive = TRUE;
+        }
+    }
     W->T.ZeroPagePaLow = (ULONG)W->ZeroPagePa;
     W->T.ZeroPagePaHigh = (ULONG)(W->ZeroPagePa >> 32);
     W->T.VidMemBytes = (ULONG)W->VidMemSize;
@@ -149,6 +158,11 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW,
     KeInitializeEvent(&W->WorkerIdle, NotificationEvent, TRUE);
     KeInitializeEvent(&W->WorkEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&W->ScanLock, SynchronizationEvent, TRUE);
+    KeInitializeEvent(&W->PofxWorkIdle, NotificationEvent, TRUE);
+    KeInitializeEvent(&W->PofxF0Event, NotificationEvent, TRUE);
+    W->PofxPendingFState = -1L;
+    W->PofxWorkQueued = 0L;
+    W->PofxWorkItem = (W->Pdo != NULL) ? IoAllocateWorkItem(W->Pdo) : NULL;
     KeInitializeDpc(&W->FlipDpc, EpiWddmFlipDpc, W);
 
     OBJECT_ATTRIBUTES oa;
@@ -189,6 +203,7 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW,
     }
     if (!NT_SUCCESS(st))
     {
+        if (W->PofxWorkItem != NULL) { IoFreeWorkItem(W->PofxWorkItem); W->PofxWorkItem = NULL; }
         EpiW4bClose(W);
         if (ownsVidMem && W->VidMem != NULL && W->W4b.SafeToFreeVidMem)
         {
@@ -224,6 +239,12 @@ VOID EpiWddmStop(_Inout_ EPI_WDDM** ppW)
     }
     KeRemoveQueueDpc(&W->FlipDpc);
     KeFlushQueuedDpcs();
+    if (W->PofxWorkItem != NULL)
+    {
+        KeWaitForSingleObject(&W->PofxWorkIdle, Executive, KernelMode, FALSE, NULL);
+        IoFreeWorkItem(W->PofxWorkItem);
+        W->PofxWorkItem = NULL;
+    }
     EpiW4bClose(W);
     EpiW3ForgetAfterStop();   // the worker is gone
     EpiPtCacheFlush(W);

@@ -5,16 +5,28 @@
 static BOOL APIENTRY VkFlush(D3D10DDI_HDEVICE hDev, UINT /*contextType*/, UINT /*flags*/)
 {
     EpiVkDevice* d = Dev(hDev);
-    bool needsSync = false;
-    for (EpiVkResource* r : d->kmdResources) {
+    ReapCompletedSlots(d);
+    EpiVkFlushPlan plan = {};
+    for (const EpiVkResource* r : d->kmdResources) {
         const bool shared = r->b.kmdOpened || (r->miscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0;
-        if (r->b.imgDirtyToKmd && (shared || !r->b.kmdBuf)) { needsSync = true; break; }
-        // Shared surfaces read by GPU work or lacking a trailer stamp require completion + invalidation at Flush so
-        // external processes (DWM/GDI/WARP) cannot race GPU reads or leave stale unstamped copies.
-        if (shared && (r->b.lastUse > d->completed || !HasStamp(r->b))) { needsSync = true; break; }
+        const EpiVkFlushSurface s = { shared, r->b.imgDirtyToKmd, r->b.kmdBuf != VK_NULL_HANDLE, r->b.lastUse, r->b.stampSerial };
+        EpiVkPlanFlushStep(plan, s, d->completed);
+        if (plan.action == EpiVkFlushAction::PublishAndWait) break;
     }
-    if (needsSync) (void)PublishAndSubmit(d, "flush");
-    else (void)SubmitAsync(d, "flush");
+    if (plan.action == EpiVkFlushAction::PublishAndWait) {
+        (void)PublishAndSubmit(d, "flush");
+    } else {
+        (void)SubmitAsync(d, "flush");
+        if (plan.action == EpiVkFlushAction::WaitSharedSerial && !d->deviceLost) {
+            EnsureSerialDone(d, plan.waitSerial, "flush");
+        }
+        // Unstamped shared surfaces may be written externally (GDI/WARP) between flushes; mark dirty so the next
+        // read refreshes them without forcing a GPU wait when idle.
+        for (EpiVkResource* r : d->kmdResources) {
+            const bool shared = r->b.kmdOpened || (r->miscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0;
+            if (shared && !HasStamp(r->b)) r->b.kmdDirtyToImg = true;
+        }
+    }
     return !d->deviceLost;
 }
 
@@ -101,9 +113,10 @@ static bool ReserveBltImage(EpiVkDevice* d, VkFormat format, UINT width, UINT he
 {
     if (d->bltImg && d->bltImgFmt == format && d->bltImgW >= width && d->bltImgH >= height) return true;
     Discard(d, VK_OBJECT_TYPE_IMAGE, d->bltImg);
-    Discard(d, VK_OBJECT_TYPE_DEVICE_MEMORY, d->bltImgMem);
+    DiscardSubAlloc(d, d->bltImgAlloc);
     d->bltImgUse = EpiVkUse();
     VkImageCreateInfo ci = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+    ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     ci.imageType = VK_IMAGE_TYPE_2D;
     ci.format = format;
     ci.extent = { width, height, 1 };
@@ -115,16 +128,18 @@ static bool ReserveBltImage(EpiVkDevice* d, VkFormat format, UINT width, UINT he
     if (vr == VK_SUCCESS) {
         VkMemoryRequirements mr = {};
         d->vk.GetImageMemoryRequirements(d->dev, d->bltImg, &mr);
-        VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
-        ai.allocationSize = mr.size;
-        ai.memoryTypeIndex = FindMemType(d->memProps, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        vr = d->vk.AllocateMemory(d->dev, &ai, nullptr, &d->bltImgMem);
-        if (vr == VK_SUCCESS) vr = d->vk.BindImageMemory(d->dev, d->bltImg, d->bltImgMem, 0);
+        const uint32_t memType = FindMemType(d->memProps, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        d->bltImgAlloc = AllocSubAlloc(d, mr, memType, EpiVkMemClass::OptimalImage, /*hostMap=*/false);
+        if (!d->bltImgAlloc.Valid()) {
+            vr = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        } else {
+            vr = d->vk.BindImageMemory(d->dev, d->bltImg, reinterpret_cast<VkDeviceMemory>(d->bltImgAlloc.memHandle), d->bltImgAlloc.offset);
+        }
     }
     if (vr != VK_SUCCESS) {
         EpiVkLog("no image for presents %ux%u vk=%u -> %d", width, height, (UINT)format, (int)vr);
         Discard(d, VK_OBJECT_TYPE_IMAGE, d->bltImg);
-        Discard(d, VK_OBJECT_TYPE_DEVICE_MEMORY, d->bltImgMem);
+        DiscardSubAlloc(d, d->bltImgAlloc);
         return false;
     }
     d->bltImgFmt = format;
@@ -169,6 +184,7 @@ static bool RecordPresentCopy(EpiVkDevice* d, EpiVkResource* dst, EpiVkResource*
 
     if (!BeginTransfer(d, t.kmdBuf ? &t.kmdUse : nullptr, use)) return false;
     Touch(d, s, false);
+    if (t.kmdBuf) Touch(d, t, true);
     VkBufferImageCopy reg = {};
     reg.bufferOffset = t.kmdBuf ? (uint64_t)p.y * t.kmdPitch + (uint64_t)p.x * 4u : d->bltStore.offset;
     reg.bufferRowLength = (t.kmdBuf ? t.kmdPitch : pitch) / 4u;

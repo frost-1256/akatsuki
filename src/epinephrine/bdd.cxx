@@ -12,6 +12,8 @@
 #include "epi_present.hxx"
 #include "epi_wddm.hxx"
 
+EPI_ACTIVE_PROFILES g_EpiActiveProfiles = {};
+
 #pragma code_seg("PAGE")
 
 
@@ -73,6 +75,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
     RtlCopyMemory(&m_DxgkInterface, pDxgkInterface, sizeof(m_DxgkInterface));
     RtlZeroMemory(m_CurrentModes, sizeof(m_CurrentModes));
     m_CurrentModes[0].DispInfo.TargetId = D3DDDI_ID_UNINITIALIZED;
+    g_EpiMdssGuard.Init(true);
 
     // Get device information from OS.
     NTSTATUS Status = m_DxgkInterface.DxgkCbGetDeviceInformation(m_DxgkInterface.DeviceHandle, &m_DeviceInfo);
@@ -81,6 +84,23 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
         BDD_LOG_ASSERTION1("DxgkCbGetDeviceInformation failed with status 0x%I64x",
                            Status);
         return Status;
+    }
+
+    // Milestone M6 Phase 6-3: Resolve active SoC & panel profiles (PnP HWID -> ACPI _DSD -> Registry override).
+    EpiQueryAcpiDsdAndResolve(m_DeviceInfo.PhysicalDeviceObject, NULL, NULL, &g_EpiActiveProfiles);
+    {
+        HANDLE hProfParams = NULL, hProfDiag = NULL;
+        if (NT_SUCCESS(EpiOpenDiag(m_DeviceInfo.PhysicalDeviceObject, &hProfParams, &hProfDiag)))
+        {
+            EpiSetDword(hProfDiag, L"ProfileSocId", g_EpiActiveProfiles.Soc.SocId);
+            EpiSetDword(hProfDiag, L"ProfilePanelId", g_EpiActiveProfiles.Panel.PanelId);
+            EpiSetDword(hProfDiag, L"ProfileSocSource", g_EpiActiveProfiles.SocSource);
+            EpiSetDword(hProfDiag, L"ProfilePanelSource", g_EpiActiveProfiles.PanelSource);
+            EpiSetDword(hProfDiag, L"ProfileDsdMask", g_EpiActiveProfiles.DsdAppliedMask);
+            EpiSetDword(hProfDiag, L"ProfileFallback", g_EpiActiveProfiles.ValidationFallback);
+            ZwClose(hProfDiag);
+            ZwClose(hProfParams);
+        }
     }
 
     // Ignore return value, since it's not the end of the world if we failed to write these values to the registry
@@ -214,12 +234,49 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
         // EpiDynamicRefresh: 0 = 60 Hz only, 1 = also offer 90 / 120 Hz if the DSI link can carry them (default),
         // 2 = offer all three whatever the link can carry, this start only (test).
         ULONG refresh = 0;
+        // Milestone C (W-7b-2): Device Parameters\EpiDeepStandby (0=OFF default, 1=C1 PoFx probe, 2=C2 one-shot, 3=C3 persistent).
+        EPI_POFX_STATE pofxInit;
+        EpiPofxInit(&pofxInit, EPI_DEEP_STANDBY_OFF, 0u, 0u);
         if (NT_SUCCESS(EpiOpenDiag(m_DeviceInfo.PhysicalDeviceObject, &hParams, &hDiag)))
         {
             mode = EpiQueryDword(hParams, L"EpiBrightness", 0);
             level = EpiQueryDword(hParams, L"EpiBrightTest", 0);
             panelPwr = EpiQueryDword(hParams, L"EpiPanelPower", 1);
             refresh = EpiQueryDword(hParams, L"EpiDynamicRefresh", 1);
+            const ULONG dsMode = EpiQueryDword(hParams, L"EpiDeepStandby", EPI_DEEP_STANDBY_OFF);
+            const ULONG dsStrikes = EpiQueryDword(hParams, L"EpiDeepStandbyStrikes", 0);
+            const ULONG dsInProg = EpiQueryDword(hParams, L"EpiDeepStandbyInProgress", 0);
+            EpiPofxInit(&pofxInit, dsMode, dsStrikes, dsInProg);
+            if (EpiPofxCheckBootStrike(&pofxInit))
+            {
+                const NTSTATUS modeWrite = EpiSetDword(hParams, L"EpiDeepStandby", pofxInit.Mode);
+                EpiSetDword(hParams, L"EpiDeepStandbyStrikes", pofxInit.Strikes);
+                // Keep a failed C1 marker until OFF is durable.
+                if (dsMode != EPI_DEEP_STANDBY_POFX_PROBE ||
+                    (NT_SUCCESS(modeWrite) && NT_SUCCESS(ZwFlushKey(hParams))))
+                {
+                    EpiSetDword(hParams, L"EpiDeepStandbyInProgress", pofxInit.InProgress);
+                    ZwFlushKey(hParams);
+                }
+            }
+            else if (pofxInit.Mode == EPI_DEEP_STANDBY_POFX_PROBE)
+            {
+                // Fail closed if the next boot cannot detect an interrupted probe.
+                if (NT_SUCCESS(EpiSetDword(hParams, L"EpiDeepStandbyInProgress", 1)) &&
+                    NT_SUCCESS(ZwFlushKey(hParams)))
+                {
+                    pofxInit.InProgress = 1u;
+                }
+                else
+                {
+                    EpiPofxInit(&pofxInit, EPI_DEEP_STANDBY_OFF, dsStrikes, 0u);
+                }
+            }
+            EpiSetDword(hDiag, L"DeepStandbyMode", pofxInit.Mode);
+            EpiSetDword(hDiag, L"DeepStandbyNumComp", EpiPofxGetNumComponents(&pofxInit));
+            EpiSetDword(hDiag, L"DeepStandbyStrikes", pofxInit.Strikes);
+            EpiSetDword(hDiag, L"DeepStandbyAutoDisabled", pofxInit.AutoDisabled);
+            EpiSetDword(hDiag, L"DeepStandbyLastReason", pofxInit.LastReason);
             if (refresh == 2)
             {
                 // One shot: only when the reset is on disk, so that a bad mode cannot come back at the next boot.
@@ -239,13 +296,15 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
         {
             refresh = 0;
         }
-        if (mode == 1 || mode == 2 || panelPwr != 0 || refresh != 0 || (level != 0 && level <= EPI_BL_MAX_LEVEL))
+        if (mode == 1 || mode == 2 || panelPwr != 0 || refresh != 0 || pofxInit.Mode >= EPI_DEEP_STANDBY_POFX_PROBE ||
+            (level != 0 && level <= EPI_BL_MAX_LEVEL))
         {
             NTSTATUS dst = EpiDsiStart(&m_Dsi, &m_EpiRes);
+            m_Dsi.Pofx = pofxInit;
             m_Dsi.Enabled = (m_Dsi.Ready && (mode == 1 || mode == 2)) ? TRUE : FALSE;
             m_Dsi.PanelPowerEnabled = (m_Dsi.Ready && panelPwr != 0) ? TRUE : FALSE;
-            EpiTrace(L"DsiStart st%X ready%u bl%u pp%u", (ULONG)dst, (ULONG)m_Dsi.Ready,
-                     (ULONG)m_Dsi.Enabled, (ULONG)m_Dsi.PanelPowerEnabled);
+            EpiTrace(L"DsiStart st%X ready%u bl%u pp%u ds%u", (ULONG)dst, (ULONG)m_Dsi.Ready,
+                     (ULONG)m_Dsi.Enabled, (ULONG)m_Dsi.PanelPowerEnabled, m_Dsi.Pofx.Mode);
             if (NT_SUCCESS(dst))
             {
                 if (refresh != 0 && NT_SUCCESS(EpiOpenDiag(m_DeviceInfo.PhysicalDeviceObject, &hParams, &hDiag)))
@@ -257,6 +316,25 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
                 EpiDsiStartRefresh(&m_Dsi, &m_EpiRes, refresh);
                 EpiTrace(L"Link boost%X step%u det%X mdp%u kHz div%u sent%u us of %u", m_Dsi.BoostStatus, m_Dsi.BoostStep,
                          m_Dsi.BoostDetail, m_Dsi.MdpKhz, m_Dsi.PllOutDiv, m_Dsi.MeasuredUs, m_Dsi.PeriodUs);
+                // Milestone C (W-7b-2): Capture golden MDSS/DPU/DSC/DSI0/PHY/PLL snapshot AFTER 687 Mbps boost
+                // into non-paged heap (m_Dsi.MdssSnap, never on stack). Zero extra MMIO when EpiDeepStandby == 0.
+                if (m_Dsi.Ready && m_Dsi.Pofx.Mode >= EPI_DEEP_STANDBY_POFX_PROBE)
+                {
+                    NTSTATUS snapSt = STATUS_UNSUCCESSFUL;
+                    if (NT_SUCCESS(EpiOpenDiag(m_DeviceInfo.PhysicalDeviceObject, &hParams, &hDiag)))
+                    {
+                        snapSt = EpiDsiCaptureGoldenSnapshot(&m_Dsi, &m_EpiRes, hDiag);
+                        ZwClose(hDiag);
+                        ZwClose(hParams);
+                    }
+                    else
+                    {
+                        snapSt = EpiDsiCaptureGoldenSnapshot(&m_Dsi, &m_EpiRes, NULL);
+                    }
+                    const ULONG snapLines = (m_Dsi.MdssSnap != NULL && m_Dsi.MdssSnap->Valid != 0u) ? m_Dsi.MdssSnap->Lines : 0u;
+                    EpiTrace(L"MdssSnap st%X rc%u lines%u ds%u ncomp%u", (ULONG)snapSt, m_Dsi.MdssSnapStatus,
+                             snapLines, m_Dsi.Pofx.Mode, EpiPofxGetNumComponents(&m_Dsi.Pofx));
+                }
             }
             if (m_Panel.Valid && (m_Dsi.RefreshMask & ~EPI_REFRESH_60) != 0)
             {
@@ -415,13 +493,74 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetPowerState(_In_  ULONG              HardwareUi
         const DEVICE_POWER_STATE prev = m_MonitorPowerState;
         m_MonitorPowerState = DevicePowerState;
         NTSTATUS pst = STATUS_SUCCESS;
-        if (m_Dsi.PanelPowerEnabled)
+        if (DevicePowerState != PowerDeviceD0)
         {
-            pst = EpiDsiSetPanelPower(&m_Dsi, DevicePowerState == PowerDeviceD0);
+            // Milestone C (W-7b-2): Mode 2 (one-shot) or Mode 3 (persistent) with registered PoFx & golden snapshot.
+            // Mode 0 (OFF) and Mode 1 (Stage C1 probe) stay 100% on the proven W-7b-1 panel-off path!
+            if (DevicePowerState == PowerDeviceD3 && EpiPofxShouldCollapseOnStandby(&m_Dsi.Pofx) && m_Dsi.Pofx.RegisteredWithDxgk != 0u &&
+                m_Dsi.MdssSnap != NULL && m_Dsi.MdssSnap->Valid != 0u)
+            {
+                m_Dsi.VsyncWasEnabled = (InterlockedCompareExchange(&m_Vsync.Enabled, 0, 0) != 0) ? TRUE : FALSE;
+                if (m_Dsi.VsyncWasEnabled) { (void)EpiVsyncControl(&m_Vsync, FALSE); }
+                else { EpiVsyncPowerDown(&m_Vsync); }
+                pst = EpiDsiEnterDeepStandby(&m_Dsi, &m_DxgkInterface, m_DeviceInfo.PhysicalDeviceObject);
+                if (DevicePowerState == PowerDeviceD3 && NT_SUCCESS(pst) &&
+                    m_DxgkInterface.DxgkCbSetPowerComponentIdle != NULL && EpiPofxChangeRef(&m_Dsi.Pofx, false))
+                {
+                    if (m_DxgkInterface.DxgkCbSetPowerComponentLatency != NULL)
+                    {
+                        m_DxgkInterface.DxgkCbSetPowerComponentLatency(
+                            m_DxgkInterface.DeviceHandle, EPI_POFX_COMP_G0MD, 10000000ULL);
+                    }
+                    m_DxgkInterface.DxgkCbSetPowerComponentIdle(m_DxgkInterface.DeviceHandle, EPI_POFX_COMP_G0MD);
+                }
+            }
+            else if (m_Dsi.PanelPowerEnabled)
+            {
+                pst = EpiDsiSetPanelPower(&m_Dsi, FALSE);
+            }
         }
-        EpiTrace(L"PwrMon u%u D%u->D%u st%X ctrl%X off%u on%u",
+        else
+        {
+            // Active can synchronously finish F0. Preserve the need to restore vsync.
+            const bool restoring = !EpiMdssGuardIsPowered(&g_EpiMdssGuard) ||
+                m_Dsi.Pofx.FState[EPI_POFX_COMP_G0MD] != 0u || m_Dsi.Pofx.TeardownPrepared != 0u;
+            const BOOLEAN wasInF1 = (m_Dsi.Pofx.FState[EPI_POFX_COMP_G0MD] != 0u) ? TRUE : FALSE;
+            if (m_Dsi.Pofx.RegisteredWithDxgk != 0u && m_DxgkInterface.DxgkCbSetPowerComponentActive != NULL &&
+                EpiPofxChangeRef(&m_Dsi.Pofx, true))
+            {
+                if (wasInF1) { EpiWddmResetPofxF0(m_Wddm); }
+                if (m_DxgkInterface.DxgkCbSetPowerComponentLatency != NULL)
+                {
+                    m_DxgkInterface.DxgkCbSetPowerComponentLatency(
+                        m_DxgkInterface.DeviceHandle, EPI_POFX_COMP_G0MD, 0ULL);
+                }
+                m_DxgkInterface.DxgkCbSetPowerComponentActive(m_DxgkInterface.DeviceHandle, EPI_POFX_COMP_G0MD);
+                if (wasInF1) { (void)EpiWddmWaitPofxF0(m_Wddm, 2000u); }
+            }
+            if (restoring)
+            {
+                // Fallback for rapid D3->D0 double-tap inside PoFx's residency window (when FState[0] stayed 0
+                // so PoFx skipped SetPowerComponentFState(0, 0), leaving TeardownPrepared == 1).
+                if (m_Dsi.Pofx.TeardownPrepared != 0u)
+                {
+                    pst = EpiDsiExitDeepStandby(&m_Dsi, m_DeviceInfo.PhysicalDeviceObject, EPI_VIG0_BOOT_FB_PA);
+                }
+                if (EpiMdssGuardIsPowered(&g_EpiMdssGuard) && m_Dsi.VsyncWasEnabled)
+                {
+                    (void)EpiVsyncControl(&m_Vsync, TRUE);
+                    m_Dsi.VsyncWasEnabled = FALSE;
+                }
+            }
+            else if (m_Dsi.PanelPowerEnabled)
+            {
+                pst = EpiDsiSetPanelPower(&m_Dsi, TRUE);
+            }
+        }
+        EpiTrace(L"PwrMon u%u D%u->D%u st%X ctrl%X off%u on%u ds%u reg%u f0%u",
                  HardwareUid, (ULONG)prev - 1, (ULONG)DevicePowerState - 1, (ULONG)pst,
-                 m_Dsi.LastCtrlOnWake, m_Dsi.PowerOffs, m_Dsi.PowerOns);
+                 m_Dsi.LastCtrlOnWake, m_Dsi.PowerOffs, m_Dsi.PowerOns,
+                 m_Dsi.Pofx.Mode, m_Dsi.Pofx.RegisteredWithDxgk, m_Dsi.Pofx.FState[EPI_POFX_COMP_G0MD]);
         return STATUS_SUCCESS;
     }
 }
@@ -1042,6 +1181,12 @@ NTSTATUS BASIC_DISPLAY_DRIVER::GetScanLine(_Inout_ DXGKARG_GETSCANLINE* pGetScan
     {
         return STATUS_INVALID_PARAMETER;
     }
+    if (!EpiMdssGuardIsPowered(&g_EpiMdssGuard))
+    {
+        pGetScanLine->InVerticalBlank = TRUE;
+        pGetScanLine->ScanLine = m_CurrentModes[0].DispInfo.Height;
+        return STATUS_SUCCESS;
+    }
     BOOLEAN inVBlank = FALSE;
     UINT line = 0;
     NTSTATUS st = EpiVsyncScanLine(&m_Vsync, &inVBlank, &line);
@@ -1055,11 +1200,12 @@ BOOLEAN BASIC_DISPLAY_DRIVER::InterruptRoutine(_In_  ULONG MessageNumber)
     // Epinephrine W-3b-0 (section 9.21.97): the GPU first (EpiGpuIsr checks GDSCR/HM before GX MMIO when armed), then the INTF1
     // frame interrupt in hardware VSync mode (WP2b-3e). Both are asked every time: whether IRQ 332 and the MDP
     // interrupt share a line is not known.
+    // Anti-SError invariant (W-7b-2): NEVER touch MDSS/INTF1 MMIO when MdssPowered == 0!
     ULONG64 qpc = 0;
     const ULONGLONG t0 = KeQueryInterruptTimePrecise(&qpc);
     EPI_GPU_ISR_RESULT gpuResult = {};
     const BOOLEAN gpu = EpiGpuIsr(&gpuResult);
-    const BOOLEAN vsync = EpiVsyncIsr(&m_Vsync);
+    const BOOLEAN vsync = EpiMdssGuardIsPowered(&g_EpiMdssGuard) ? EpiVsyncIsr(&m_Vsync) : FALSE;
     EpiWddmIsrRecord(MessageNumber, gpu, vsync, &gpuResult, t0);
     return (gpu || vsync) ? TRUE : FALSE;
 }

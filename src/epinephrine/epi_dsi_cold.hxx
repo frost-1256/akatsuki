@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Epinephrine (Akatsuki Project) - Milestone C:
 //   1. RM692E5 Visionox <DSIInitSequence> exact 106-command table & LP DMA chunker (W-7b-2 R5)
-//   2. EpiDeepStandby 0/1/2 boot-strike & rollback state machine (W-7b-2 safety gate)
+//   2. EpiDeepStandby 0/1/2/3 boot-strike & rollback state machine (W-7b-2 safety gate)
 //   3. C0 FOD Global HBM (0x51 0x0F 0xFE) brightness-preservation & 10 s safety watchdog
 //
 // Kernel-safe, zero-FP, zero-CRT header: identical logic compiles into Epinephrine.sys and host unit tests.
@@ -323,12 +323,14 @@ inline bool EpiDsiReplayColdInit(unsigned char* DmaBuf, unsigned int MaxBufBytes
 }
 
 // ============================================================================
-// 2. EpiDeepStandby Strike State Machine (Matches EpiDsiBoost Safety Model)
+// 2. EpiDeepStandby 0/1/2/3 Safety Ladder & Strike State Machine
+//    (Matches EpiDsiBoost Safety Model + Stage C1 Read-Only PoFx Probe)
 // ============================================================================
 
-#define EPI_DEEP_STANDBY_OFF            0u  // Disabled (default)
-#define EPI_DEEP_STANDBY_ONESHOT        1u  // Auto-clears to 0 after 1 cycle or on boot strike
-#define EPI_DEEP_STANDBY_PERSISTENT     2u  // Auto-disables to 0 after 2 consecutive strikes
+#define EPI_DEEP_STANDBY_OFF            0u  // Default: OFF (100% W-7b-1 behavior, NUMPOWERCOMPONENTS = 0)
+#define EPI_DEEP_STANDBY_POFX_PROBE     1u  // Stage C1: Read-only PoFx probe (6 components, Comp 0 pinned F0, no GDSC collapse)
+#define EPI_DEEP_STANDBY_ONESHOT        2u  // Stage C2: One-shot GDSC collapse + cold re-init, auto-clears to 0 before collapse
+#define EPI_DEEP_STANDBY_PERSISTENT     3u  // Stage C3: Persistent Deep Standby DRIPS, auto-disables to 0 after 2 consecutive strikes
 #define EPI_DEEP_STANDBY_STRIKE_LIMIT   2u
 
 #define EPI_DS_REASON_OK                0u
@@ -340,10 +342,15 @@ inline bool EpiDsiReplayColdInit(unsigned char* DmaBuf, unsigned int MaxBufBytes
 #define EPI_DS_REASON_DSI_FAIL          6u
 #define EPI_DS_REASON_PANEL_FAIL        7u
 #define EPI_DS_REASON_NO_FRAMES         8u
+#define EPI_DS_REASON_PROBE_ONLY        9u
+#define EPI_DS_REASON_ONESHOT_DONE      10u
+#define EPI_DS_REASON_PERSIST_FAIL      11u
+#define EPI_DS_REASON_NO_SNAPSHOT       12u
+#define EPI_DS_REASON_TEARDOWN_FAIL     13u
 
 struct EPI_DEEP_STANDBY_STATE
 {
-    unsigned int Mode;            // 0 = Off, 1 = OneShot, 2 = Persistent
+    unsigned int Mode;            // 0 = Off, 1 = C1 PoFx Probe, 2 = C2 OneShot, 3 = C3 Persistent
     unsigned int Strikes;         // consecutive failed wakes / unfinished boot strikes
     unsigned int InProgress;      // persisted flag: 1 while inside collapse/wake cycle
     unsigned int AttemptActive;   // runtime flag: 1 while an attempt is in-flight
@@ -411,13 +418,19 @@ struct EPI_DEEP_STANDBY_STATE
     }
 
     // Call before starting GDSC teardown. Caller MUST persist Mode & InProgress before touching HW!
-    // Returns true iff deep standby is permitted for this cycle.
+    // Returns true iff GDSC collapse is permitted for this cycle (Mode 2 or Mode 3 with strikes < limit).
     bool BeginAttempt()
     {
         if (AttemptActive != 0u) { return false; }
         if (Mode == EPI_DEEP_STANDBY_OFF)
         {
             LastReason = EPI_DS_REASON_DISABLED;
+            return false;
+        }
+        if (Mode == EPI_DEEP_STANDBY_POFX_PROBE)
+        {
+            // Stage C1: Read-only PoFx probe pins Component 0 in F0; GDSC collapse is strictly forbidden.
+            LastReason = EPI_DS_REASON_PROBE_ONLY;
             return false;
         }
         if (Mode == EPI_DEEP_STANDBY_PERSISTENT && Strikes >= EPI_DEEP_STANDBY_STRIKE_LIMIT)

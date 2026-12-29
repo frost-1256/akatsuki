@@ -255,6 +255,19 @@ int main() {
         mmio[0x11000/4]=0;
         for(ULONG i=0;i<RTL_NUMBER_OF(GmuConfigOffsets);++i) assert(mmio[GmuConfigOffsets[i]/4]==gmuSaved[i]);
     }
-    assert(EpiSmmuDestroy(c)==0 && allocations.empty());
+    const ULONGLONG prr=c->PrrPage.Pa;
+    assert(prr && EpiSmmuDestroy(c)==0 && allocations.size()==1);
+    for(int restart=0;restart<2;++restart) {
+        Baseline(); c=NewMapped(); assert(EpiSmmuConfigureWddm(c)==0);
+        assert(c->PrrPage.Pa==prr && Empty(&c->PrrPage));
+        syncedAsids=0;
+        assert(EpiSmmuEnable(c,cc,gmu)==0 && syncedAsids==0x12);
+        syncedAsids=0;
+        assert(EpiSmmuDisable(c)==0 && syncedAsids==0x12);
+        assert(EpiSmmuDestroy(c)==0 && allocations.size()==1);
+    }
+    MmFreeNonCachedMemory(g_EpiPrrPage,Page);
+    g_EpiPrrPage=nullptr;
+    assert(allocations.empty());
     std::puts("SMMU tests passed: descriptors, rollback, faults, TLB, restoration, W-2b split banks/TTBR1.");
 }

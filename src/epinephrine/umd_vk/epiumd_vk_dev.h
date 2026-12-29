@@ -3,6 +3,7 @@
 #pragma once
 
 #include "epiumd_vk_fmt.h"
+#include "epiumd_vk_alloc.h"
 #include "epiumd_vk_dxbc.h"
 #include "epiumd_vk_cache.h"
 
@@ -28,13 +29,13 @@ void EpiVkLogVerbose(const char* fmt, ...);
     X(DestroyDescriptorPool) X(ResetDescriptorPool) X(DestroyQueryPool) X(ResetQueryPool)
 
 #define EPI_VK_DEVICE_FUNCS(X) \
-    X(GetDeviceQueue) X(DeviceWaitIdle) X(QueueSubmit) X(CreateCommandPool) X(AllocateCommandBuffers) \
+    X(GetDeviceQueue) X(DeviceWaitIdle) X(QueueSubmit) X(QueueBindSparse) X(CreateCommandPool) X(AllocateCommandBuffers) \
     X(BeginCommandBuffer) X(EndCommandBuffer) X(CreateFence) X(WaitForFences) X(ResetFences) X(AllocateMemory) \
     X(MapMemory) X(CreateBuffer) X(GetBufferMemoryRequirements) X(BindBufferMemory) X(CreateBufferView) X(CreateImage) \
-    X(GetImageMemoryRequirements) X(BindImageMemory) X(CreateImageView) X(CreateSampler) X(CreateShaderModule) \
+    X(GetImageMemoryRequirements) X(GetImageSparseMemoryRequirements) X(BindImageMemory) X(CreateImageView) X(CreateSampler) X(CreateShaderModule) \
     X(CreateDescriptorSetLayout) X(CreatePipelineLayout) X(CreateGraphicsPipelines) \
     X(CreateComputePipelines) X(CreateDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
-    X(CreateQueryPool) X(GetQueryPoolResults) X(CmdPipelineBarrier) X(CmdClearColorImage) X(CmdClearDepthStencilImage) \
+    X(CreateQueryPool) X(GetQueryPoolResults) X(CmdPipelineBarrier) X(CmdPipelineBarrier2) X(CmdClearColorImage) X(CmdClearDepthStencilImage) \
     X(CmdClearAttachments) X(CmdCopyBuffer) X(CmdUpdateBuffer) X(CmdFillBuffer) X(CmdCopyImage) X(CmdCopyBufferToImage) \
     X(CmdCopyImageToBuffer) X(CmdBlitImage) X(CmdResolveImage) X(CmdBeginRendering) X(CmdEndRendering) \
     X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdBindVertexBuffers2) X(CmdBindIndexBuffer) X(CmdSetViewport) \
@@ -57,6 +58,16 @@ struct EpiVkFuncs {
 #undef X
 };
 
+struct EpiVkAdapterCaps {
+    bool hasSparseBinding = false;
+    bool hasSparseResidencyBuffer = false;
+    bool hasSparseResidencyImage2D = false;
+    bool hasSparseResidencyAliased = false;
+    bool hasShaderResourceResidency = false;
+    bool hasSparseResidency = false;     // sparseBinding && sparseResidencyBuffer && sparseResidencyImage2D
+    bool hasSamplerFilterMinmax = false;
+};
+
 struct EpiVkAdapter {
     D3D10DDI_HRTADAPTER hRtAdapter;
     UINT Interface, Version;
@@ -64,13 +75,14 @@ struct EpiVkAdapter {
     EPI_VK_ADAPTER_INFO Info;
     HRESULT InfoHr;
     LONG ProbeWord;       // probe result this adapter was opened with
+    EpiVkAdapterCaps Caps;
 };
 
 // ---- Memory ----
 
 struct EpiVkSlab {
     VkBuffer buf = VK_NULL_HANDLE;
-    VkDeviceMemory mem = VK_NULL_HANDLE;
+    EpiVkSubAlloc alloc;
     uint8_t* map = nullptr;
     uint32_t slices = 0;
 };
@@ -122,7 +134,7 @@ struct EpiVkResBody {
     EpiVkStore store;             // contents (buffers, staging textures) or transfer area (textures)
 
     VkImage img = VK_NULL_HANDLE;
-    VkDeviceMemory imgMem = VK_NULL_HANDLE;
+    EpiVkSubAlloc imgAlloc;
     uint64_t imgBytes = 0;
     bool imgReady = false;        // has defined contents and is in VK_IMAGE_LAYOUT_GENERAL
     uint64_t passId = 0;          // render pass that has the image as an attachment
@@ -130,6 +142,44 @@ struct EpiVkResBody {
     // GPU accesses to the buffer or the image
     EpiVkUse use;
     uint64_t lastUse = 0, lastWrite = 0;   // command buffer serials
+};
+
+static const uint64_t EPI_VK_TILE_BYTES = 65536ULL;
+
+struct EpiVkPoolChunk {
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    uint64_t bytes = 0;
+    uint32_t firstTile = 0;
+    uint32_t tileCount = 0;
+};
+
+struct EpiVkPoolTile {
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    uint64_t offset = 0;
+};
+
+struct EpiVkTileBinding {
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    uint64_t offset = 0;
+};
+
+struct EpiVkTiledState {
+    // Tile pool backing chunks and per-tile lookup table (isTilePool == true)
+    std::vector<EpiVkPoolChunk> poolChunks;
+    std::vector<EpiVkPoolTile> poolTiles;
+
+    // Tiled resource layout and active binding mirror (isTiled == true)
+    VkExtent3D tileGranularity = { 0, 0, 1 };
+    uint32_t mipTailFirstLod = 0;
+    uint64_t mipTailSize = 0;
+    uint64_t mipTailOffset = 0;
+    uint64_t mipTailStride = 0;
+    bool singleMipTail = false;
+    uint32_t packedTilesPerSlice = 0;
+    uint32_t totalTiles = 0;
+    std::vector<uint32_t> subresourceFirstTile;
+    std::vector<uint32_t> packedFirstTile;
+    std::vector<EpiVkTileBinding> tileMap;
 };
 
 struct EpiVkResource {
@@ -144,6 +194,8 @@ struct EpiVkResource {
     UINT byteStride = 0;
     bool isBuffer = false;
     bool isStaging = false;       // staging texture: linear memory, no image
+    bool isTiled = false;         // D3DWDDM1_3DDI_RESOURCE_MISC_TILED
+    bool isTilePool = false;      // D3DWDDM1_3DDI_RESOURCE_MISC_TILE_POOL
     bool msrtssCapable = false;   // created with VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT
 
     D3D10_DDI_MAP mappedType = D3D10_DDI_MAP_WRITE;
@@ -152,6 +204,7 @@ struct EpiVkResource {
     uint32_t soCounter = 0;       // stream output target: counter with the filled size, or 0
 
     EpiVkResBody b;
+    std::unique_ptr<EpiVkTiledState> tiled;
 };
 
 enum class EpiVkViewKind : uint8_t { Srv, Rtv, Dsv, Uav };
@@ -275,8 +328,8 @@ struct EpiVkPipeKey {
     VkFormat dsvFmt;
     uint8_t rtvCount, a8Mask, x8Mask, samples;
     uint8_t readOnlyDs;          // bit 0 depth, bit 1 stencil
-    uint8_t dualSource, msrtssSamples, pad;
-    uint32_t vbStride[32];
+    uint8_t dualSource, msrtssSamples, staticStride;
+    uint32_t fallbackStride[32];
 
     bool operator==(const EpiVkPipeKey& o) const { return memcmp(this, &o, sizeof(*this)) == 0; }
 };
@@ -300,6 +353,7 @@ struct EpiVkPipeEntry {
     uint8_t msrtssSamples = 0;
     bool hasXfb = false;
     bool writesUav = false;
+    bool staticStride = false;
 };
 
 // ---- Device ----
@@ -354,6 +408,7 @@ struct EpiVkFrameSlot {
     uint64_t ringSize = 0;
     uint64_t ringPos = 0;
     std::vector<EpiVkTrash> trash;
+    std::vector<EpiVkSubAlloc> trashMem;
     uint64_t trashBytes = 0;
     uint64_t serial = 0;
     uint64_t submitUs = 0;
@@ -384,6 +439,10 @@ struct EpiVkDevice {
     VkPhysicalDeviceMemoryProperties memProps = {};
     EpiVkShaderCaps shaderCaps;
     bool hasXfb = false, hasDivisor = false, hasCustomBorder = false, hasMsrtss = false;
+    bool hasSparseBinding = false, hasSparseResidencyBuffer = false, hasSparseResidencyImage2D = false;
+    bool hasSparseResidencyAliased = false, hasShaderResourceResidency = false, hasSparseResidency = false;
+    bool hasSamplerFilterMinmax = false;
+    uint32_t sparseMemTypeIndex = 0;
     uint32_t queueFamily = 0;
     VkDevice dev = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;
@@ -417,10 +476,13 @@ struct EpiVkDevice {
 
     EpiVkStore bltStore;       // frames on their way into a redirection surface
     VkImage bltImg = VK_NULL_HANDLE;               // the same, converted to its format
-    VkDeviceMemory bltImgMem = VK_NULL_HANDLE;
+    EpiVkSubAlloc bltImgAlloc;
     VkFormat bltImgFmt = VK_FORMAT_UNDEFINED;
     UINT bltImgW = 0, bltImgH = 0;
     EpiVkUse bltImgUse;
+
+    // In-process VkDeviceMemory sub-allocator (separate pools per memTypeIndex and buffer vs image).
+    EpiVkSubAllocator memPool;
 
     // Transient uploads backing slab (partitioned equally across slots[0..slotCount-1]).
     EpiVkSlab ring;
@@ -500,4 +562,4 @@ struct EpiVkDevice {
 };
 
 HRESULT EpiVkCreateDeviceImpl(EpiVkAdapter* a, D3D10DDIARG_CREATEDEVICE* p);
-bool EpiVkGpuUsable(LONG* probeWord);
+bool EpiVkGpuUsable(LONG* probeWord, EpiVkAdapterCaps* capsOut = nullptr);

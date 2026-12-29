@@ -1,8 +1,9 @@
-; Epinephrine.inf - Akatsuki Project display driver for Nothing Phone (1) "spacewar" (SM7325)
+; Epinephrine.inf - Akatsuki Project display driver for Qualcomm Adreno WoA devices
 ; Derived from the WDK KMDOD sample INF (MS-PL, see ..\LICENSE-MSPL.txt).
-; Binds ONLY to ACPI\AKAT0001 (GPU0 with the Akatsuki DSDT). The sample's PCI/ACPI class-code
-; matches are intentionally removed: GPU0 carries _CLS 03/00/00, and a class match would bind
-; regardless of _HID.
+; Binds ONLY to explicit Akatsuki ACPI hardware IDs (ACPI\AKAT0001 live-verified on Nothing
+; Phone (1) "spacewar" SM7325, plus multi-SoC Adreno 6xx/7xx/8xx reference HWIDs).
+; The sample's PCI/ACPI class-code matches are intentionally removed: GPU0 carries _CLS 03/00/00,
+; and a class match would bind regardless of _HID.
 
 [Version]
 Signature="$Windows NT$"
@@ -27,7 +28,16 @@ epiumd.dll = 1
 %ManufacturerName% = Akatsuki,NTarm64.10.0...16299
 
 [Akatsuki.NTarm64.10.0...16299]
-%DeviceName% = Epinephrine_Inst, ACPI\AKAT0001
+%DeviceName%         = Epinephrine_Inst, ACPI\AKAT0001
+%DeviceNameSm8150%   = Epinephrine_Inst, ACPI\AKAT8150
+%DeviceNameSm8250%   = Epinephrine_Inst, ACPI\AKAT8250
+%DeviceNameSm8350%   = Epinephrine_Inst, ACPI\AKAT8350
+%DeviceNameSc8280xp% = Epinephrine_Inst, ACPI\AKAT8280
+%DeviceNameSm8450%   = Epinephrine_Inst, ACPI\AKAT8450
+%DeviceNameSm8550%   = Epinephrine_Inst, ACPI\AKAT8550
+%DeviceNameSm8650%   = Epinephrine_Inst, ACPI\AKAT8650
+%DeviceNameX1e80100% = Epinephrine_Inst, ACPI\AKAT0X1E
+%DeviceNameSm8750%   = Epinephrine_Inst, ACPI\AKAT8750
 
 [Epinephrine_Inst]
 CopyFiles = Epinephrine.Files
@@ -60,10 +70,19 @@ HKR,,EventMessageFile,%REG_EXPAND_SZ%,"%%SystemRoot%%\System32\IoLogMsg.dll"
 HKR,,TypesSupported,%REG_DWORD%,7
 
 [Strings]
-ProviderString   = "Akatsuki Project"
-ManufacturerName = "Akatsuki Project"
-DiskName         = "Epinephrine Install Disk"
-DeviceName       = "Epinephrine Adreno 642L"
+ProviderString     = "Akatsuki Project"
+ManufacturerName   = "Akatsuki Project"
+DiskName           = "Epinephrine Install Disk"
+DeviceName         = "Epinephrine Adreno 642L"
+DeviceNameSm8150   = "Epinephrine Adreno 640"
+DeviceNameSm8250   = "Epinephrine Adreno 650"
+DeviceNameSm8350   = "Epinephrine Adreno 660"
+DeviceNameSc8280xp = "Epinephrine Adreno 690"
+DeviceNameSm8450   = "Epinephrine Adreno 730"
+DeviceNameSm8550   = "Epinephrine Adreno 740"
+DeviceNameSm8650   = "Epinephrine Adreno 750"
+DeviceNameX1e80100 = "Epinephrine Adreno X1-85"
+DeviceNameSm8750   = "Epinephrine Adreno 830"
 SERVICE_KERNEL_DRIVER = 0x1
 SERVICE_DEMAND_START  = 0x3
 SERVICE_ERROR_IGNORE  = 0x0

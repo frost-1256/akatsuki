@@ -81,7 +81,7 @@ static HRESULT APIENTRY EpiVkGetSupportedVersions(D3D10DDI_HADAPTER, UINT32* puE
     return S_OK;
 }
 
-static HRESULT APIENTRY EpiVkGetCaps(D3D10DDI_HADAPTER, const D3D10_2DDIARG_GETCAPS* p)
+static HRESULT APIENTRY EpiVkGetCaps(D3D10DDI_HADAPTER hAdapter, const D3D10_2DDIARG_GETCAPS* p)
 {
     switch (p->Type) {
     case D3D11DDICAPS_THREADING:
@@ -124,6 +124,18 @@ static HRESULT APIENTRY EpiVkGetCaps(D3D10DDI_HADAPTER, const D3D10_2DDIARG_GETC
         if (p->DataSize != sizeof(D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA)) return E_UNEXPECTED;
         memset(p->pData, 0, p->DataSize);
         return S_OK;
+    case D3DWDDM1_3DDICAPS_D3D11_OPTIONS1: {
+        if (p->DataSize != sizeof(D3DWDDM1_3DDI_D3D11_OPTIONS_DATA1)) return E_UNEXPECTED;
+        const EpiVkAdapter* a = static_cast<const EpiVkAdapter*>(hAdapter.pDrvPrivate);
+        auto* o1 = static_cast<D3DWDDM1_3DDI_D3D11_OPTIONS_DATA1*>(p->pData);
+        // Strictly gated on real Vulkan sparse residency (HW PRR): stays 0 (NOT_SUPPORTED) when PRR is unavailable.
+        // When TIER_1_SUPPORTED is reported, d3d11.dll exposes TiledResourcesTier=TIER_1, MinMaxFiltering, and
+        // ClearViewAlsoSupportsDepthOnlyFormats (backed by VkCreateSampler reduction mode & VkClearView DSV path).
+        o1->TiledResourcesSupportFlags = (a && a->Caps.hasSparseResidency)
+            ? D3DWDDM1_3DDI_TILED_RESOURCES_TIER_1_SUPPORTED
+            : 0u;
+        return S_OK;
+    }
     case D3DWDDM2_0DDICAPS_GPUVA_CAPS:
         if (p->DataSize != sizeof(D3DWDDM2_0DDI_GPUVA_CAPS_DATA)) return E_UNEXPECTED;
         static_cast<D3DWDDM2_0DDI_GPUVA_CAPS_DATA*>(p->pData)->MaxGPUVirtualAddressBitsPerResource = 36;
@@ -158,7 +170,7 @@ extern "C" HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER* p)
     }
     // The runtime reads the caps before CreateDevice, so this is the last moment for the caller (epiumd.dll) to use
     // its WARP adapter instead, for example when DWM starts before the GMU is up.
-    if (!EpiVkGpuUsable(&a->ProbeWord)) {
+    if (!EpiVkGpuUsable(&a->ProbeWord, &a->Caps)) {
         EpiVkLog("OpenAdapter10_2 refused: the GPU does not run jobs");
         HeapFree(GetProcessHeap(), 0, a);
         return E_FAIL;

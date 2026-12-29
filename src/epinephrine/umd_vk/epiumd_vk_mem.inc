@@ -2,9 +2,9 @@
 // Epinephrine Vulkan-backed D3D11 UMD - memory, images, and the copies between them and KMD surfaces.
 // Part of epiumd_vk_dev.cpp.
 
-static const uint64_t EPI_VK_SLOT_RING_SIZE = 4ULL << 20;
+static const uint64_t EPI_VK_SLOT_RING_SIZE = 16ULL << 20;
 static const uint64_t EPI_VK_PROBE_RING_SIZE = 4096ULL;
-static const uint64_t EPI_VK_STRIP_BYTES = 2ULL << 20;    // texture uploads go through the ring in pieces of this size
+static const uint64_t EPI_VK_STRIP_BYTES = 4ULL << 20;    // texture uploads go through the ring in pieces of this size
 static const uint32_t EPI_VK_COUNTERS = 4096u;
 static const uint32_t EPI_VK_COUNTER_STRIDE = 16u;
 static const uint64_t EPI_VK_COPY_WAIT_US = 4000u;        // how long to wait for another process that writes a surface
@@ -23,7 +23,7 @@ static uint32_t FindMemType(const VkPhysicalDeviceMemoryProperties& mp, uint32_t
 
 // ---- Host-visible buffers ----
 
-static bool CreateSlab(EpiVkDevice* d, EpiVkSlab* s, uint64_t bytes, uint32_t slices)
+static bool CreateSlab(EpiVkDevice* d, EpiVkSlab* s, uint64_t bytes, uint32_t slices, bool forceDedicated = false)
 {
     VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
     bci.size = bytes;
@@ -40,22 +40,24 @@ static bool CreateSlab(EpiVkDevice* d, EpiVkSlab* s, uint64_t bytes, uint32_t sl
     if (vr == VK_SUCCESS) {
         VkMemoryRequirements mr = {};
         d->vk.GetBufferMemoryRequirements(d->dev, n.buf, &mr);
-        VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
-        mai.allocationSize = mr.size;
-        mai.memoryTypeIndex = FindMemType(d->memProps, mr.memoryTypeBits,
-                                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        vr = d->vk.AllocateMemory(d->dev, &mai, nullptr, &n.mem);
+        const uint32_t memType = FindMemType(d->memProps, mr.memoryTypeBits,
+                                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        // FindMemType can return a fallback. CPU accesses have no flush/invalidate path.
+        const auto required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        if ((d->memProps.memoryTypes[memType].propertyFlags & required) == required)
+            n.alloc = AllocSubAlloc(d, mr, memType, EpiVkMemClass::LinearBuffer, /*hostMap=*/true, forceDedicated);
+        if (!n.alloc.Valid() || !n.alloc.map) vr = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
-    if (vr == VK_SUCCESS) vr = d->vk.BindBufferMemory(d->dev, n.buf, n.mem, 0);
-    void* map = nullptr;
-    if (vr == VK_SUCCESS) vr = d->vk.MapMemory(d->dev, n.mem, 0, VK_WHOLE_SIZE, 0, &map);
-    if (vr != VK_SUCCESS || !map) {
+    if (vr == VK_SUCCESS) {
+        vr = d->vk.BindBufferMemory(d->dev, n.buf, reinterpret_cast<VkDeviceMemory>(n.alloc.memHandle), n.alloc.offset);
+    }
+    if (vr != VK_SUCCESS || !n.alloc.map) {
         EpiVkLog("no memory for a buffer of %llu bytes: %d", (unsigned long long)bytes, (int)vr);
         if (n.buf) d->vk.DestroyBuffer(d->dev, n.buf, nullptr);
-        if (n.mem) d->vk.FreeMemory(d->dev, n.mem, nullptr);
+        if (n.alloc.Valid()) FreeSubAlloc(d, n.alloc);
         return false;
     }
-    n.map = static_cast<uint8_t*>(map);
+    n.map = n.alloc.map;
     n.slices = slices;
     *s = n;
     return true;
@@ -64,7 +66,7 @@ static bool CreateSlab(EpiVkDevice* d, EpiVkSlab* s, uint64_t bytes, uint32_t sl
 static void DiscardSlab(EpiVkDevice* d, EpiVkSlab& s, uint64_t bytes)
 {
     Discard(d, VK_OBJECT_TYPE_BUFFER, s.buf);
-    Discard(d, VK_OBJECT_TYPE_DEVICE_MEMORY, s.mem, bytes);
+    DiscardSubAlloc(d, s.alloc, bytes);
     s = EpiVkSlab();
 }
 
@@ -135,7 +137,7 @@ static bool StoreRename(EpiVkDevice* d, EpiVkStore& st)
             EnsureSerialDone(d, oldest ? oldest : d->serial, "rename");
             if (d->deviceLost) return false;
             next = EpiVkFindFreeSlice(st.sliceUse.data(), (uint32_t)st.sliceUse.size(), st.s.cur, d->completed);
-            if (next == EPI_VK_NO_SLICE) next = st.s.cur;
+            if (next == EPI_VK_NO_SLICE) return false;
         }
     }
     StoreSelect(st, next);
@@ -261,7 +263,17 @@ static bool CreateImage(EpiVkDevice* d, EpiVkResource* r)
     const VkFormatFeatureFlags ff = FormatProps(d, r->fmtInfo.vkFmt).optimalTilingFeatures;
     const bool depth = (r->fmtInfo.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
     VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
-    ici.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    // A typed swapchain can still get an sRGB view. Keep compatible formats unrestricted.
+    ici.flags = EpiVkImageBaseFlags(depth, r->fmtInfo.blockW);
+    if (r->isTiled) {
+        if (!d->hasSparseBinding) {
+            EpiVkLog("CreateImage(tiled) refused: Vulkan sparseBinding unavailable");
+            return false;
+        }
+        ici.flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+        if (d->hasSparseResidencyImage2D) ici.flags |= VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
+        if (d->hasSparseResidencyAliased) ici.flags |= VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+    }
     ici.imageType = (r->dim == D3D10DDIRESOURCE_TEXTURE1D) ? VK_IMAGE_TYPE_1D
                   : (r->dim == D3D10DDIRESOURCE_TEXTURE3D) ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
     if (r->dim == D3D10DDIRESOURCE_TEXTURECUBE) ici.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
@@ -279,10 +291,9 @@ static bool CreateImage(EpiVkDevice* d, EpiVkResource* r)
         if ((ff & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) || (r->bindFlags & (D3D10_DDI_BIND_RENDER_TARGET | D3D11_DDI_BIND_UNORDERED_ACCESS)))
             ici.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         if (r->bindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) ici.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-        ici.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
         if (ici.imageType == VK_IMAGE_TYPE_3D && (r->bindFlags & (D3D10_DDI_BIND_RENDER_TARGET | D3D11_DDI_BIND_UNORDERED_ACCESS)))
             ici.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
-        if (d->hasMsrtss && ici.imageType == VK_IMAGE_TYPE_2D && r->samples == 1u && (r->bindFlags & D3D10_DDI_BIND_RENDER_TARGET)) {
+        if (!r->isTiled && d->hasMsrtss && ici.imageType == VK_IMAGE_TYPE_2D && r->samples == 1u && (r->bindFlags & D3D10_DDI_BIND_RENDER_TARGET)) {
             ici.flags |= VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT;
             r->msrtssCapable = true;
         }
@@ -293,29 +304,37 @@ static bool CreateImage(EpiVkDevice* d, EpiVkResource* r)
     EpiVkResBody& b = r->b;
     VkResult vr = d->vk.CreateImage(d->dev, &ici, nullptr, &b.img);
     if (vr == VK_SUCCESS) {
-        VkMemoryRequirements mr = {};
-        d->vk.GetImageMemoryRequirements(d->dev, b.img, &mr);
-        VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
-        mai.allocationSize = mr.size;
-        mai.memoryTypeIndex = FindMemType(d->memProps, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        b.imgBytes = mr.size;
-        vr = d->vk.AllocateMemory(d->dev, &mai, nullptr, &b.imgMem);
-        if (vr == VK_SUCCESS) vr = d->vk.BindImageMemory(d->dev, b.img, b.imgMem, 0);
+        if (r->isTiled) {
+            VkMemoryRequirements mr = {};
+            d->vk.GetImageMemoryRequirements(d->dev, b.img, &mr);
+            b.imgBytes = mr.size;
+            if (!InitTiledImageLayout(d, r)) vr = VK_ERROR_OUT_OF_HOST_MEMORY;
+        } else {
+            VkMemoryRequirements mr = {};
+            d->vk.GetImageMemoryRequirements(d->dev, b.img, &mr);
+            const uint32_t memType = FindMemType(d->memProps, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            b.imgBytes = mr.size;
+            b.imgAlloc = AllocSubAlloc(d, mr, memType, EpiVkMemClass::OptimalImage, /*hostMap=*/false);
+            if (!b.imgAlloc.Valid()) {
+                vr = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            } else {
+                vr = d->vk.BindImageMemory(d->dev, b.img, reinterpret_cast<VkDeviceMemory>(b.imgAlloc.memHandle), b.imgAlloc.offset);
+            }
+        }
     }
     if (vr != VK_SUCCESS) {
         EpiVkLog("no image %ux%ux%u mips=%u layers=%u samples=%u fmt=%u(vk=%u) bytes=%llu -> %d", r->width, r->height, r->depth,
                  r->mipLevels, r->arraySize, r->samples, (UINT)r->format, (UINT)r->fmtInfo.vkFmt, (unsigned long long)b.imgBytes, (int)vr);
         if (b.img) d->vk.DestroyImage(d->dev, b.img, nullptr);
-        if (b.imgMem) d->vk.FreeMemory(d->dev, b.imgMem, nullptr);
+        if (b.imgAlloc.Valid()) FreeSubAlloc(d, b.imgAlloc);
         b.img = VK_NULL_HANDLE;
-        b.imgMem = VK_NULL_HANDLE;
+        b.imgAlloc = EpiVkSubAlloc();
         return false;
     }
     return true;
 }
 
-// Gives a new image its layout and, unless the caller overwrites everything, zeros. All images stay in
-// VK_IMAGE_LAYOUT_GENERAL, which costs nothing here because mutable formats rule out UBWC anyway.
+// Gives a new image its layout and, unless the caller overwrites everything, zeros. Keep GENERAL across transfers and rendering.
 static void InitImage(EpiVkDevice* d, EpiVkResource* r, bool overwrite)
 {
     EpiVkResBody& b = r->b;
@@ -332,7 +351,7 @@ static void InitImage(EpiVkDevice* d, EpiVkResource* r, bool overwrite)
     d->vk.CmdPipelineBarrier(d->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
                              0, nullptr, 0, nullptr, 1, &ib);
     b.imgReady = true;
-    if (overwrite || r->fmtInfo.blockW != 1u) return;
+    if (overwrite || r->isTiled || r->fmtInfo.blockW != 1u) return;
     if (r->fmtInfo.aspect & VK_IMAGE_ASPECT_COLOR_BIT) {
         const VkClearColorValue zero = {};
         d->vk.CmdClearColorImage(d->cmd, b.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &ib.subresourceRange);
@@ -461,6 +480,9 @@ static void StampSurface(EpiVkDevice* d, EpiVkResBody& b)
     b.stampSeen = NewStamp();
     b.stampSerial = d->serial;
     const uint64_t at = (uint64_t)(reinterpret_cast<uint8_t*>(b.trailer) - b.kmdMap) + offsetof(EPI_SURFACE_TRAILER, Stamp);
+    // The pixel copy and trailer update write disjoint ranges. Order the writes
+    // explicitly so a later stamp cannot execute ahead of the pixel transfer.
+    EmitBarrier(d, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
     d->vk.CmdUpdateBuffer(d->cmd, b.kmdBuf, at, sizeof(b.stampSeen), &b.stampSeen);
 }
 
@@ -538,7 +560,6 @@ static void SyncImageToKmd(EpiVkDevice* d, EpiVkResource* r)
         b.imgDirtyToKmd = false;
         return;
     }
-    b.imgDirtyToKmd = false;
     if (!b.kmdMap) return;
     const UINT rows = Rows(r, 0), pitch = EpiVkLinearPitch(RowBytes(r, 0), r->fmtInfo.blockBytes);
     if (!StoreReserve(d, b.store, (uint64_t)pitch * rows, EpiVkLinearAlign(r->fmtInfo.blockBytes))) return;
@@ -547,6 +568,7 @@ static void SyncImageToKmd(EpiVkDevice* d, EpiVkResource* r)
     const VkBufferImageCopy reg = SurfaceRegion(r, b.store.offset, pitch);
     d->vk.CmdCopyImageToBuffer(d->cmd, b.img, VK_IMAGE_LAYOUT_GENERAL, b.store.buf, 1, &reg);
     StoreMarkUse(b.store, d->serial);
+    b.imgDirtyToKmd = false;
     b.cpuPublish = true;
 }
 
@@ -590,7 +612,7 @@ static UINT PublishAndSubmit(EpiVkDevice* d, const char* where)
         if (!d->deviceLost) FinishPublish(r);
         // Other processes (GDI, WARP) may update shared surfaces (both opened and created) without a stamp between frames.
         const bool shared = r->b.kmdOpened || (r->miscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0;
-        if (shared && !HasStamp(r->b)) r->b.kmdDirtyToImg = true;
+        if (shared && !r->b.imgDirtyToKmd && !HasStamp(r->b)) r->b.kmdDirtyToImg = true;
     }
     return n;
 }
@@ -644,14 +666,16 @@ static bool RenameBuffer(EpiVkDevice* d, EpiVkResource* r)
 static void UpdateBuffer(EpiVkDevice* d, EpiVkResource* r, uint64_t off, uint64_t len, const void* data, UINT copyFlags)
 {
     EpiVkStore& st = r->b.store;
-    if (!st.map || off >= st.bytes) return;
+    if (!st.buf || off >= st.bytes) return;
     len = std::min(len, st.bytes - off);
     if (len == 0) return;
-    const bool all = (off == 0 && len == st.bytes) || (copyFlags & D3D11_1DDI_COPY_DISCARD);
-    if (all && !RenameBuffer(d, r)) return;
-    if (StoreCurUse(st) <= d->completed || (copyFlags & D3D11_1DDI_COPY_NO_OVERWRITE)) {
-        memcpy(st.map + off, data, (size_t)len);
-        return;
+    if (!r->isTiled && st.map) {
+        const bool all = (off == 0 && len == st.bytes) || (copyFlags & D3D11_1DDI_COPY_DISCARD);
+        if (all && !RenameBuffer(d, r)) return;
+        if (StoreCurUse(st) <= d->completed || (copyFlags & D3D11_1DDI_COPY_NO_OVERWRITE)) {
+            memcpy(st.map + off, data, (size_t)len);
+            return;
+        }
     }
     const uint8_t* src = static_cast<const uint8_t*>(data);
     while (len) {

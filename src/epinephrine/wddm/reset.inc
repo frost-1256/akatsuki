@@ -24,6 +24,19 @@ static VOID EpiClearGpuDisabled(_Inout_ EPI_WDDM* W)
     InterlockedExchange(&EPI_T(W, W3cDisabled), 0);
     InterlockedExchange(reinterpret_cast<volatile LONG*>(&W->W4a.Disabled), 0);
     InterlockedExchange(reinterpret_cast<volatile LONG*>(&W->W5.Disabled), 0);
+    EPI_PRR_STATUS prr = {};
+    if (EpiSmmuQueryLastPrr(&prr) && prr.Supported != 0u && prr.TzLocked == 0u && prr.PrrPa != 0ULL)
+    {
+        W->ZeroPagePa = prr.PrrPa;
+        W->PrrActive = TRUE;
+    }
+    else
+    {
+        W->ZeroPagePa = (ULONGLONG)MmGetPhysicalAddress(W->ZeroPage).QuadPart;
+        W->PrrActive = FALSE;
+    }
+    W->T.ZeroPagePaLow = (ULONG)W->ZeroPagePa;
+    W->T.ZeroPagePaHigh = (ULONG)(W->ZeroPagePa >> 32);
 }
 #define EPI_CLEAR_GPU_DISABLED(W) EpiClearGpuDisabled((W))
 #endif

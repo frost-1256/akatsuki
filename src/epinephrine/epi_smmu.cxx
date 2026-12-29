@@ -46,9 +46,13 @@ struct EPI_SMMU {
     ULONG GmuOriginal[RTL_NUMBER_OF(GmuConfigOffsets)], GmuSctlr;
     EPI_SMMU_ID_SNAPSHOT IdSnapshot;
     BOOLEAN HasIdSnapshot;
+    EPI_TABLE PrrPage;
+    EPI_PRR_STATUS Prr;
 };
 static_assert(RTL_NUMBER_OF(ConfigOffsets)==EPI_SMMU_DISABLE_WRITE_MAX,"SMMU disable diagnostic capacity");
 static PVOID volatile Owner = NULL;
+static EPI_PRR_STATUS g_EpiLastPrr = {};
+static LONG volatile g_EpiHasLastPrr = 0;
 
 static NTSTATUS AllocateTable(EPI_TABLE* T)
 {
@@ -125,6 +129,7 @@ NTSTATUS EpiSmmuDestroy(EPI_SMMU* C)
         FreeTable(&p->Table); ExFreePoolWithTag(p, Tag);
     }
     for (ULONG i = 0; i < 4; ++i) { FreeTable(&C->L2[i]); }
+    // PrrPage is borrowed. Sparse zero PTEs outlive this session.
     FreeTable(&C->Root); ExFreePoolWithTag(C, Tag); return STATUS_SUCCESS;
 }
 NTSTATUS EpiSmmuConfigureGpuStreams(EPI_SMMU* C)
@@ -149,10 +154,31 @@ NTSTATUS EpiSmmuQueryGpuStreams(EPI_SMMU* C,EPI_SMMU_GPU_STREAMS_TRACE* Trace)
     if (!C->Gpu.Configured) { return STATUS_NOT_FOUND; }
     *Trace=C->Gpu; return STATUS_SUCCESS;
 }
+// Keep a single zero page for the module lifetime, including warm GPU restarts.
+static void* volatile g_EpiPrrPage = NULL;
 NTSTATUS EpiSmmuConfigureWddm(EPI_SMMU* C)
 {
     NTSTATUS st=EpiSmmuConfigureGpuStreams(C);
-    if (NT_SUCCESS(st)) { C->Wddm=TRUE; }
+    if (NT_SUCCESS(st))
+    {
+        C->Wddm=TRUE;
+        void* shared = InterlockedCompareExchangePointer(&g_EpiPrrPage, NULL, NULL);
+        if (shared == NULL)
+        {
+            EPI_TABLE candidate = {};
+            if (NT_SUCCESS(AllocateTable(&candidate)))
+            {
+                shared = InterlockedCompareExchangePointer(&g_EpiPrrPage, candidate.Va, NULL);
+                if (shared == NULL) { shared = candidate.Va; }
+                else { FreeTable(&candidate); }
+            }
+        }
+        if (shared != NULL)
+        {
+            C->PrrPage.Va = static_cast<ULONGLONG*>(shared);
+            C->PrrPage.Pa = MmGetPhysicalAddress(shared).QuadPart;
+        }
+    }
     return st;
 }
 NTSTATUS EpiSmmuQueryWddm(EPI_SMMU* C,ULONGLONG* BootTtbr)
@@ -317,6 +343,7 @@ static NTSTATUS Sync(EPI_SMMU* C, ULONG Step)
     }
     KeMemoryBarrier();
     WRITE_REGISTER_ULONG(C->Regs+(Cb+0x610)/4, 1); // ASID 1
+    if (C->Wddm) { WRITE_REGISTER_ULONG(C->Regs+(Cb+0x610)/4, 2); } // user TTBR0
     WRITE_REGISTER_ULONG(C->Regs+(Cb+0x7F0)/4, 0xFFFFFFFFUL);
     for (ULONG i = 0; i < 1000; ++i)
     {
@@ -424,6 +451,11 @@ static NTSTATUS EpiSmmuDisableImpl(EPI_SMMU* C)
             if (!NT_SUCCESS(restored) && NT_SUCCESS(st)) { st=restored; }
         }
         if (!NT_SUCCESS(st)) { return st; }
+    }
+    if (C->Prr.Supported != 0u && C->Regs != NULL)
+    {
+        EpiSmmuDisablePrr(C->Regs, EpiDefaultSocProfile()->GpuSmmuSize, &C->Prr);
+        g_EpiLastPrr.Supported = 0u;
     }
     ReleaseHardware(C); return STATUS_SUCCESS;
 }
@@ -535,7 +567,17 @@ NTSTATUS EpiSmmuEnable(EPI_SMMU* C, volatile ULONG* Cc, volatile ULONG* GmuA)
     if (NT_SUCCESS(st)) { st = Write(C, 0x800, 0x84000005, 0x50E); }
     if (C->Gpu.Configured) for (ULONG i=0;NT_SUCCESS(st) && i<2;++i)
     { st=Write(C,0x804+i*4,0x84000000UL|i,0x551+i*5,0xFFFFFFFF,&C->Gpu.SmrReadback[i]); }
-    if (NT_SUCCESS(st)) { C->Enabled = TRUE; return STATUS_SUCCESS; }
+    if (NT_SUCCESS(st))
+    {
+        C->Enabled = TRUE;
+        if (C->Wddm && C->PrrPage.Pa != 0ULL)
+        {
+            C->Prr = EpiSmmuProbeAndEnablePrr(C->Regs, soc->GpuSmmuSize, soc->GpuSmmuCbIndex, C->PrrPage.Pa);
+            g_EpiLastPrr = C->Prr;
+            InterlockedExchange(&g_EpiHasLastPrr, 1L);
+        }
+        return STATUS_SUCCESS;
+    }
     const NTSTATUS cleanup = EpiSmmuDisable(C);
     return NT_SUCCESS(cleanup) ? st : cleanup;
 }
@@ -582,4 +624,17 @@ NTSTATUS EpiSmmuQueryBankFault(EPI_SMMU* C, ULONG Bank, ULONG* Fsr, ULONGLONG* F
         { *Fsr = fsr; *Far = (static_cast<ULONGLONG>(hi)<<32)|lo; *Fsynr0 = syn; return STATUS_SUCCESS; }
     }
     return STATUS_RETRY;
+}
+NTSTATUS EpiSmmuQueryPrr(EPI_SMMU* C, EPI_PRR_STATUS* Status)
+{
+    PAGED_CODE();
+    if (C == NULL || Status == NULL) { return STATUS_INVALID_PARAMETER; }
+    *Status = C->Prr;
+    return STATUS_SUCCESS;
+}
+BOOLEAN EpiSmmuQueryLastPrr(EPI_PRR_STATUS* Status)
+{
+    if (Status == NULL || InterlockedCompareExchange(&g_EpiHasLastPrr, 0L, 0L) == 0L) { return FALSE; }
+    *Status = g_EpiLastPrr;
+    return TRUE;
 }

@@ -3,7 +3,9 @@
 // here creates a D3D or Vulkan device.
 #pragma warning(disable : 4201 4324 4471)
 #include "../../src/epinephrine/umd_vk/epiumd_vk_fmt.h"
+#include "../../src/epinephrine/umd_vk/epiumd_vk_alloc.h"
 
+#include <map>
 #include <math.h>
 #include <set>
 #include <stdio.h>
@@ -348,8 +350,288 @@ static void TestFormats()
     CHECK(sizeof(EPI_VK_ALLOC_DESC) == 40u && EPI_VK_ALLOC_TRAILER == 0x80u);
 }
 
+static void TestMutableFormatList()
+{
+    VkFormat list[6] = {};
+    // Typed formats are not typeless and need no mutable format list (unlocks TILE6_3 + UBWC).
+    const DXGI_FORMAT typed[] = {
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8X8_UNORM,
+        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC7_UNORM,
+    };
+    for (DXGI_FORMAT f : typed) {
+        CHECK(!EpiVkIsTypelessFormat(f));
+        CHECK(EpiVkMutableFormatList(f, list) == 0u);
+    }
+
+    // BGRA/BGRX typeless swapchains get exact {B8G8R8A8_UNORM, B8G8R8A8_SRGB} list -> UBWC + TILE6_3 on A642L.
+    for (DXGI_FORMAT f : { DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8X8_TYPELESS }) {
+        CHECK(EpiVkIsTypelessFormat(f));
+        CHECK(EpiVkMutableFormatList(f, list) == 2u);
+        CHECK(list[0] == VK_FORMAT_B8G8R8A8_UNORM && list[1] == VK_FORMAT_B8G8R8A8_SRGB);
+    }
+
+    // All other color typeless formats provide a non-empty format list containing their base VkFormat.
+    const DXGI_FORMAT colorTypeless[] = {
+        DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R32G32B32A32_TYPELESS,
+        DXGI_FORMAT_R32G32B32_TYPELESS, DXGI_FORMAT_R32G32_TYPELESS, DXGI_FORMAT_R32_TYPELESS,
+        DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R8G8_TYPELESS,
+        DXGI_FORMAT_R8_TYPELESS, DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_BC1_TYPELESS,
+        DXGI_FORMAT_BC2_TYPELESS, DXGI_FORMAT_BC3_TYPELESS, DXGI_FORMAT_BC4_TYPELESS,
+        DXGI_FORMAT_BC5_TYPELESS, DXGI_FORMAT_BC6H_TYPELESS, DXGI_FORMAT_BC7_TYPELESS,
+    };
+    for (DXGI_FORMAT f : colorTypeless) {
+        CHECK(EpiVkIsTypelessFormat(f));
+        const uint32_t n = EpiVkMutableFormatList(f, list);
+        CHECK(n >= 2u && n <= 6u);
+        const VkFormat base = EpiVkGetFormatInfo(f).vkFmt;
+        bool hasBase = false;
+        for (uint32_t i = 0; i < n; ++i) if (list[i] == base) hasBase = true;
+        CHECK(hasBase);
+    }
+    // Depth-stencil typeless formats do not emit a color mutable format list.
+    CHECK(EpiVkIsTypelessFormat(DXGI_FORMAT_R24G8_TYPELESS) && EpiVkMutableFormatList(DXGI_FORMAT_R24G8_TYPELESS, list) == 0u);
+    CHECK(EpiVkIsTypelessFormat(DXGI_FORMAT_R32G8X24_TYPELESS) && EpiVkMutableFormatList(DXGI_FORMAT_R32G8X24_TYPELESS, list) == 0u);
+}
+
+static void TestFlushPlan()
+{
+    // Empty list -> AsyncOnly
+    EpiVkFlushPlan p = EpiVkPlanFlush(nullptr, 0, 10);
+    CHECK(p.action == EpiVkFlushAction::AsyncOnly && p.waitSerial == 0);
+
+    // Idle / unstamped shared surface (never used or already completed) -> AsyncOnly (no permanent stall!)
+    const EpiVkFlushSurface idleShared[] = {
+        { /*shared=*/true, /*imgDirty=*/false, /*hasKmdBuf=*/false, /*lastUse=*/0, /*stampSerial=*/0 },
+        { /*shared=*/true, /*imgDirty=*/false, /*hasKmdBuf=*/true,  /*lastUse=*/10, /*stampSerial=*/9 },
+    };
+    p = EpiVkPlanFlush(idleShared, 2, 10);
+    CHECK(p.action == EpiVkFlushAction::AsyncOnly && p.waitSerial == 0);
+
+    // Non-shared dirty surface WITH kmdBuf (unpresented backbuffer) -> AsyncOnly
+    const EpiVkFlushSurface dirtyBackbuf[] = {
+        { /*shared=*/false, /*imgDirty=*/true, /*hasKmdBuf=*/true, /*lastUse=*/12, /*stampSerial=*/0 },
+    };
+    p = EpiVkPlanFlush(dirtyBackbuf, 1, 10);
+    CHECK(p.action == EpiVkFlushAction::AsyncOnly && p.waitSerial == 0);
+
+    // Non-shared dirty surface WITHOUT kmdBuf (CPU-fallback surface) -> PublishAndWait
+    const EpiVkFlushSurface dirtyCpu[] = {
+        { /*shared=*/false, /*imgDirty=*/true, /*hasKmdBuf=*/false, /*lastUse=*/12, /*stampSerial=*/0 },
+    };
+    p = EpiVkPlanFlush(dirtyCpu, 1, 10);
+    CHECK(p.action == EpiVkFlushAction::PublishAndWait);
+
+    // Shared surface in flight (not dirty) -> WaitSharedSerial up to max(lastUse, stampSerial)
+    const EpiVkFlushSurface inFlightShared[] = {
+        { /*shared=*/true, /*imgDirty=*/false, /*hasKmdBuf=*/true, /*lastUse=*/12, /*stampSerial=*/0 },
+        { /*shared=*/true, /*imgDirty=*/false, /*hasKmdBuf=*/true, /*lastUse=*/11, /*stampSerial=*/14 },
+        { /*shared=*/false, /*imgDirty=*/false, /*hasKmdBuf=*/true, /*lastUse=*/20, /*stampSerial=*/0 },
+    };
+    p = EpiVkPlanFlush(inFlightShared, 3, 10);
+    CHECK(p.action == EpiVkFlushAction::WaitSharedSerial && p.waitSerial == 14u);
+
+    // Dirty shared surface overrides WaitSharedSerial -> PublishAndWait
+    const EpiVkFlushSurface mixed[] = {
+        { /*shared=*/true, /*imgDirty=*/false, /*hasKmdBuf=*/true, /*lastUse=*/12, /*stampSerial=*/0 },
+        { /*shared=*/true, /*imgDirty=*/true,  /*hasKmdBuf=*/true, /*lastUse=*/11, /*stampSerial=*/0 },
+    };
+    p = EpiVkPlanFlush(mixed, 2, 10);
+    CHECK(p.action == EpiVkFlushAction::PublishAndWait);
+}
+
+struct MockMemBackend {
+    struct Entry { uint32_t memType; uint64_t bytes; bool mapped; uint8_t* fakeBase; };
+    uint64_t nextHandle = 1;
+    uint64_t maxSingleAlloc = UINT64_MAX;
+    bool failAll = false;
+    uint64_t allocCalls = 0;
+    uint64_t freeCalls = 0;
+    std::map<uint64_t, Entry> live;
+
+    bool AllocMemory(uint32_t memTypeIndex, uint64_t bytes, bool hostMap, uint64_t* memOut, uint8_t** mapOut)
+    {
+        ++allocCalls;
+        if (failAll || bytes > maxSingleAlloc) return false;
+        const uint64_t h = nextHandle++;
+        uint8_t* base = hostMap ? reinterpret_cast<uint8_t*>(0x100000000ULL + h * (64ULL << 20)) : nullptr;
+        live[h] = { memTypeIndex, bytes, hostMap, base };
+        *memOut = h;
+        *mapOut = base;
+        return true;
+    }
+    void FreeMemory(uint64_t mem, bool mapped)
+    {
+        ++freeCalls;
+        auto it = live.find(mem);
+        CHECK(it != live.end());
+        if (it != live.end()) {
+            CHECK(it->second.mapped == mapped);
+            live.erase(it);
+        }
+    }
+};
+
+static void TestSubAllocator()
+{
+    MockMemBackend bk;
+    EpiVkSubAllocator alloc;
+
+    // 1. Basic buffer sub-allocation, minimum 256 B alignment, host pointer arithmetic, single chunk backend call.
+    EpiVkSubAlloc a1 = alloc.Alloc(bk, 64, 16, 0, EpiVkMemClass::LinearBuffer, true);
+    EpiVkSubAlloc a2 = alloc.Alloc(bk, 1000, 64, 0, EpiVkMemClass::LinearBuffer, true);
+    EpiVkSubAlloc a3 = alloc.Alloc(bk, 4096, 4096, 0, EpiVkMemClass::LinearBuffer, true);
+    EpiVkSubAlloc a4 = alloc.Alloc(bk, 768, 768, 0, EpiVkMemClass::LinearBuffer, true);
+    CHECK(a1.Valid() && !a1.IsDedicated() && a1.offset == 0);
+    CHECK(a2.Valid() && a2.memHandle == a1.memHandle && a2.offset == 256u);
+    CHECK(a3.Valid() && a3.memHandle == a1.memHandle && (a3.offset % 4096u) == 0 && a3.offset >= a2.offset + a2.size);
+    // Best-fit packs a4 (768 B, align 768) into the alignment gap [1256, 4096) before a3 at offset 1536!
+    CHECK(a4.Valid() && a4.memHandle == a1.memHandle && (a4.offset % 768u) == 0);
+    CHECK(a4.offset >= a2.offset + a2.size && a4.offset + a4.size <= a3.offset);
+    CHECK(bk.allocCalls == 1u);
+    CHECK(a2.map == bk.live[a1.memHandle].fakeBase + a2.offset);
+    CHECK(a3.map == bk.live[a1.memHandle].fakeBase + a3.offset);
+    CHECK(a4.map == bk.live[a1.memHandle].fakeBase + a4.offset);
+
+    // 2. Separate pools for LinearBuffer vs OptimalImage (no bufferImageGranularity conflicts) and per memTypeIndex.
+    EpiVkSubAlloc img1 = alloc.Alloc(bk, 65536, 4096, 0, EpiVkMemClass::OptimalImage, false);
+    EpiVkSubAlloc img2 = alloc.Alloc(bk, 65536, 65536, 0, EpiVkMemClass::OptimalImage, false);
+    EpiVkSubAlloc bufType1 = alloc.Alloc(bk, 1024, 256, 1, EpiVkMemClass::LinearBuffer, true);
+    CHECK(img1.Valid() && !img1.IsDedicated() && img1.map == nullptr && img1.memHandle != a1.memHandle);
+    CHECK(img2.Valid() && img2.memHandle == img1.memHandle && (img2.offset % 65536u) == 0);
+    CHECK(bufType1.Valid() && bufType1.memHandle != a1.memHandle && bufType1.memHandle != img1.memHandle);
+    CHECK(bk.allocCalls == 3u);
+
+    // 3. Coalescing in all 4 orders (isolated, merge-left, merge-right, merge-both) restores full 16 MiB free range.
+    alloc.Free(bk, a2); // middle isolated hole
+    alloc.Free(bk, a1); // merges right with a2
+    alloc.Free(bk, a4); // merges right with tail
+    alloc.Free(bk, a3); // merges both left and right -> entire chunk coalesced!
+    CHECK(alloc.UsedBytes(0, EpiVkMemClass::LinearBuffer) == 0u);
+    CHECK(alloc.EmptyChunkCount(0, EpiVkMemClass::LinearBuffer) == 1u);
+    const EpiVkSubPool& bufPool = alloc.pools[EpiVkSubAllocator::PoolIndex(0, EpiVkMemClass::LinearBuffer)];
+    CHECK(bufPool.chunks.size() == 1u && bufPool.chunks[0].freeList.size() == 1u);
+    CHECK(bufPool.chunks[0].freeList[0].offset == 0 && bufPool.chunks[0].freeList[0].size == EPI_VK_SUBALLOC_CHUNK_BYTES);
+
+    alloc.Free(bk, img1);
+    alloc.Free(bk, img2);
+    alloc.Free(bk, bufType1);
+
+    // 4. Multi-chunk growth + warm-chunk retention (max 2 empty chunks) + excess-chunk eviction.
+    std::vector<EpiVkSubAlloc> burst;
+    // 16 allocations of 4 MiB each = 64 MiB -> needs 4 chunks of 16 MiB.
+    for (int i = 0; i < 16; ++i) {
+        EpiVkSubAlloc x = alloc.Alloc(bk, 4ULL << 20, 4096, 2, EpiVkMemClass::OptimalImage, false);
+        CHECK(x.Valid() && !x.IsDedicated());
+        burst.push_back(x);
+    }
+    CHECK(alloc.LiveChunkCount(2, EpiVkMemClass::OptimalImage) == 4u);
+    const uint64_t freesBefore = bk.freeCalls;
+    for (const EpiVkSubAlloc& x : burst) alloc.Free(bk, x);
+    // 2 empty chunks stay warm, 2 excess empty chunks were evicted back to backend!
+    CHECK(alloc.LiveChunkCount(2, EpiVkMemClass::OptimalImage) == EPI_VK_SUBALLOC_MAX_WARM);
+    CHECK(alloc.EmptyChunkCount(2, EpiVkMemClass::OptimalImage) == EPI_VK_SUBALLOC_MAX_WARM);
+    CHECK(bk.freeCalls == freesBefore + 2u);
+    // Next burst of up to 32 MiB reuses the 2 warm chunks with ZERO backend alloc calls!
+    const uint64_t allocsBefore = bk.allocCalls;
+    burst.clear();
+    for (int i = 0; i < 8; ++i) burst.push_back(alloc.Alloc(bk, 4ULL << 20, 4096, 2, EpiVkMemClass::OptimalImage, false));
+    CHECK(bk.allocCalls == allocsBefore);
+    for (const EpiVkSubAlloc& x : burst) alloc.Free(bk, x);
+    CHECK(alloc.LiveChunkCount(2, EpiVkMemClass::OptimalImage) == EPI_VK_SUBALLOC_MAX_WARM);
+
+    // 5. > 4 MiB dedicated bypass and forceDedicated bypass.
+    EpiVkSubAlloc big = alloc.Alloc(bk, (4ULL << 20) + 4096u, 4096, 0, EpiVkMemClass::OptimalImage, false);
+    CHECK(big.Valid() && big.IsDedicated() && big.offset == 0);
+    EpiVkSubAlloc probe = alloc.Alloc(bk, 4096, 256, 0, EpiVkMemClass::LinearBuffer, true, /*forceDedicated=*/true);
+    CHECK(probe.Valid() && probe.IsDedicated() && probe.map != nullptr);
+    const uint64_t freesDed = bk.freeCalls;
+    alloc.Free(bk, big);
+    alloc.Free(bk, probe);
+    CHECK(bk.freeCalls == freesDed + 2u);
+
+    // 6. OOM fallback: 16 MiB fails -> 8 MiB chunk succeeds; then 8 MiB fails -> dedicated succeeds; then failAll -> invalid.
+    bk.maxSingleAlloc = EPI_VK_SUBALLOC_FALLBACK_BYTES;
+    EpiVkSubAlloc fb8 = alloc.Alloc(bk, 1ULL << 20, 4096, 3, EpiVkMemClass::OptimalImage, false);
+    CHECK(fb8.Valid() && !fb8.IsDedicated());
+    CHECK(bk.live[fb8.memHandle].bytes == EPI_VK_SUBALLOC_FALLBACK_BYTES);
+    alloc.Free(bk, fb8);
+
+    bk.maxSingleAlloc = 1ULL << 20;
+    EpiVkSubAlloc fbDed = alloc.Alloc(bk, 512ULL << 10, 4096, 4, EpiVkMemClass::OptimalImage, false);
+    CHECK(fbDed.Valid() && fbDed.IsDedicated());
+    CHECK(bk.live[fbDed.memHandle].bytes == (512ULL << 10));
+    alloc.Free(bk, fbDed);
+
+    bk.failAll = true;
+    EpiVkSubAlloc fail = alloc.Alloc(bk, 4096, 256, 5, EpiVkMemClass::LinearBuffer, true);
+    CHECK(!fail.Valid());
+    bk.failAll = false;
+    bk.maxSingleAlloc = UINT64_MAX;
+
+    // 7. Stress test: 2000 randomized alloc/free ops checking zero overlap, exact alignment, and clean teardown.
+    struct LiveRec { EpiVkSubAlloc a; };
+    std::vector<LiveRec> active;
+    uint32_t rng = 0x13579BDFu;
+    const auto nextRand = [&rng]() -> uint32_t {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return rng;
+    };
+    const uint64_t aligns[] = { 16, 256, 512, 768, 4096, 16384, 65536 };
+    for (int step = 0; step < 2000; ++step) {
+        const bool doAlloc = active.empty() || (active.size() < 96u && (nextRand() % 100u) < 58u);
+        if (doAlloc) {
+            const bool isImg = (nextRand() & 1u) != 0u;
+            const uint32_t mt = nextRand() % 2u;
+            const uint64_t al = aligns[nextRand() % (sizeof(aligns) / sizeof(aligns[0]))];
+            const uint64_t sz = ((nextRand() % 10u) == 0u)
+                ? ((4ULL << 20) + 65536ULL)               // occasional dedicated > 4 MiB
+                : (256ULL + (nextRand() % (512ULL << 10))); // 256 B .. 512 KiB
+            EpiVkSubAlloc sub = alloc.Alloc(bk, sz, al, mt, isImg ? EpiVkMemClass::OptimalImage : EpiVkMemClass::LinearBuffer, !isImg);
+            CHECK(sub.Valid());
+            const uint64_t effAlign = al > EPI_VK_SUBALLOC_MIN_ALIGN ? al : EPI_VK_SUBALLOC_MIN_ALIGN;
+            if (!sub.IsDedicated()) CHECK((sub.offset % effAlign) == 0u);
+            if (!isImg) CHECK(sub.map == bk.live[sub.memHandle].fakeBase + sub.offset);
+            else CHECK(sub.map == nullptr);
+            // Verify no overlap with any other active allocation sharing the same memHandle.
+            for (const LiveRec& o : active) {
+                if (o.a.memHandle == sub.memHandle) {
+                    const bool disjoint = (sub.offset + sub.size <= o.a.offset) || (o.a.offset + o.a.size <= sub.offset);
+                    CHECK(disjoint);
+                }
+            }
+            active.push_back({ sub });
+        } else {
+            const size_t idx = nextRand() % active.size();
+            alloc.Free(bk, active[idx].a);
+            active.erase(active.begin() + (ptrdiff_t)idx);
+        }
+    }
+    for (const LiveRec& o : active) alloc.Free(bk, o.a);
+    active.clear();
+    alloc.Destroy(bk);
+    CHECK(bk.live.empty());
+    CHECK(alloc.TotalChunkBytes() == 0u);
+    CHECK(alloc.statChunksCreated == alloc.statChunksFreed);
+    CHECK(alloc.statSubAllocs == alloc.statSubFrees);
+    CHECK(alloc.statDedicatedAllocs == alloc.statDedicatedFrees);
+}
+
 int main()
 {
+    const auto colorFlags = EpiVkImageBaseFlags(false, 1);
+    CHECK(colorFlags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
+    CHECK(colorFlags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT);
+    CHECK(EpiVkImageBaseFlags(true, 1) == VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
+    CHECK(EpiVkImageBaseFlags(false, 4) == VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
+    const auto bgra = EpiVkGetFormatInfo(DXGI_FORMAT_B8G8R8A8_UNORM);
+    CHECK(EpiVkViewFormat(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, bgra).vkFmt != bgra.vkFmt);
+    CHECK(EpiVkDynamicStrideFits(0, 16, 4));
+    CHECK(EpiVkDynamicStrideFits(20, 16, 4));
+    CHECK(!EpiVkDynamicStrideFits(16, 16, 4));
+    CHECK(!EpiVkDynamicStrideFits(16, UINT32_MAX, 4));
     TestEnumBitfields();
     TestBindings();
     TestLayouts();
@@ -361,6 +643,9 @@ int main()
     TestProbe();
     TestNumbers();
     TestFormats();
+    TestMutableFormatList();
+    TestFlushPlan();
+    TestSubAllocator();
     printf("umd_vk_test: %d checks, %d failures\n", g_Checks, g_Fails);
     return g_Fails ? 1 : 0;
 }

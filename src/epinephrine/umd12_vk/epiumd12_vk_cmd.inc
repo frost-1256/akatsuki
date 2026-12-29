@@ -28,8 +28,19 @@ static void EnsureImageGeneral(EpiVk12Device* d, VkCommandBuffer cmd, EpiVk12Res
 static void EndRenderingIfActive(EpiVk12CommandList* cl)
 {
     if (!cl || !cl->dev || !cl->recording || !cl->renderingActive) return;
+    if (cl->activeOccHeap && cl->activeOccHeap->pool && cl->activeOccStartedInVk) {
+        cl->dev->vk.CmdEndQuery(cl->cmd, cl->activeOccHeap->pool, cl->activeOccIndex);
+        cl->activeOccStartedInVk = false;
+        cl->activeOccCompletedAny = true;
+    }
     cl->dev->vk.CmdEndRendering(cl->cmd);
     cl->renderingActive = false;
+}
+
+static uint64_t NextSurfaceStamp()
+{
+    static volatile LONG s_StampSeq = 0;
+    return ((uint64_t)GetCurrentProcessId() << 32) | (uint32_t)InterlockedIncrement(&s_StampSeq);
 }
 
 static void RecordKmdPublish(EpiVk12Device* d, VkCommandBuffer cmd, EpiVk12Resource* r)
@@ -62,12 +73,124 @@ static void RecordKmdPublish(EpiVk12Device* d, VkCommandBuffer cmd, EpiVk12Resou
     d->vk.CmdCopyImageToBuffer(cmd, r->img, VK_IMAGE_LAYOUT_GENERAL, r->kmdBuf, 1, &reg);
 
     if (r->trailer && r->kmdMap) {
-        static volatile LONG s_StampSeq = 0;
-        const uint64_t stamp = ((uint64_t)GetCurrentProcessId() << 32) | (uint32_t)InterlockedIncrement(&s_StampSeq);
+        // Order pixel copy before trailer stamp update so readers never observe a new stamp with stale pixels.
+        VkBufferMemoryBarrier2 bb = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2 };
+        bb.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        bb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        bb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        bb.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        bb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bb.buffer = r->kmdBuf;
+        bb.offset = 0;
+        bb.size = VK_WHOLE_SIZE;
+        VkDependencyInfo stampDep = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+        stampDep.bufferMemoryBarrierCount = 1;
+        stampDep.pBufferMemoryBarriers = &bb;
+        d->vk.CmdPipelineBarrier2(cmd, &stampDep);
+
+        const uint64_t stamp = NextSurfaceStamp();
         const uint64_t at = (uint64_t)(reinterpret_cast<uint8_t*>(r->trailer) - r->kmdMap) + offsetof(EPI_SURFACE_TRAILER, Stamp);
         d->vk.CmdUpdateBuffer(cmd, r->kmdBuf, at, sizeof(stamp), &stamp);
     }
+
+    // Flush GPU transfer writes out to memory visible to DWM / scanout / host readers.
+    VkMemoryBarrier2 flushMb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+    flushMb.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    flushMb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    flushMb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
+    flushMb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_HOST_READ_BIT;
+    VkDependencyInfo flushDep = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+    flushDep.memoryBarrierCount = 1;
+    flushDep.pMemoryBarriers = &flushMb;
+    d->vk.CmdPipelineBarrier2(cmd, &flushDep);
+
     r->imgDirtyToKmd = false;
+}
+
+static void PublishKmdSurfaceImmediate(EpiVk12Device* d, EpiVk12Resource* r)
+{
+    if (!d || d->deviceLost || !r || !r->img || (!r->kmdBuf && !r->kmdMap)) return;
+
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    VkBuffer stagingBuf = VK_NULL_HANDLE;
+    VkDeviceMemory stagingMem = VK_NULL_HANDLE;
+    uint8_t* stagingMap = nullptr;
+
+    const UINT w = (UINT)(r->desc.Width ? r->desc.Width : 1u);
+    const UINT h = r->desc.Height ? r->desc.Height : 1u;
+    const uint32_t bpp = r->fmtInfo.blockBytes ? r->fmtInfo.blockBytes : 4u;
+    const uint32_t rowBytes = w * bpp;
+    const uint32_t pitch = r->kmdPitch ? r->kmdPitch : rowBytes;
+    const uint64_t copyBytes = (uint64_t)pitch * h;
+    const bool useCpu = (!r->kmdBuf && r->kmdMap && copyBytes > 0u);
+
+    if (useCpu && !CreateVkBufferFor(d, copyBytes, true, true, &stagingBuf, &stagingMem, nullptr, &stagingMap)) {
+        return;
+    }
+
+    VkCommandPoolCreateInfo cp = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+    cp.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+    cp.queueFamilyIndex = d->queueFamily;
+    if (d->vk.CreateCommandPool(d->dev, &cp, nullptr, &pool) == VK_SUCCESS) {
+        VkCommandBufferAllocateInfo ca = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+        ca.commandPool = pool;
+        ca.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ca.commandBufferCount = 1;
+        VkFenceCreateInfo fc = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        if (d->vk.AllocateCommandBuffers(d->dev, &ca, &cmd) == VK_SUCCESS &&
+            d->vk.CreateFence(d->dev, &fc, nullptr, &fence) == VK_SUCCESS) {
+            VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            if (d->vk.BeginCommandBuffer(cmd, &bi) == VK_SUCCESS) {
+                if (!useCpu) {
+                    RecordKmdPublish(d, cmd, r);
+                } else {
+                    EnsureImageGeneral(d, cmd, r);
+                    VkBufferImageCopy reg = {};
+                    reg.bufferRowLength = bpp ? (pitch / bpp) : 0u;
+                    reg.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                    reg.imageExtent = { w, h, 1u };
+                    d->vk.CmdCopyImageToBuffer(cmd, r->img, VK_IMAGE_LAYOUT_GENERAL, stagingBuf, 1, &reg);
+                }
+                if (d->vk.EndCommandBuffer(cmd) == VK_SUCCESS) {
+                    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+                    si.commandBufferCount = 1;
+                    si.pCommandBuffers = &cmd;
+                    const VkResult vr = d->vk.QueueSubmit(d->queue, 1, &si, fence);
+                    if (vr == VK_SUCCESS) {
+                        const VkResult wvr = d->vk.WaitForFences(d->dev, 1, &fence, VK_TRUE, 5000000000ULL);
+                        if (wvr == VK_ERROR_DEVICE_LOST) d->deviceLost = true;
+                        else if (wvr == VK_SUCCESS && useCpu && stagingMap) {
+                            if (r->trailer) InterlockedIncrement(&r->trailer->Writer);
+                            for (UINT y = 0; y < h; ++y) {
+                                memcpy(r->kmdMap + (size_t)y * pitch, stagingMap + (size_t)y * pitch, rowBytes);
+                            }
+                            if (r->trailer) {
+                                MemoryBarrier();
+                                r->trailer->Stamp = NextSurfaceStamp();
+                                InterlockedIncrement(&r->trailer->Writer);
+                            }
+                            r->imgDirtyToKmd = false;
+                        }
+                    } else if (vr == VK_ERROR_DEVICE_LOST) {
+                        d->deviceLost = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (fence) d->vk.DestroyFence(d->dev, fence, nullptr);
+    if (pool) d->vk.DestroyCommandPool(d->dev, pool, nullptr);
+    if (stagingBuf) {
+        UnregisterBufferVa(d, stagingBuf);
+        if (stagingMap && stagingMem) d->vk.UnmapMemory(d->dev, stagingMem);
+        d->vk.DestroyBuffer(d->dev, stagingBuf, nullptr);
+    }
+    if (stagingMem) d->vk.FreeMemory(d->dev, stagingMem, nullptr);
 }
 
 // ---- Transient Descriptor Pool Helpers (owned by EpiVk12CommandAllocator) ----
@@ -232,6 +355,11 @@ static bool BeginCmdListRecording(EpiVk12CommandList* cl, EpiVk12CommandAllocato
     cl->boundCmpPso = nullptr;
     cl->gfxRoot.Reset();
     cl->cmpRoot.Reset();
+    cl->activeOccHeap = nullptr;
+    cl->activeOccIndex = 0;
+    cl->activeOccBinary = false;
+    cl->activeOccStartedInVk = false;
+    cl->activeOccCompletedAny = false;
     cl->kmdDirtyOnSubmit.clear();
     if (!cl->cmd) return false;
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
@@ -1146,6 +1274,14 @@ static void EnsureRenderingActive(EpiVk12CommandList* cl, uint32_t& outW, uint32
 
     d->vk.CmdBeginRendering(cl->cmd, &ri);
     cl->renderingActive = true;
+
+    if (cl->activeOccHeap && cl->activeOccHeap->pool && !cl->activeOccStartedInVk && !cl->activeOccCompletedAny) {
+        const VkQueryControlFlags qflags = (!cl->activeOccBinary && d->hasOcclusionQueryPrecise)
+                                               ? VK_QUERY_CONTROL_PRECISE_BIT
+                                               : 0u;
+        d->vk.CmdBeginQuery(cl->cmd, cl->activeOccHeap->pool, cl->activeOccIndex, qflags);
+        cl->activeOccStartedInVk = true;
+    }
 }
 
 static bool PrepareGraphicsDraw(EpiVk12CommandList* cl)
@@ -1263,13 +1399,12 @@ static void APIENTRY Vk12DrawIndexedInstanced(
     InterlockedIncrement(&cl->dev->cntDraws);
 }
 
-static void APIENTRY Vk12Dispatch(D3D12DDI_HCOMMANDLIST hCl, UINT x, UINT y, UINT z)
+static bool PrepareComputeDispatch(EpiVk12CommandList* cl)
 {
-    auto* cl = static_cast<EpiVk12CommandList*>(hCl.pDrvPrivate);
-    if (!cl || !cl->dev || !cl->recording || !x || !y || !z) return;
+    if (!cl || !cl->dev || !cl->recording) return false;
     EpiVk12Device* d = cl->dev;
     EpiVk12PipelineState* pso = cl->curPso;
-    if (!pso || !pso->isCompute || !pso->pipeline) return;
+    if (!pso || !pso->isCompute || !pso->pipeline) return false;
 
     EndRenderingIfActive(cl);
 
@@ -1287,10 +1422,146 @@ static void APIENTRY Vk12Dispatch(D3D12DDI_HCOMMANDLIST hCl, UINT x, UINT y, UIN
     if (ds != VK_NULL_HANDLE) {
         d->vk.CmdBindDescriptorSets(cl->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pso->layout, 0, 1, &ds, 0, nullptr);
     }
-
-    d->vk.CmdDispatch(cl->cmd, x, y, z);
-    InterlockedIncrement(&d->cntDispatches);
+    return true;
 }
+
+static void APIENTRY Vk12Dispatch(D3D12DDI_HCOMMANDLIST hCl, UINT x, UINT y, UINT z)
+{
+    auto* cl = static_cast<EpiVk12CommandList*>(hCl.pDrvPrivate);
+    if (!x || !y || !z || !PrepareComputeDispatch(cl)) return;
+    cl->dev->vk.CmdDispatch(cl->cmd, x, y, z);
+    InterlockedIncrement(&cl->dev->cntDispatches);
+}
+
+static void APIENTRY Vk12ExecuteIndirect(
+    D3D12DDI_HCOMMANDLIST hCl,
+    D3D12DDI_HCOMMANDSIGNATURE hCmdSig,
+    UINT maxCommandCount,
+    D3D12DDIARG_BUFFER_PLACEMENT argumentBuffer,
+    D3D12DDIARG_BUFFER_PLACEMENT countBuffer)
+{
+    auto* cl = static_cast<EpiVk12CommandList*>(hCl.pDrvPrivate);
+    auto* sig = static_cast<EpiVk12CommandSignature*>(hCmdSig.pDrvPrivate);
+    if (!cl || !cl->dev || !cl->recording || !sig || !sig->layout.valid || maxCommandCount == 0u) return;
+
+    auto* argRes = static_cast<EpiVk12Resource*>(argumentBuffer.BaseAddress.UMD.hResource.pDrvPrivate);
+    if (!argRes || !argRes->buf) return;
+    auto* cntRes = static_cast<EpiVk12Resource*>(countBuffer.BaseAddress.UMD.hResource.pDrvPrivate);
+    const bool hasCount = (cntRes != nullptr && cntRes->buf != VK_NULL_HANDLE);
+    const VkDeviceSize argOff = argumentBuffer.BaseAddress.UMD.Offset + sig->layout.actionOffset;
+    const VkDeviceSize cntOff = countBuffer.BaseAddress.UMD.Offset;
+    const uint32_t stride = sig->byteStride;
+    EpiVk12Device* d = cl->dev;
+
+    switch (sig->layout.actionOp) {
+    case EpiVk12IndirectOp::Draw:
+        if (!PrepareGraphicsDraw(cl)) return;
+        if (hasCount && d->hasDrawIndirectCount && d->vk.CmdDrawIndirectCount) {
+            d->vk.CmdDrawIndirectCount(cl->cmd, argRes->buf, argOff, cntRes->buf, cntOff, maxCommandCount, stride);
+        } else if (maxCommandCount == 1u || d->hasMultiDrawIndirect) {
+            d->vk.CmdDrawIndirect(cl->cmd, argRes->buf, argOff, maxCommandCount, stride);
+        } else {
+            for (UINT i = 0; i < maxCommandCount; ++i) {
+                d->vk.CmdDrawIndirect(cl->cmd, argRes->buf, argOff + (VkDeviceSize)i * stride, 1u, stride);
+            }
+        }
+        InterlockedIncrement(&d->cntDraws);
+        InterlockedIncrement(&d->cntIndirect);
+        break;
+
+    case EpiVk12IndirectOp::DrawIndexed: {
+        if (!PrepareGraphicsDraw(cl) || !cl->hasIb) return;
+        VkBuffer ibBuf = VK_NULL_HANDLE;
+        VkDeviceSize ibOff = 0, ibRem = 0;
+        if (!ResolveGpuVaToBuffer(d, cl->ib.BufferLocation, &ibBuf, &ibOff, &ibRem) || !ibBuf) return;
+        const VkIndexType idxType = (cl->ib.Format == DXGI_FORMAT_R16_UINT) ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+        d->vk.CmdBindIndexBuffer(cl->cmd, ibBuf, ibOff, idxType);
+        if (hasCount && d->hasDrawIndirectCount && d->vk.CmdDrawIndexedIndirectCount) {
+            d->vk.CmdDrawIndexedIndirectCount(cl->cmd, argRes->buf, argOff, cntRes->buf, cntOff, maxCommandCount, stride);
+        } else if (maxCommandCount == 1u || d->hasMultiDrawIndirect) {
+            d->vk.CmdDrawIndexedIndirect(cl->cmd, argRes->buf, argOff, maxCommandCount, stride);
+        } else {
+            for (UINT i = 0; i < maxCommandCount; ++i) {
+                d->vk.CmdDrawIndexedIndirect(cl->cmd, argRes->buf, argOff + (VkDeviceSize)i * stride, 1u, stride);
+            }
+        }
+        InterlockedIncrement(&d->cntDraws);
+        InterlockedIncrement(&d->cntIndirect);
+        break;
+    }
+
+    case EpiVk12IndirectOp::Dispatch:
+        if (!PrepareComputeDispatch(cl)) return;
+        for (UINT i = 0; i < maxCommandCount; ++i) {
+            d->vk.CmdDispatchIndirect(cl->cmd, argRes->buf, argOff + (VkDeviceSize)i * stride);
+        }
+        InterlockedIncrement(&d->cntDispatches);
+        InterlockedIncrement(&d->cntIndirect);
+        break;
+
+    default:
+        break;
+    }
+}
+
+static void APIENTRY Vk12CmdListBlt(D3D12DDI_HCOMMANDLIST hCl, const D3D12DDIARG_BLT* p)
+{
+    auto* cl = static_cast<EpiVk12CommandList*>(hCl.pDrvPrivate);
+    if (!cl || !cl->dev || !cl->recording || !p) return;
+    auto* dst = static_cast<EpiVk12Resource*>(p->hDstResource.pDrvPrivate);
+    auto* src = static_cast<EpiVk12Resource*>(p->hSrcResource.pDrvPrivate);
+    if (!dst || !src || !dst->img || !src->img) return;
+    if (p->SrcRight <= p->SrcLeft || p->SrcBottom <= p->SrcTop ||
+        p->DstRight <= p->DstLeft || p->DstBottom <= p->DstTop) return;
+
+    EndRenderingIfActive(cl);
+    EpiVk12Device* d = cl->dev;
+    EnsureImageGeneral(d, cl->cmd, src);
+    EnsureImageGeneral(d, cl->cmd, dst);
+
+    const UINT smips = src->desc.MipLevels ? src->desc.MipLevels : 1u;
+    const UINT dmips = dst->desc.MipLevels ? dst->desc.MipLevels : 1u;
+    const VkImageSubresourceLayers ss = { VK_IMAGE_ASPECT_COLOR_BIT, p->SrcSubresource % smips, p->SrcSubresource / smips, 1u };
+    const VkImageSubresourceLayers ds = { VK_IMAGE_ASPECT_COLOR_BIT, p->DstSubresource % dmips, p->DstSubresource / dmips, 1u };
+    const uint32_t sw = p->SrcRight - p->SrcLeft, sh = p->SrcBottom - p->SrcTop;
+    const uint32_t dw = p->DstRight - p->DstLeft, dh = p->DstBottom - p->DstTop;
+
+    if (src->desc.SampleDesc.Count > 1u && sw == dw && sh == dh) {
+        VkImageResolve r = {};
+        r.srcSubresource = ss;
+        r.srcOffset = { (int32_t)p->SrcLeft, (int32_t)p->SrcTop, 0 };
+        r.dstSubresource = ds;
+        r.dstOffset = { (int32_t)p->DstLeft, (int32_t)p->DstTop, 0 };
+        r.extent = { sw, sh, 1u };
+        d->vk.CmdResolveImage(cl->cmd, src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+    } else if (sw == dw && sh == dh && src->fmtInfo.vkFmt == dst->fmtInfo.vkFmt) {
+        VkImageCopy c = {};
+        c.srcSubresource = ss;
+        c.srcOffset = { (int32_t)p->SrcLeft, (int32_t)p->SrcTop, 0 };
+        c.dstSubresource = ds;
+        c.dstOffset = { (int32_t)p->DstLeft, (int32_t)p->DstTop, 0 };
+        c.extent = { sw, sh, 1u };
+        d->vk.CmdCopyImage(cl->cmd, src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    } else {
+        VkImageBlit bl = {};
+        bl.srcSubresource = ss;
+        bl.srcOffsets[0] = { (int32_t)p->SrcLeft, (int32_t)p->SrcTop, 0 };
+        bl.srcOffsets[1] = { (int32_t)p->SrcRight, (int32_t)p->SrcBottom, 1 };
+        bl.dstSubresource = ds;
+        bl.dstOffsets[0] = { (int32_t)p->DstLeft, (int32_t)p->DstTop, 0 };
+        bl.dstOffsets[1] = { (int32_t)p->DstRight, (int32_t)p->DstBottom, 1 };
+        d->vk.CmdBlitImage(cl->cmd, src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
+                           (sw == dw && sh == dh) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+    }
+
+    if (dst->hAlloc) {
+        dst->imgDirtyToKmd = true;
+        cl->kmdDirtyOnSubmit.push_back(dst);
+    }
+    InterlockedIncrement(&d->cntCopies);
+}
+
+static void WaitQueueTimelineIdle(EpiVk12CommandQueue* q);
 
 // D3D12 Present command-list DDI (called by DXGI before KMD present).
 static void APIENTRY Vk12CmdListPresent(
@@ -1306,6 +1577,7 @@ static void APIENTRY Vk12CmdListPresent(
     pOut->BackBufferMultiplicity = 1;
     if (!cl || !q || !pArgs) return;
     EndRenderingIfActive(cl);
+    EpiVk12Device* d = cl->dev;
 
     pOut->hContext = q->hContext;
     EpiVk12Resource* src = (pArgs->SurfacesToPresent > 0 && pArgs->phSurfacesToPresent)
@@ -1313,33 +1585,238 @@ static void APIENTRY Vk12CmdListPresent(
                                : nullptr;
     EpiVk12Resource* dst = static_cast<EpiVk12Resource*>(pArgs->hDstResource.pDrvPrivate);
     if (src) {
+        if (!src->hAlloc && !src->isBuffer && src->img && src->hRt.handle &&
+            EpiVk12DdiFormat(src->desc.Format) != D3DDDIFMT_UNKNOWN) {
+            if (CreateKmdSurfaceAlloc(d, src, false, true)) src->imgDirtyToKmd = true;
+        }
         pOut->hSrcAllocation = src->hAlloc;
-        if (cl->recording && src->img && src->kmdBuf) {
-            RecordKmdPublish(cl->dev, cl->cmd, src);
-            pOut->AddedGpuWork = TRUE;
+        if (src->img && src->kmdBuf) {
+            if (src->imgDirtyToKmd) {
+                if (cl->recording) {
+                    RecordKmdPublish(d, cl->cmd, src);
+                    pOut->AddedGpuWork = TRUE;
+                } else {
+                    PublishKmdSurfaceImmediate(d, src);
+                }
+            } else {
+                // Already published during command list close; ensure Vulkan GPU execution completed.
+                AcquireSRWLockExclusive(&q->submitLock);
+                WaitQueueTimelineIdle(q);
+                ReleaseSRWLockExclusive(&q->submitLock);
+            }
+        } else if (src->img && src->kmdMap) {
+            AcquireSRWLockExclusive(&q->submitLock);
+            WaitQueueTimelineIdle(q);
+            ReleaseSRWLockExclusive(&q->submitLock);
+            PublishKmdSurfaceImmediate(d, src);
+        }
+        if (!src->hAlloc) {
+            EpiVk12Log("CmdListPresent: src has hAlloc=0 (%llux%u fmt=%u)",
+                       (unsigned long long)src->desc.Width, src->desc.Height, (UINT)src->desc.Format);
         }
     }
     if (dst) pOut->hDstAllocation = dst->hAlloc;
-    InterlockedIncrement(&cl->dev->cntPresents);
+
+    const LONG n = InterlockedIncrement(&d->cntPresents);
+    if (n <= 8 || (n % 300) == 0) {
+        EpiVk12LogVerbose("CmdListPresent #%ld src=0x%X dst=0x%X fl=0x%X kmdBuf=%d addedWork=%d draws=%ld clears=%ld",
+                          n, pOut->hSrcAllocation, pOut->hDstAllocation, pArgs->Flags.Value,
+                          (int)(src && src->kmdBuf != VK_NULL_HANDLE), (int)pOut->AddedGpuWork,
+                          d->cntDraws, d->cntClears);
+    }
 }
 
-// ---- Remaining Stubs (QueryHeap, CommandSignature, PipelineLibrary) ----
+// ---- Query Heaps & Command Signatures ----
+
+static SIZE_T APIENTRY Vk12CalcPrivateQueryHeapSize(D3D12DDI_HDEVICE, const D3D12DDIARG_CREATE_QUERY_HEAP_0001*)
+{
+    return sizeof(EpiVk12QueryHeap);
+}
+
+static HRESULT APIENTRY Vk12CreateQueryHeap(
+    D3D12DDI_HDEVICE hDev, const D3D12DDIARG_CREATE_QUERY_HEAP_0001* pDesc, D3D12DDI_HQUERYHEAP hQh)
+{
+    EpiVk12Device* d = Dev(hDev);
+    if (!d || !pDesc || !hQh.pDrvPrivate || pDesc->Count == 0u) return E_INVALIDARG;
+    const uint32_t mapped = EpiVk12QueryHeapTypeToVk((uint32_t)pDesc->Type);
+    if (mapped == EPI_VK12_VK_QUERY_TYPE_UNSUPPORTED) return E_INVALIDARG;
+
+    auto* qh = new (hQh.pDrvPrivate) EpiVk12QueryHeap();
+    qh->type = pDesc->Type;
+    qh->count = pDesc->Count;
+    qh->vkType = (VkQueryType)mapped;
+
+    VkQueryPoolCreateInfo ci = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+    ci.queryType = qh->vkType;
+    ci.queryCount = qh->count;
+    if (qh->vkType == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+        if (!d->hasPipelineStatisticsQuery) {
+            qh->~EpiVk12QueryHeap();
+            return E_NOTIMPL;
+        }
+        ci.pipelineStatistics = 0x7FFu;
+    }
+
+    if (d->vk.CreateQueryPool(d->dev, &ci, nullptr, &qh->pool) != VK_SUCCESS) {
+        qh->~EpiVk12QueryHeap();
+        return E_OUTOFMEMORY;
+    }
+    if (d->hasHostQueryReset && d->vk.ResetQueryPool) {
+        d->vk.ResetQueryPool(d->dev, qh->pool, 0u, qh->count);
+    }
+    return S_OK;
+}
+
+static void APIENTRY Vk12DestroyQueryHeap(D3D12DDI_HDEVICE hDev, D3D12DDI_HQUERYHEAP hQh)
+{
+    EpiVk12Device* d = Dev(hDev);
+    auto* qh = static_cast<EpiVk12QueryHeap*>(hQh.pDrvPrivate);
+    if (!qh) return;
+    if (d && d->dev && qh->pool && d->vk.DestroyQueryPool) {
+        d->vk.DestroyQueryPool(d->dev, qh->pool, nullptr);
+    }
+    qh->pool = VK_NULL_HANDLE;
+    qh->~EpiVk12QueryHeap();
+}
+
+static void APIENTRY Vk12BeginQuery(
+    D3D12DDI_HCOMMANDLIST hCl, D3D12DDI_HQUERYHEAP hQh, D3D12DDI_QUERY_TYPE qType, UINT idx)
+{
+    auto* cl = static_cast<EpiVk12CommandList*>(hCl.pDrvPrivate);
+    auto* qh = static_cast<EpiVk12QueryHeap*>(hQh.pDrvPrivate);
+    if (!cl || !cl->dev || !cl->recording || !qh || !qh->pool || idx >= qh->count) return;
+    EpiVk12Device* d = cl->dev;
+
+    if (qType == D3D12DDI_QUERY_TYPE_OCCLUSION || qType == D3D12DDI_QUERY_TYPE_BINARY_OCCLUSION) {
+        if (!cl->renderingActive) d->vk.CmdResetQueryPool(cl->cmd, qh->pool, idx, 1u);
+        cl->activeOccHeap = qh;
+        cl->activeOccIndex = idx;
+        cl->activeOccBinary = (qType == D3D12DDI_QUERY_TYPE_BINARY_OCCLUSION);
+        cl->activeOccStartedInVk = false;
+        cl->activeOccCompletedAny = false;
+        if (cl->renderingActive) {
+            const VkQueryControlFlags fl = (!cl->activeOccBinary && d->hasOcclusionQueryPrecise)
+                                               ? VK_QUERY_CONTROL_PRECISE_BIT : 0u;
+            d->vk.CmdBeginQuery(cl->cmd, qh->pool, idx, fl);
+            cl->activeOccStartedInVk = true;
+        }
+    } else if (qType == D3D12DDI_QUERY_TYPE_PIPELINE_STATISTICS && qh->vkType == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+        EndRenderingIfActive(cl);
+        d->vk.CmdResetQueryPool(cl->cmd, qh->pool, idx, 1u);
+        d->vk.CmdBeginQuery(cl->cmd, qh->pool, idx, 0u);
+    }
+}
+
+static void APIENTRY Vk12EndQuery(
+    D3D12DDI_HCOMMANDLIST hCl, D3D12DDI_HQUERYHEAP hQh, D3D12DDI_QUERY_TYPE qType, UINT idx)
+{
+    auto* cl = static_cast<EpiVk12CommandList*>(hCl.pDrvPrivate);
+    auto* qh = static_cast<EpiVk12QueryHeap*>(hQh.pDrvPrivate);
+    if (!cl || !cl->dev || !cl->recording || !qh || !qh->pool || idx >= qh->count) return;
+    EpiVk12Device* d = cl->dev;
+
+    if (qType == D3D12DDI_QUERY_TYPE_TIMESTAMP) {
+        EndRenderingIfActive(cl);
+        d->vk.CmdResetQueryPool(cl->cmd, qh->pool, idx, 1u);
+        d->vk.CmdWriteTimestamp2(cl->cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, qh->pool, idx);
+        InterlockedIncrement(&d->cntQueries);
+    } else if (qType == D3D12DDI_QUERY_TYPE_OCCLUSION || qType == D3D12DDI_QUERY_TYPE_BINARY_OCCLUSION) {
+        if (cl->activeOccHeap == qh && cl->activeOccIndex == idx) {
+            if (cl->activeOccStartedInVk) {
+                d->vk.CmdEndQuery(cl->cmd, qh->pool, idx);
+                cl->activeOccStartedInVk = false;
+                cl->activeOccCompletedAny = true;
+            } else if (!cl->activeOccCompletedAny) {
+                EndRenderingIfActive(cl);
+                d->vk.CmdResetQueryPool(cl->cmd, qh->pool, idx, 1u);
+                d->vk.CmdBeginQuery(cl->cmd, qh->pool, idx, 0u);
+                d->vk.CmdEndQuery(cl->cmd, qh->pool, idx);
+            }
+            cl->activeOccHeap = nullptr;
+            cl->activeOccCompletedAny = false;
+        }
+        InterlockedIncrement(&d->cntQueries);
+    } else if (qType == D3D12DDI_QUERY_TYPE_PIPELINE_STATISTICS && qh->vkType == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+        EndRenderingIfActive(cl);
+        d->vk.CmdEndQuery(cl->cmd, qh->pool, idx);
+        InterlockedIncrement(&d->cntQueries);
+    }
+}
+
+static void APIENTRY Vk12ResolveQueryData(
+    D3D12DDI_HCOMMANDLIST hCl,
+    D3D12DDI_HQUERYHEAP hQh,
+    D3D12DDI_QUERY_TYPE qType,
+    UINT startIdx,
+    UINT elemCount,
+    D3D12DDI_HRESOURCE hDst,
+    UINT64 dstOffset)
+{
+    auto* cl = static_cast<EpiVk12CommandList*>(hCl.pDrvPrivate);
+    auto* qh = static_cast<EpiVk12QueryHeap*>(hQh.pDrvPrivate);
+    auto* dst = static_cast<EpiVk12Resource*>(hDst.pDrvPrivate);
+    if (!cl || !cl->dev || !cl->recording || !qh || !qh->pool || !dst || !dst->buf) return;
+    if (!EpiVk12ValidateQueryRange(qh->count, startIdx, elemCount)) return;
+    const uint32_t stride = EpiVk12QueryResultStride((uint32_t)qType);
+    if (stride == 0u) return;
+
+    EndRenderingIfActive(cl);
+    EpiVk12Device* d = cl->dev;
+    d->vk.CmdCopyQueryPoolResults(
+        cl->cmd, qh->pool, startIdx, elemCount, dst->buf, dstOffset, stride,
+        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+
+    VkMemoryBarrier2 mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+    mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_HOST_READ_BIT;
+    VkDependencyInfo dep = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+    dep.memoryBarrierCount = 1u;
+    dep.pMemoryBarriers = &mb;
+    d->vk.CmdPipelineBarrier2(cl->cmd, &dep);
+}
+
+static SIZE_T APIENTRY Vk12CalcPrivateCommandSignatureSize(
+    D3D12DDI_HDEVICE, const D3D12DDIARG_CREATE_COMMAND_SIGNATURE_0001*)
+{
+    return sizeof(EpiVk12CommandSignature);
+}
+
+static HRESULT APIENTRY Vk12CreateCommandSignature(
+    D3D12DDI_HDEVICE, const D3D12DDIARG_CREATE_COMMAND_SIGNATURE_0001* pDesc, D3D12DDI_HCOMMANDSIGNATURE hCs)
+{
+    if (!pDesc || !hCs.pDrvPrivate || !pDesc->pArgumentDescs || pDesc->NumArgumentDescs == 0u ||
+        pDesc->NumArgumentDescs > 64u) {
+        return E_INVALIDARG;
+    }
+    EpiVk12IndirectArgInput inputs[64] = {};
+    for (UINT i = 0; i < pDesc->NumArgumentDescs; ++i) {
+        inputs[i].type = (uint32_t)pDesc->pArgumentDescs[i].Type;
+        inputs[i].num32BitValues = (inputs[i].type == EPI_VK12_INDIRECT_CONSTANT)
+                                       ? pDesc->pArgumentDescs[i].Constant.Num32BitValuesToSet : 0u;
+    }
+    EpiVk12CmdSigLayout layout;
+    if (!EpiVk12ParseCommandSignature(
+            pDesc->ByteStride, inputs, pDesc->NumArgumentDescs,
+            pDesc->hRootSignature.pDrvPrivate != nullptr, layout)) {
+        return E_INVALIDARG;
+    }
+    auto* cs = new (hCs.pDrvPrivate) EpiVk12CommandSignature();
+    cs->byteStride = pDesc->ByteStride;
+    cs->layout = layout;
+    cs->rootSig = static_cast<EpiVk12RootSignature*>(pDesc->hRootSignature.pDrvPrivate);
+    cs->args.assign(pDesc->pArgumentDescs, pDesc->pArgumentDescs + pDesc->NumArgumentDescs);
+    return S_OK;
+}
+
+static void APIENTRY Vk12DestroyCommandSignature(D3D12DDI_HDEVICE, D3D12DDI_HCOMMANDSIGNATURE hCs)
+{
+    auto* cs = static_cast<EpiVk12CommandSignature*>(hCs.pDrvPrivate);
+    if (cs) cs->~EpiVk12CommandSignature();
+}
 
 static SIZE_T APIENTRY Vk12StubObjectSize() { return sizeof(EpiVk12StubObject); }
-
-static HRESULT APIENTRY Vk12CreateQueryHeapStub(
-    D3D12DDI_HDEVICE, const D3D12DDIARG_CREATE_QUERY_HEAP_0001*, D3D12DDI_HQUERYHEAP hQh)
-{
-    if (hQh.pDrvPrivate) new (hQh.pDrvPrivate) EpiVk12StubObject{ 0x53323145u, 3u };
-    return S_OK;
-}
-
-static HRESULT APIENTRY Vk12CreateCommandSignatureStub(
-    D3D12DDI_HDEVICE, const D3D12DDIARG_CREATE_COMMAND_SIGNATURE_0001*, D3D12DDI_HCOMMANDSIGNATURE hCs)
-{
-    if (hCs.pDrvPrivate) new (hCs.pDrvPrivate) EpiVk12StubObject{ 0x53323145u, 4u };
-    return S_OK;
-}
 
 static HRESULT APIENTRY Vk12CreatePipelineLibraryStub(
     D3D12DDI_HDEVICE, const D3D12DDIARG_CREATE_PIPELINE_LIBRARY_0010*, D3D12DDI_HPIPELINELIBRARY hLib)

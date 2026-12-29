@@ -26,6 +26,8 @@ ULONG g_EpiWddmVersionOverride = 0;
 ULONG g_EpiWddmDdiVersionOverride = 0;
 ULONG g_EpiQai24 = 0;
 ULONG g_EpiCapsX = 0;
+// Non-paged resident MDSS power guard: 1 = GDSC ON, 0 = collapsing or OFF (prevents SError / BugCheck 0x124).
+EPI_MDSS_POWER_GUARD g_EpiMdssGuard = { 1L, 0L, 0L, 0L, 0L };
 
 #pragma code_seg(push)
 #pragma code_seg("PAGE")
@@ -160,6 +162,8 @@ static VOID EpiReportVsync(_In_ EPI_VSYNC* v)   // at DIRQL (ISR or synchronize 
 
 static BOOLEAN EpiVsyncNotifySync(_In_opt_ PVOID Context)
 {
+    EPI_MDSS_MMIO_LEASE lease(&g_EpiMdssGuard);
+    if (!lease) { return FALSE; }
     EpiReportVsync(static_cast<EPI_VSYNC*>(Context));
     return TRUE;
 }
@@ -167,14 +171,20 @@ static BOOLEAN EpiVsyncNotifySync(_In_opt_ PVOID Context)
 // Arm / disarm run synchronized with the ISR (or at DIRQL inside it).
 static VOID EpiHwDisarmLocked(_Inout_ EPI_VSYNC* v)
 {
-    EpiWr(v->Intf, EPI_INTF_INTR_EN, EpiRd(v->Intf, EPI_INTF_INTR_EN) & ~EPI_INTF_INTR_FRAME);
-    EpiWr(v->Intf, EPI_INTF_INTR_CLEAR, EPI_INTF_INTR_FRAME);
+    EPI_MDSS_MMIO_LEASE lease(&g_EpiMdssGuard);
+    if (lease && v->Intf != NULL)
+    {
+        EpiWr(v->Intf, EPI_INTF_INTR_EN, EpiRd(v->Intf, EPI_INTF_INTR_EN) & ~EPI_INTF_INTR_FRAME);
+        EpiWr(v->Intf, EPI_INTF_INTR_CLEAR, EPI_INTF_INTR_FRAME);
+    }
     InterlockedExchange(&v->HwArmed, 0);
 }
 
 static BOOLEAN EpiHwArmSync(_In_opt_ PVOID Context)
 {
     EPI_VSYNC* v = static_cast<EPI_VSYNC*>(Context);
+    EPI_MDSS_MMIO_LEASE lease(&g_EpiMdssGuard);
+    if (!lease || v == NULL || v->Intf == NULL) { return FALSE; }
     v->ArmFrame = EpiRd(v->Intf, EPI_INTF_FRAME_COUNT);
     v->ArmIsrFrames = v->IsrFrames;
     v->StormWindow = KeQueryInterruptTime();
@@ -212,6 +222,8 @@ BOOLEAN EpiVsyncIsr(_Inout_ EPI_VSYNC* v)
 {
     InterlockedIncrement(&v->IsrCalls);
     if (v->Intf == NULL) { return FALSE; }
+    EPI_MDSS_MMIO_LEASE lease(&g_EpiMdssGuard);
+    if (!lease) { return FALSE; }
     const ULONG st = EpiRd(v->Intf, EPI_INTF_INTR_STATUS);
     if ((st & EPI_INTF_INTR_FRAME) == 0) { return FALSE; }
     if (!v->HwArmed)
@@ -248,7 +260,12 @@ static VOID EpiVsyncTimer(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context)
     UNREFERENCED_PARAMETER(Timer);
     EPI_VSYNC* v = static_cast<EPI_VSYNC*>(Context);
     if (v == NULL || v->Intf == NULL || !v->Enabled) { return; }
-    const ULONG frame = EpiRd(v->Intf, EPI_INTF_FRAME_COUNT);
+    ULONG frame = 0;
+    {
+        EPI_MDSS_MMIO_LEASE lease(&g_EpiMdssGuard);
+        if (!lease) { return; }
+        frame = EpiRd(v->Intf, EPI_INTF_FRAME_COUNT);
+    }
 
     if (v->HwArmed)
     {
@@ -270,6 +287,7 @@ static VOID EpiVsyncTimer(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context)
     if (frame == v->LastFrame) { return; }
     if (frame - v->LastFrame > 1) { InterlockedIncrement(&v->Skipped); }
     v->LastFrame = frame;
+    if (!EpiMdssGuardIsPowered(&g_EpiMdssGuard)) { return; }
     BOOLEAN ret = FALSE;
     v->Dxgk->DxgkCbSynchronizeExecution(v->Dxgk->DeviceHandle, EpiVsyncNotifySync, v, 0, &ret);
 }
@@ -287,8 +305,16 @@ NTSTATUS EpiVsyncControl(_Inout_ EPI_VSYNC* pV, BOOLEAN Enable)
     {
         if (InterlockedExchange(&pV->Enabled, 1) == 0)
         {
-            pV->LastFrame = EpiRd(pV->Intf, EPI_INTF_FRAME_COUNT);
-            if (pV->HwMode && pV->HwFailed == EPI_HWV_OK && !pV->HwArmed)
+            BOOLEAN powered = FALSE;
+            {
+                EPI_MDSS_MMIO_LEASE lease(&g_EpiMdssGuard);
+                if (lease)
+                {
+                    pV->LastFrame = EpiRd(pV->Intf, EPI_INTF_FRAME_COUNT);
+                    powered = TRUE;
+                }
+            }
+            if (powered && pV->HwMode && pV->HwFailed == EPI_HWV_OK && !pV->HwArmed)
             {
                 BOOLEAN ret = FALSE;
                 if (!NT_SUCCESS(pV->Dxgk->DxgkCbSynchronizeExecution(pV->Dxgk->DeviceHandle, EpiHwArmSync, pV, 0, &ret)))
@@ -317,6 +343,14 @@ NTSTATUS EpiVsyncScanLine(_In_ const EPI_VSYNC* pV, _Out_ BOOLEAN* pInVBlank, _O
     *pInVBlank = FALSE;
     *pScanLine = 0;
     if (pV->Intf == NULL) { return STATUS_NOT_SUPPORTED; }
+    EPI_MDSS_MMIO_LEASE lease(&g_EpiMdssGuard);
+    if (!lease)
+    {
+        // MDSS GDSC is collapsed: never read INTF1 MMIO; report safe VBlank state.
+        *pInVBlank = TRUE;
+        *pScanLine = pV->VActive;
+        return STATUS_SUCCESS;
+    }
     // The counter runs 1..VActive in the active area; 0 or > VActive is the vertical blank.
     const ULONG line = EpiRd(pV->Intf, EPI_INTF_LINE_COUNT);
     if (line == 0 || line > pV->VActive)
@@ -338,6 +372,7 @@ NTSTATUS EpiVsyncStart(_Out_ EPI_VSYNC* pV, _In_ const EPI_HW_RESOURCES* pRes, _
                        ULONG VActive, ULONG TargetId, BOOLEAN HwMode)
 {
     PAGED_CODE();
+    g_EpiMdssGuard.Init(true);
     RtlZeroMemory(pV, sizeof(*pV));
     pV->Dxgk = pDxgk;
     pV->VActive = VActive;

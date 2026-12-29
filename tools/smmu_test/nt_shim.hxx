@@ -69,12 +69,15 @@ inline ULONG READ_REGISTER_ULONG(volatile ULONG* p) {
     if (p == mmio+(0x117F4/4) && syncCb1Timeout) return 1;
     return *p;
 }
+static ULONG cb0Asids, syncedAsids;
 inline void WRITE_REGISTER_ULONG(volatile ULONG* p, ULONG v) {
     ++mmioWrites;
     if (dropOffset != 0xFFFFFFFF && p==mmio+dropOffset/4) {
         if (!dropAlways) dropOffset=0xFFFFFFFF;
         return;
     }
+    if (p==mmio+0x10610/4) cb0Asids=(cb0Asids<<4)|v;
+    if (p==mmio+0x107F0/4) { syncedAsids=cb0Asids; cb0Asids=0; }
     *p=v;
 }
 inline void* MmMapIoSpaceEx(PHYSICAL_ADDRESS, SIZE_T, ULONG) { return mmio; }

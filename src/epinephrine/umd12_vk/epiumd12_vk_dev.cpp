@@ -122,6 +122,7 @@ static bool InitVulkan13Device(EpiVk12Device* d)
     en12.timelineSemaphore = has12.timelineSemaphore;
     en12.bufferDeviceAddress = has12.bufferDeviceAddress;
     en12.hostQueryReset = has12.hostQueryReset;
+    en12.drawIndirectCount = has12.drawIndirectCount;
     en12.scalarBlockLayout = has12.scalarBlockLayout;
     en12.uniformBufferStandardLayout = has12.uniformBufferStandardLayout;
     en12.descriptorIndexing = has12.descriptorIndexing;
@@ -138,6 +139,10 @@ static bool InitVulkan13Device(EpiVk12Device* d)
     en2.pNext = &en12;
     en2.features.independentBlend = has2.features.independentBlend;
     en2.features.logicOp = has2.features.logicOp;
+    en2.features.multiDrawIndirect = has2.features.multiDrawIndirect;
+    en2.features.drawIndirectFirstInstance = has2.features.drawIndirectFirstInstance;
+    en2.features.occlusionQueryPrecise = has2.features.occlusionQueryPrecise;
+    en2.features.pipelineStatisticsQuery = has2.features.pipelineStatisticsQuery;
     en2.features.samplerAnisotropy = has2.features.samplerAnisotropy;
     en2.features.textureCompressionBC = has2.features.textureCompressionBC;
     en2.features.fragmentStoresAndAtomics = has2.features.fragmentStoresAndAtomics;
@@ -171,21 +176,58 @@ static bool InitVulkan13Device(EpiVk12Device* d)
     EPI_VK12_DEVICE_FUNCS(LOAD_DEV)
     if (missing) { EpiVk12Log("vk%s missing", missing); return false; }
 
+    d->vk.CmdDrawIndirectCount = reinterpret_cast<PFN_vkCmdDrawIndirectCount>(
+        d->vk.GetDeviceProcAddr(d->dev, "vkCmdDrawIndirectCount"));
+    d->vk.CmdDrawIndexedIndirectCount = reinterpret_cast<PFN_vkCmdDrawIndexedIndirectCount>(
+        d->vk.GetDeviceProcAddr(d->dev, "vkCmdDrawIndexedIndirectCount"));
+
+    d->pipeCache.dev = d->dev;
+    d->pipeCache.log = EpiVk12LogVerbose;
+    d->pipeCache.vk.Create = reinterpret_cast<PFN_vkCreatePipelineCache>(
+        d->vk.GetDeviceProcAddr(d->dev, "vkCreatePipelineCache"));
+    d->pipeCache.vk.Destroy = reinterpret_cast<PFN_vkDestroyPipelineCache>(
+        d->vk.GetDeviceProcAddr(d->dev, "vkDestroyPipelineCache"));
+    d->pipeCache.vk.GetData = reinterpret_cast<PFN_vkGetPipelineCacheData>(
+        d->vk.GetDeviceProcAddr(d->dev, "vkGetPipelineCacheData"));
+    d->pipeCache.vk.Merge = reinterpret_cast<PFN_vkMergePipelineCaches>(
+        d->vk.GetDeviceProcAddr(d->dev, "vkMergePipelineCaches"));
+    d->pipeCache.id.vendorID = p2.properties.vendorID;
+    d->pipeCache.id.deviceID = p2.properties.deviceID;
+    d->pipeCache.id.driverVersion = p2.properties.driverVersion;
+    memcpy(d->pipeCache.id.uuid, p2.properties.pipelineCacheUUID, EPI_VK12_CACHE_UUID_SIZE);
+    if (d->vk.hMod) {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(d->vk.hMod);
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE) {
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(
+                reinterpret_cast<const uint8_t*>(d->vk.hMod) + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE) {
+                d->pipeCache.id.icdStamp = nt->FileHeader.TimeDateStamp;
+                d->pipeCache.id.icdBytes = nt->OptionalHeader.SizeOfImage;
+            }
+        }
+    }
+
     d->vk.GetDeviceQueue(d->dev, d->queueFamily, 0, &d->queue);
     d->feats = en2.features;
     d->hasDynRender = true;
     d->hasSync2 = true;
     d->hasTimeline = (en12.timelineSemaphore != VK_FALSE);
     d->hasBda = (en12.bufferDeviceAddress != VK_FALSE);
+    d->hasHostQueryReset = (en12.hostQueryReset != VK_FALSE);
+    d->hasDrawIndirectCount = (en12.drawIndirectCount != VK_FALSE);
+    d->hasMultiDrawIndirect = (en2.features.multiDrawIndirect != VK_FALSE);
+    d->hasDrawIndirectFirstInstance = (en2.features.drawIndirectFirstInstance != VK_FALSE);
+    d->hasOcclusionQueryPrecise = (en2.features.occlusionQueryPrecise != VK_FALSE);
+    d->hasPipelineStatisticsQuery = (en2.features.pipelineStatisticsQuery != VK_FALSE);
     d->hasDescriptorPartiallyBound = (en12.descriptorBindingPartiallyBound != VK_FALSE);
     d->hasScalarBlockLayout = (en12.scalarBlockLayout != VK_FALSE);
     d->hasDemoteToHelper = (en13.shaderDemoteToHelperInvocation != VK_FALSE);
     d->hasStorageImageReadWithoutFormat = (en2.features.shaderStorageImageReadWithoutFormat != VK_FALSE);
 
-    EpiVk12LogVerbose("Vulkan 1.3 ready: %s dynRender=%d sync2=%d timeline=%d bda=%d partBound=%d scalar=%d maxPush=%u",
+    EpiVk12LogVerbose("Vulkan 1.3 ready: %s dynRender=%d sync2=%d timeline=%d bda=%d indirectCnt=%d hostQReset=%d occPrec=%d maxPush=%u",
                       p2.properties.deviceName, (int)d->hasDynRender, (int)d->hasSync2,
-                      (int)d->hasTimeline, (int)d->hasBda, (int)d->hasDescriptorPartiallyBound,
-                      (int)d->hasScalarBlockLayout, d->limits.maxPushConstantsSize);
+                      (int)d->hasTimeline, (int)d->hasBda, (int)d->hasDrawIndirectCount,
+                      (int)d->hasHostQueryReset, (int)d->hasOcclusionQueryPrecise, d->limits.maxPushConstantsSize);
     return true;
 }
 
@@ -252,6 +294,8 @@ static void DestroyVulkan13Device(EpiVk12Device* d)
 {
     if (d->dev) {
         if (!d->deviceLost && d->vk.DeviceWaitIdle) (void)d->vk.DeviceWaitIdle(d->dev);
+        if (d->deviceLost) d->pipeCache.OnDeviceLost();
+        else d->pipeCache.SaveAndDestroy();
         if (d->vk.DestroyDevice) d->vk.DestroyDevice(d->dev, nullptr);
         d->dev = VK_NULL_HANDLE;
     }
@@ -566,11 +610,13 @@ static HRESULT FillDeviceCore0022(void* pTable, SIZE_T tableSize)
     f->pfnCopyDescriptors = Vk12CopyDescriptors;
     f->pfnCopyDescriptorsSimple = Vk12CopyDescriptorsSimple;
 
-    // Query heap / command signature stubs
-    f->pfnCalcPrivateQueryHeapSize = reinterpret_cast<PFND3D12DDI_CALC_PRIVATE_QUERY_HEAP_SIZE_0001>(&Vk12StubObjectSize);
-    f->pfnCreateQueryHeap = Vk12CreateQueryHeapStub;
-    f->pfnCalcPrivateCommandSignatureSize = reinterpret_cast<PFND3D12DDI_CALC_PRIVATE_COMMAND_SIGNATURE_SIZE_0001>(&Vk12StubObjectSize);
-    f->pfnCreateCommandSignature = Vk12CreateCommandSignatureStub;
+    // Query heap & command signature (M5.4)
+    f->pfnCalcPrivateQueryHeapSize = Vk12CalcPrivateQueryHeapSize;
+    f->pfnCreateQueryHeap = Vk12CreateQueryHeap;
+    f->pfnDestroyQueryHeap = Vk12DestroyQueryHeap;
+    f->pfnCalcPrivateCommandSignatureSize = Vk12CalcPrivateCommandSignatureSize;
+    f->pfnCreateCommandSignature = Vk12CreateCommandSignature;
+    f->pfnDestroyCommandSignature = Vk12DestroyCommandSignature;
 
     // Resource info / VA / KMT handle
     f->pfnCheckResourceVirtualAddress = Vk12CheckResourceVirtualAddress;
@@ -614,8 +660,13 @@ static HRESULT FillCommandList3D0022(void* pTable, SIZE_T tableSize)
     f->pfnResourceCopy = Vk12ResourceCopy;
     f->pfnCopyBufferRegion = Vk12CopyBufferRegion;
     f->pfnAtomicCopyBufferRegion = Vk12CopyBufferRegion;
+    f->pfnExecuteIndirect = Vk12ExecuteIndirect;
     f->pfnResourceBarrier = Vk12ResourceBarrier;
+    f->pfnBlt = Vk12CmdListBlt;
     f->pfnPresent = Vk12CmdListPresent;
+    f->pfnBeginQuery = Vk12BeginQuery;
+    f->pfnEndQuery = Vk12EndQuery;
+    f->pfnResolveQueryData = Vk12ResolveQueryData;
 
     f->pfnIaSetTopology = Vk12IASetTopology;
     f->pfnRsSetViewports = Vk12RSSetViewports;
@@ -710,6 +761,10 @@ HRESULT EpiVk12CreateDeviceImpl(EpiVk12Adapter* a, const D3D12DDIARG_CREATEDEVIC
         return E_FAIL;
     }
 
+    WCHAR exePath[MAX_PATH] = {};
+    (void)GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    d->pipeCache.Open(exePath, EpiVk12CacheEnabled());
+
     d->ready = true;
     EpiVk12LogVerbose("CreateDevice S_OK (Interface=0x%08X Version=0x%08X pq=0x%X)", p->Interface, p->Version, d->hPagingQueue);
     return S_OK;
@@ -720,9 +775,10 @@ void EpiVk12DestroyDeviceImpl(D3D12DDI_HDEVICE hDev)
     EpiVk12Device* d = Dev(hDev);
     if (!d) return;
     if (d->ready) {
-        EpiVk12LogVerbose("DestroyDevice exec=%ld clears=%ld copies=%ld barriers=%ld presents=%ld draws=%ld disp=%ld psos=%ld rs=%ld lost=%d",
+        EpiVk12LogVerbose("DestroyDevice exec=%ld clears=%ld copies=%ld barriers=%ld presents=%ld draws=%ld disp=%ld ind=%ld qry=%ld psos=%ld rs=%ld lost=%d",
                           d->cntExecutes, d->cntClears, d->cntCopies, d->cntBarriers,
-                          d->cntPresents, d->cntDraws, d->cntDispatches, d->cntPsos, d->cntRootSigs, (int)d->deviceLost);
+                          d->cntPresents, d->cntDraws, d->cntDispatches, d->cntIndirect, d->cntQueries,
+                          d->cntPsos, d->cntRootSigs, (int)d->deviceLost);
     }
     DestroyVulkan13Device(d);
     if (d->hPagingQueue && d->kt && d->kt->pfnDestroyPagingQueueCb) {

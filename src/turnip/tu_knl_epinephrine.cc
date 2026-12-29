@@ -65,6 +65,8 @@ typedef LONG NTSTATUS;
 #define EPI_ESCAPE_QUERY_GPU_INFO   4u
 #define EPI_ESCAPE_GPU_INFO_VERSION 1u
 #define EPI_ESCAPE_ADAPTER_NAME_LEN 64u
+/* Must match src/epinephrine/epi_prr_probe.hxx & epi_soc_profile.hxx */
+#define EPI_GPU_FEAT_SPARSE_PRR     (1u << 6)
 
 /* EPI_ESCAPE in epi_wddm.hxx */
 struct epi_escape {
@@ -156,6 +158,7 @@ struct epi_bind_entry {
    D3DKMT_HANDLE hAllocation; /* 0 = unmap / map-zero */
    uint64_t bo_offset;
    uint64_t size;
+   uint64_t alloc_size;
    bool mapped_zero;
 };
 
@@ -943,15 +946,24 @@ epi_submit_add_bind(struct tu_device *device, void *_submit,
 {
    (void)device;
    struct epi_queue_submit *sub = static_cast<struct epi_queue_submit *>(_submit);
-   if (!sub || !vma || !vma->epi.iova || size == 0)
+   if (!sub || !vma || !vma->epi.iova || size == 0 || vma_offset >= vma->epi.size)
+      return;
+
+   uint64_t map_size = align64(size, 4096ull);
+   if (map_size > vma->epi.size - vma_offset)
+      map_size = vma->epi.size - vma_offset;
+   if (map_size == 0)
       return;
 
    struct epi_bind_entry b = {};
    b.dst_va = vma->epi.iova + vma_offset;
-   b.hAllocation = bo ? bo->gem_handle : 0;
-   b.bo_offset = bo ? bo_offset : 0;
-   b.size = align64(size, 4096ull);
+   b.size = map_size;
    b.mapped_zero = vma->epi.mapped_zero;
+   if (bo && bo->gem_handle != 0 && bo_offset < bo->size) {
+      b.hAllocation = bo->gem_handle;
+      b.bo_offset = bo_offset;
+      b.alloc_size = MIN2(map_size, bo->size - bo_offset);
+   }
    util_dynarray_append(&sub->binds, b);
 }
 
@@ -1009,7 +1021,7 @@ epi_queue_submit(struct tu_queue *queue, void *_submit,
             ops[i].Map.SizeInBytes = b->size;
             ops[i].Map.hAllocation = b->hAllocation;
             ops[i].Map.AllocationOffsetInBytes = b->bo_offset;
-            ops[i].Map.AllocationSizeInBytes = b->size;
+            ops[i].Map.AllocationSizeInBytes = b->alloc_size ? b->alloc_size : b->size;
          } else {
             ops[i].OperationType = D3DDDI_UPDATEGPUVIRTUALADDRESS_UNMAP;
             ops[i].Unmap.BaseAddress = b->dst_va;
@@ -1110,16 +1122,19 @@ epi_sparse_vma_init(struct tu_device *dev, struct vk_object_base *base,
    if (!edev)
       return vk_error(dev, VK_ERROR_DEVICE_LOST);
 
+   const uint64_t va_start = dev->physical_device->va_start ? dev->physical_device->va_start : 0x100000000ull;
+   const uint64_t va_size = dev->physical_device->va_size ? dev->physical_device->va_size : ((1ull << 36) - va_start);
+
    uint64_t alloc_size = align64(size ? size : 65536ull, 65536ull);
-   if (alloc_size == 0 || alloc_size > ((1ull << 36) - 0x100000000ull))
+   if (alloc_size == 0 || alloc_size > va_size)
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
    D3DDDI_RESERVEGPUVIRTUALADDRESS r = {};
    r.hAdapter = edev->hAdapter;
    r.BaseAddress = (flags & TU_SPARSE_VMA_REPLAYABLE) ? client_iova : 0;
    if (r.BaseAddress == 0) {
-      r.MinimumAddress = 0x100000000ull;
-      r.MaximumAddress = (1ull << 36) - 65536ull;
+      r.MinimumAddress = va_start;
+      r.MaximumAddress = va_start + va_size - 65536ull;
    }
    r.Size = alloc_size;
    r.Reserved0 = 0;
@@ -1132,6 +1147,11 @@ epi_sparse_vma_init(struct tu_device *dev, struct vk_object_base *base,
                                          : VK_ERROR_OUT_OF_DEVICE_MEMORY);
    }
 
+   /* For TU_SPARSE_VMA_MAP_ZERO (sparseResidency* / PRR): WDDM 2.x reserves VA ranges as NoAccess
+    * (D3DDDI_RESERVEGPUVIRTUALADDRESS::ReservationType is deprecated/Reserved0), so immediately commit
+    * D3DDDI_UPDATEGPUVIRTUALADDRESS_UNMAP with Protection.Zero = 1 to bind all unmapped pages to the
+    * KMD PRR zero page before returning the VMA.
+    */
    const bool mapped_zero = (flags & TU_SPARSE_VMA_MAP_ZERO) != 0;
    if (mapped_zero) {
       D3DDDI_UPDATEGPUVIRTUALADDRESS_OPERATION op = {};
@@ -1158,6 +1178,7 @@ epi_sparse_vma_init(struct tu_device *dev, struct vk_object_base *base,
       }
    }
 
+   out_vma->flags = flags;
    out_vma->epi.iova = r.VirtualAddress;
    out_vma->epi.size = alloc_size;
    out_vma->epi.mapped_zero = mapped_zero;
@@ -1357,8 +1378,9 @@ tu_knl_epinephrine_load(struct tu_instance *instance)
       epdev->panel_id = gpu_info.panel_id;
       epdev->has_kmd_gpu_info = true;
 
-      mesa_logi("epinephrine: KMD GPU info chip_id=0x%08x gpu_id=%u gmem=%uKB",
-                chip_id, gpu_id, gmem_size / 1024u);
+      mesa_logi("epinephrine: KMD GPU info chip_id=0x%08x gpu_id=%u gmem=%uKB features=0x%x prr=%u",
+                chip_id, gpu_id, gmem_size / 1024u, gpu_info.features,
+                (unsigned)((gpu_info.features & EPI_GPU_FEAT_SPARSE_PRR) != 0));
    }
 
    epdev->ccu_count = ccu_count;
@@ -1392,7 +1414,7 @@ tu_knl_epinephrine_load(struct tu_instance *instance)
    device->has_cached_coherent_memory = false;
    device->has_cached_non_coherent_memory = false;
    device->has_sparse = true;
-   device->has_sparse_prr = false;
+   device->has_sparse_prr = have_gpu_info && ((gpu_info.features & EPI_GPU_FEAT_SPARSE_PRR) != 0);
    device->has_lazy_bos = false;
    device->va_start = 0x100000000ull;
    device->va_size = (1ull << va_bits) - device->va_start;

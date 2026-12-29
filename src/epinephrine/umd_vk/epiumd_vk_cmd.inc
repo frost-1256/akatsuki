@@ -155,10 +155,73 @@ static uint32_t OldestInFlightSlot(const EpiVkDevice* d)
     return best;
 }
 
+static void EmptySlotTrash(EpiVkDevice* d, EpiVkFrameSlot& s);
+
+// ---- Sub-allocator bridge ----
+
+struct EpiVkMemBackend {
+    EpiVkDevice* d;
+    bool AllocMemory(uint32_t memTypeIndex, uint64_t bytes, bool hostMap, uint64_t* memOut, uint8_t** mapOut)
+    {
+        *memOut = 0;
+        *mapOut = nullptr;
+        VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+        mai.allocationSize = bytes;
+        mai.memoryTypeIndex = memTypeIndex;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        VkResult vr = d->vk.AllocateMemory(d->dev, &mai, nullptr, &mem);
+        if (vr != VK_SUCCESS || mem == VK_NULL_HANDLE) return false;
+        void* map = nullptr;
+        if (hostMap) {
+            vr = d->vk.MapMemory(d->dev, mem, 0, VK_WHOLE_SIZE, 0, &map);
+            if (vr != VK_SUCCESS || !map) {
+                d->vk.FreeMemory(d->dev, mem, nullptr);
+                return false;
+            }
+        }
+        *memOut = reinterpret_cast<uint64_t>(mem);
+        *mapOut = static_cast<uint8_t*>(map);
+        return true;
+    }
+    void FreeMemory(uint64_t memHandle, bool mapped)
+    {
+        if (!memHandle || d->gpuPending) return;
+        VkDeviceMemory mem = reinterpret_cast<VkDeviceMemory>(memHandle);
+        if (mapped) d->vk.UnmapMemory(d->dev, mem);
+        d->vk.FreeMemory(d->dev, mem, nullptr);
+    }
+};
+
+static EpiVkSubAlloc AllocSubAlloc(EpiVkDevice* d, const VkMemoryRequirements& mr, uint32_t memTypeIndex,
+                                   EpiVkMemClass memClass, bool hostMap, bool forceDedicated = false)
+{
+    EpiVkMemBackend backend = { d };
+    return d->memPool.Alloc(backend, mr.size, mr.alignment, memTypeIndex, memClass, hostMap, forceDedicated);
+}
+
+static void FreeSubAlloc(EpiVkDevice* d, const EpiVkSubAlloc& alloc)
+{
+    if (!alloc.Valid() || d->gpuPending) return;
+    EpiVkMemBackend backend = { d };
+    d->memPool.Free(backend, alloc);
+}
+
+static void DestroySubAllocator(EpiVkDevice* d)
+{
+    if (d->gpuPending) return;
+    EpiVkMemBackend backend = { d };
+    d->memPool.Destroy(backend);
+}
+
 static void EmptySlotTrash(EpiVkDevice* d, EpiVkFrameSlot& s)
 {
     for (const EpiVkTrash& t : s.trash) DestroyObject(d, t.type, t.handle);
     s.trash.clear();
+    if (!d->gpuPending) {
+        EpiVkMemBackend backend = { d };
+        for (const EpiVkSubAlloc& a : s.trashMem) d->memPool.Free(backend, a);
+    }
+    s.trashMem.clear();
     s.trashBytes = 0;
 }
 
@@ -187,6 +250,28 @@ template <typename T> static void Discard(EpiVkDevice* d, VkObjectType type, T& 
         return;
     }
     DestroyObject(d, type, h);
+}
+
+static void DiscardSubAlloc(EpiVkDevice* d, EpiVkSubAlloc& alloc, uint64_t bytes = 0)
+{
+    if (!alloc.Valid()) return;
+    const EpiVkSubAlloc copy = alloc;
+    alloc = EpiVkSubAlloc();
+    const uint64_t trackBytes = bytes ? bytes : copy.size;
+    if (d->cmdRecording) {
+        EpiVkFrameSlot& s = d->slots[d->curSlot];
+        s.trashMem.push_back(copy);
+        s.trashBytes += trackBytes;
+        return;
+    }
+    const uint32_t latest = LatestInFlightSlot(d);
+    if (latest != EPI_VK_NO_SLICE) {
+        EpiVkFrameSlot& s = d->slots[latest];
+        s.trashMem.push_back(copy);
+        s.trashBytes += trackBytes;
+        return;
+    }
+    FreeSubAlloc(d, copy);
 }
 
 // ---- Query segments ----
