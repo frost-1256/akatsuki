@@ -18,18 +18,8 @@ static CURRENT_BDD_MODE* EpiScanMode(_In_ EPI_WDDM* W, UINT Source)
             m->DispInfo.Pitch != 0) ? m : NULL;
 }
 
-static VOID EpiWddmRunPresent(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
+static VOID EpiPresentCommand(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S, _In_ const EPI_PBLT_CMD* c)
 {
-    // A no-op word (flips, refused handles) is shorter than a command.
-    if (S->Buffer == NULL || S->End > S->Size || S->End < S->Start || S->End - S->Start < sizeof(EPI_PBLT_CMD)) { return; }
-    const EPI_PBLT_CMD* c = reinterpret_cast<const EPI_PBLT_CMD*>(S->Buffer + S->Start);
-    if (c->Magic != EPI_PBLT_MAGIC) { return; }
-    g_EpiPblt.Runs++;
-    if (c->Bytes > S->End - S->Start || c->RectCount > (c->Bytes - FIELD_OFFSET(EPI_PBLT_CMD, Rects)) / sizeof(RECT))
-    {
-        g_EpiPblt.RunBad++;
-        return;
-    }
     const LONGLONG t0 = KeQueryPerformanceCounter(NULL).QuadPart;
     KeWaitForSingleObject(&W->ScanLock, Executive, KernelMode, FALSE, NULL);
 
@@ -131,6 +121,7 @@ VOID EpiWddmDpc()
 
 static VOID EpiWddmRunQueue(_Inout_ EPI_WDDM* W)
 {
+    if (EpiGpuQuarantined()) { return; }
     EpiW3Service(W);   // W-3b-2: owner failure / Close / no progress for 1 s drain the in-flight jobs
     for (;;)
     {
@@ -171,12 +162,15 @@ static VOID EpiWddmRunQueue(_Inout_ EPI_WDDM* W)
         KeReleaseSpinLock(&W->QueueLock, irql);
 
         EpiWddmExecute(W, s);
+        // The GMU may still reference these pages. Do not finish the range or signal its fence.
+        if (EpiGpuQuarantined()) { return; }
         // W-3 opt-in (sections 9.21.96 / 9.21.97): TRUE when the job went in flight on Node 0; a retire (GPU ISR,
         // owner Complete or drain) reports the fence, not this loop. Secondary nodes complete on the CPU engine.
         const BOOLEAN byIsr = (!(InterlockedCompareExchange(&W->ResetNodeMask, 0, 0) & 1L) && node == 0)
             ? EpiW3Submit(W, s) : FALSE;
 
         KeAcquireSpinLock(&W->QueueLock, &irql);
+        if (EpiGpuQuarantined()) { KeReleaseSpinLock(&W->QueueLock, irql); return; }
         const BOOLEAN report = (epoch == W->ResetEpoch[node]) ? TRUE : FALSE;   // not after ResetFromTimeout / ResetEngine
         const UINT fence = s->Fence;
         EpiFinishRange(s->Slot,s->Start,s->End,false);

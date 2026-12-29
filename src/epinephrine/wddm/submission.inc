@@ -78,6 +78,7 @@ NTSTATUS APIENTRY EpiWddmPatch(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_PATCH
 static NTSTATUS EpiWddmQueue(_Inout_ EPI_WDDM* W, _In_opt_ HANDLE hContext, _In_opt_ const VOID* Priv, UINT PrivSize,
                          ULONG Start, ULONG End, UINT Fence, BOOLEAN Paging, ULONG Ddi, ULONGLONG Va=0, UINT Node=0)
 {
+    if (EpiGpuQuarantined()) { return STATUS_DEVICE_NOT_READY; }
     if (Node >= EPI_WDDM_NODES) { EpiFail(W, Ddi, STATUS_INVALID_PARAMETER); return STATUS_INVALID_PARAMETER; }
     const bool byVa = (Ddi == EpiDdiSubmitCommandVirtual);
     // Virtual paging passes pDmaBufferPrivateData with DmaBufferPrivateDataSize == 0; treat Priv as an opaque key
@@ -205,6 +206,7 @@ NTSTATUS APIENTRY EpiWddmBuildPagingBuffer(IN_CONST_HANDLE hAdapter, IN_PDXGKARG
     if ((ULONG)p->Operation < EPI_PAGING_OPS) { EpiCnt((volatile LONG*)&W->T.PagingOp[(ULONG)p->Operation], W); }
     PUCHAR start = static_cast<PUCHAR>(p->pDmaBuffer);
     PUCHAR pos = start;
+    ULONG resume = 0;
     switch (p->Operation)
     {
     case DXGK_OPERATION_MAP_APERTURE_SEGMENT:
@@ -222,9 +224,14 @@ NTSTATUS APIENTRY EpiWddmBuildPagingBuffer(IN_CONST_HANDLE hAdapter, IN_PDXGKARG
             EpiPagingError(W,EpiPagingMapBounds);
             break;
         }
-        // Applied now (ROS); the aperture is only read by the CPU engine through GpuMmu PTEs.
-        const PPFN_NUMBER pfn = MmGetMdlPfnArray(mdl);
-        for (SIZE_T i = 0; i < count; ++i) { W->Aperture[first + i] = pfn[p->MapApertureSegment.MdlOffset + i]; }
+        if (!count) { break; }
+        const ULONG skip = p->MultipassOffset;
+        if (skip >= count) { return STATUS_INVALID_PARAMETER; }
+        const auto* pages = MmGetMdlPfnArray(mdl) + p->MapApertureSegment.MdlOffset + skip;
+        const ULONG n = EpiBuildApertureRecord(pos, p->DmaSize, (ULONG)first + skip, (ULONG)count - skip, pages);
+        if (!n) { return EpiPagingNoSpace(W); }
+        pos += reinterpret_cast<EPI_APERTURE_REC*>(pos)->H.Bytes;
+        if (skip + n < count) { resume = skip + n; }
         break;
     }
     case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT:
@@ -238,7 +245,10 @@ NTSTATUS APIENTRY EpiWddmBuildPagingBuffer(IN_CONST_HANDLE hAdapter, IN_PDXGKARG
             EpiPagingError(W,EpiPagingUnmapBounds);
             break;
         }
-        for (SIZE_T i = 0; i < count; ++i) { W->Aperture[first + i] = 0; }
+        if (!count) { break; }
+        if (!EpiBuildApertureRecord(pos, p->DmaSize, (ULONG)first, (ULONG)count, NULL))
+        { return EpiPagingNoSpace(W); }
+        pos += sizeof(EPI_APERTURE_REC);
         break;
     }
     case DXGK_OPERATION_FILL:
@@ -326,6 +336,7 @@ NTSTATUS APIENTRY EpiWddmBuildPagingBuffer(IN_CONST_HANDLE hAdapter, IN_PDXGKARG
         KeReleaseSpinLock(&W->QueueLock,irql);
     }
     p->pDmaBuffer = pos;
+    if (resume) { p->MultipassOffset = resume; }
     // Record the buffer when it is new (nothing written yet). ROS takes DmaSize == PagingBufferSize as new; VidMm
     // in WDDM 2 may give another size (section 9.21.76), so a buffer is also new when the private data does not
     // describe a paging buffer that contains the current position.
@@ -333,7 +344,7 @@ NTSTATUS APIENTRY EpiWddmBuildPagingBuffer(IN_CONST_HANDLE hAdapter, IN_PDXGKARG
     if (old == NULL || p->DmaBufferPrivateDataSize < sizeof(*old))
     {
         EPI_COUNT(W, PagingPrivBad);
-        return STATUS_SUCCESS;
+        return resume ? EpiPagingNoSpace(W) : STATUS_SUCCESS;
     }
     const BOOLEAN fresh = (p->DmaSize == EPI_WDDM_PAGING_BUFFER_SIZE || old->Magic != EPI_DMABUF_MAGIC ||
                            old->Kind != EPI_DMA_PAGING || start < old->Buffer || start > old->Buffer + old->Size)
@@ -344,5 +355,5 @@ NTSTATUS APIENTRY EpiWddmBuildPagingBuffer(IN_CONST_HANDLE hAdapter, IN_PDXGKARG
         InterlockedExchange(&EPI_T(W, PagingFreshSize), (LONG)p->DmaSize);
         EpiDmaInfo(p->pDmaBufferPrivateData, p->DmaBufferPrivateDataSize, EPI_DMA_PAGING, start, p->DmaSize);
     }
-    return STATUS_SUCCESS;
+    return resume ? EpiPagingNoSpace(W) : STATUS_SUCCESS;
 }

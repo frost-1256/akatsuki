@@ -18,18 +18,16 @@ struct EPI_GPU_IRQ_TRACE {
 static_assert(sizeof(EPI_GPU_IRQ_TRACE)==120,"W-3b-0 owner trace ABI v1");
 typedef BOOLEAN (*EPI_GPU_IRQ_LIVE_FN)(PVOID);
 NTSTATUS EpiGpuIrqTryArm(volatile ULONG* Gpu,volatile ULONG* Fence,volatile ULONG* Unmasked,
-                         EPI_GPU_IRQ_LIVE_FN Live,PVOID Ctx,EPI_GPU_IRQ_TRACE* Trace);
+                         EPI_GPU_IRQ_LIVE_FN Live,PVOID Ctx,EPI_GPU_IRQ_TRACE* Trace, volatile ULONG* Gdscr, volatile ULONG* GxHm);
 // Stops the ISR, then masks and clears the interrupt, both synchronized with the ISR. The GX registers are only touched if
-// Live returns TRUE. Trace->KeepCx is set only if the synchronization failed: the ISR may then still use the mappings.
-NTSTATUS EpiGpuIrqDisarm(EPI_GPU_IRQ_LIVE_FN Live,PVOID Ctx,EPI_GPU_IRQ_TRACE* Trace);
-// GX is not accessible (any more): no later ISR call touches it. EpiGpuIrqDisarm is still required.
-VOID EpiGpuIrqSuspend();
+// the synchronized GDSCR/HM check passes. Trace->KeepCx is set only if the synchronization failed: the ISR may then still use the mappings.
+NTSTATUS EpiGpuIrqDisarm(EPI_GPU_IRQ_TRACE* Trace);
 // Error bits that the ISR has seen and cleared since the last arm. *First: the whole status of the first such interrupt.
 ULONG EpiGpuIrqFaultMask(ULONG* First=NULL);
 VOID EpiGpuIrqSnapshot(EPI_GPU_IRQ_TRACE* Trace);
 ULONG EpiGpuIrqExpectedMask();
 // Poll for delivery after the CP fence drained. Failure always disarms.
-NTSTATUS EpiGpuIrqWaitDelivery(EPI_GPU_IRQ_LIVE_FN Live,PVOID Ctx,EPI_GPU_IRQ_TRACE* Trace,ULONG Baseline);
+NTSTATUS EpiGpuIrqWaitDelivery(EPI_GPU_IRQ_TRACE* Trace,ULONG Baseline);
 // W-5 hardware GPU IRQ wakeup: arm before writing WPTR, wait after short spin, disarm on exit.
 VOID EpiGpuIrqW5Arm();
 VOID EpiGpuIrqW5Disarm();

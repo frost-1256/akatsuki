@@ -9,19 +9,18 @@ static ULONG irqMockNotReady=0;
 static ULONG irqFaults=0,irqFirstFault=0,irqSuspends=0; // what the ISR has latched; owner noticed a dead GX
 static NTSTATUS irqDisarmStatus=STATUS_SUCCESS; static bool irqDisarmKeep=false;
 ULONG EpiGpuIrqFaultMask(ULONG* first) { if(first) *first=irqFirstFault; return irqFaults; }
-VOID EpiGpuIrqSuspend() { ++irqSuspends; }
+
 ULONG EpiGpuIrqExpectedMask() { return irqMockArmed ? (1UL<<20) : 0; }
 VOID EpiGpuIrqSnapshot(EPI_GPU_IRQ_TRACE* t) { if (irqMockArmed) t->Armed=1; }
-NTSTATUS EpiGpuIrqTryArm(volatile ULONG* gpu,volatile ULONG*,volatile ULONG*,EPI_GPU_IRQ_LIVE_FN,PVOID,EPI_GPU_IRQ_TRACE* t) {
+NTSTATUS EpiGpuIrqTryArm(volatile ULONG* gpu,volatile ULONG*,volatile ULONG*,EPI_GPU_IRQ_LIVE_FN,PVOID,EPI_GPU_IRQ_TRACE* t, volatile ULONG*, volatile ULONG*) {
     ++irqArms; if (irqMockNotReady) { --irqMockNotReady; return STATUS_DEVICE_NOT_READY; }
     if (!w3b1Events) return STATUS_DEVICE_NOT_READY;
     irqMockArmed=true; gpu[0x38]=1UL<<20; t->Armed=1; return STATUS_SUCCESS;
 }
-NTSTATUS EpiGpuIrqDisarm(EPI_GPU_IRQ_LIVE_FN live,PVOID ctx,EPI_GPU_IRQ_TRACE* t) {
-    assert(live && ctx);
+NTSTATUS EpiGpuIrqDisarm(EPI_GPU_IRQ_TRACE* t) {
     ++irqDisarms; irqMockArmed=false; *GmuCfgReg(0x38)=0; t->Armed=0; t->KeepCx=irqDisarmKeep ? 1 : 0; return irqDisarmStatus;
 }
-NTSTATUS EpiGpuIrqWaitDelivery(EPI_GPU_IRQ_LIVE_FN,PVOID,EPI_GPU_IRQ_TRACE* t,ULONG) {
+NTSTATUS EpiGpuIrqWaitDelivery(EPI_GPU_IRQ_TRACE* t,ULONG) {
     ++irqWaits; if (!w3b1Events) return STATUS_IO_TIMEOUT;
     t->TrialDone=1; return STATUS_SUCCESS;
 }
@@ -51,7 +50,7 @@ VOID EpiW3cComplete(const EPI_W3C_JOB* j) {
     if (w3cCompletes<w3cRepeatUntil && !w3cDetached && NT_SUCCESS(j->Status)) { w3cQueued=true; }
 }
 VOID EpiW3cClose() {
-    assert(w3cDetached); ++w3cCloses; w3cOpenOps=0;
+    assert(w3cDetached || EpiGpuQuarantined()); ++w3cCloses; w3cOpenOps=0;
     w3cTaken=w3cQueued=w3cPeer=false;
 }
 // P-2 present-side stubs (the real ones are in epi_gpu.cxx / epi_present.cxx): a scripted mailbox. Every request taken must be
@@ -242,7 +241,10 @@ BOOLEAN EpiW2bWaiting() {
 BOOLEAN EpiW2bTake(EPI_W2B_JOB* j) { if(!EpiW2bWaiting()) return FALSE; *j=w2Request; w2Taken=true; w2TakeAt=testInterruptTime; if(w2OnTake) w2OnTake(); return TRUE; }
 VOID EpiW2bComplete(const EPI_W2B_JOB* j) { assert(w2Taken); w2Request=*j; ++w2Completes; w2Taken=w2Queued=false; }
 VOID EpiW2bStopAccepting() { w2MailboxOpen=false; }
-VOID EpiW2bClose() { w2MailboxOpen=false; ++w2Closes; }
+VOID EpiW2bClose() {
+    if(w2Taken && EpiGpuQuarantined()) { w2Request.Status=STATUS_DEVICE_NOT_READY; w2Taken=w2Queued=false; }
+    w2MailboxOpen=false; ++w2Closes;
+}
 struct TEST_MAP { ULONGLONG Iova; SIZE_T Size; ULONG Flags; ULONGLONG Pa; };
 static std::vector<TEST_MAP> testMaps;
 static ULONGLONG failMapIova=~0ULL;
@@ -283,7 +285,11 @@ NTSTATUS EpiSmmuMap(EPI_SMMU*,ULONGLONG iova,PHYSICAL_ADDRESS pa,SIZE_T size,ULO
 static ULONG failStepAfterDetach=0xFFFFFFFF; static bool failUnmap=false; static SIZE_T detachStepIndex=0;
 NTSTATUS EpiSmmuUnmap(EPI_SMMU*,ULONGLONG iova,SIZE_T) { if(failUnmap) return STATUS_IO_DEVICE_ERROR; if(iova==0x71000000) d1Offscreen=nullptr; return 0; }
 NTSTATUS EpiSmmuEnable(EPI_SMMU* c,volatile ULONG*,volatile ULONG*) {
-    if(smmuEnableFails) return STATUS_IO_DEVICE_ERROR; c->enabled=true; return 0;
+    if(smmuEnableFails) return STATUS_IO_DEVICE_ERROR;
+    if(w2DetachFault && (dropHaltAck || dropSlumber)) {
+        w2Owner->W2Pending=TRUE; w2Owner->W2Job=w2Request; w2Queued=w2Taken=true;
+    }
+    c->enabled=true; return 0;
 }
 NTSTATUS EpiSmmuDisable(EPI_SMMU* c) {
     // A W-2b job has timed out on the ring: its request is still pending when the teardown gets here.
@@ -524,6 +530,7 @@ static ULONG RunG2(const std::vector<UCHAR>& f,const std::vector<UCHAR>& sqe,BOO
 }
 // Host reset simulation only. Production deliberately retains these allocations on teardown failure.
 static void ClearQuarantine() {
+    g_GpuQuarantined=0;
     GMU_TEST* s=g_KeptGmu; assert(s);
     if(s->Smmu) {s->Smmu->enabled=false; EpiSmmuDestroy(s->Smmu);}
     for(ULONG i=0;i<s->Count;++i) if(!s->Regions[i].External && s->Regions[i].Va) GmuFree(s->Regions[i].Va,s->Regions[i].Size,0);
@@ -3221,7 +3228,7 @@ int main(int argc,char** argv) {
                     w2DropGxAtVerify=dropGxAtCpSave=false;
                     assert(p1.Cp.WptrWrites==doorbells && gmuWrites==writesBefore && *GmuCfgReg(0x807)==1363 && w2Switches==0);
                     assert(sample.BeforeValid==(mode==2 ? 3UL : 1UL) && sample.AfterValid==0 && !(probe.W2Job.Checks&2));
-                    assert(p1.Cp.Reason==GX_REG_HM_OFF && hwork.W2Extra==0 && irqSuspends>=1);
+                    assert(p1.Cp.Reason==GX_REG_HM_OFF && hwork.W2Extra==0 && irqSuspends==0);
                     gPages[1][0xD0]=0; testW2FaultScript=false; w2Active=false; cpSmmu.wddm=false;
                 }
                 // Lost after the GPU has finished the job: not reported as done either, logged or not.
@@ -4439,8 +4446,18 @@ int main(int argc,char** argv) {
         assert(kept>=20);
         failUnmap=true; assert(run()==EPI_GMU_E_TEARDOWN && keep && released()); failUnmap=false; ClearQuarantine();
         // The SMMU could not be detached: the GPU may still use the root, so the request must stay pinned.
-        assert(run(true)==EPI_GMU_E_TEARDOWN && keep && w2Completes==0 && w2Closes==0 && w2Taken && g_KeptGmu->W2Pending);
+        assert(run(true)==EPI_GMU_E_TEARDOWN && keep && w2Completes==0 && w2Closes==1 && EpiGpuQuarantined() && g_KeptGmu->W2Pending);
         ClearQuarantine();
+        for(int failure=0;failure<2;++failure) {
+            dropHaltAck=failure==0; dropSlumber=failure==1; haltWrites.clear(); slumberCalls=0;
+            assert(run()==EPI_GMU_E_TEARDOWN && keep && EpiGpuQuarantined());
+            assert(w2Closes==1 && !w2Completes && !w2Taken && w2Request.Status==STATUS_DEVICE_NOT_READY && g_KeptGmu->W2Pending);
+            assert(haltWrites.size()>=2 && haltWrites[haltWrites.size()-2]==1 && haltWrites.back()==3);
+            assert(slumberCalls==(failure==0 ? 0u : 1u));
+            assert(gPages[1][0]==0 && gPages[2][0x307]==0);
+            for(auto step:stepHistory) assert(step.second!=0x630 && step.second!=0x7F4);
+            dropHaltAck=dropSlumber=false; ClearQuarantine();
+        }
         std::printf("W-2b teardown tests passed: %u restore steps, %u of them kept the GMU, each released the worker once\n",
                     static_cast<unsigned>(steps.size()),static_cast<unsigned>(kept));
         w2Queued=w2Taken=false; Reset();

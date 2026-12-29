@@ -397,7 +397,7 @@ static NTSTATUS EpiW2Transaction(EPI_WDDM* W,const EPI_DMA_SUB* S,ULONGLONG Va)
         // No timeout may release a root still referenced by hardware. The GPU
         // owner bounds execution and closes pending jobs after SMMU detach.
         KeWaitForSingleObject(&request.Done,Executive,KernelMode,FALSE,NULL);
-        if (target!=NULL)
+        if (target!=NULL && !EpiGpuQuarantined())
         {
             EpiW2Cache(reinterpret_cast<PVOID>(reinterpret_cast<ULONG_PTR>(target)&~(ULONG_PTR)(PAGE_SIZE-1)),PAGE_SIZE,TRUE);
             if (NT_SUCCESS(request.Job.Status) && *reinterpret_cast<volatile ULONG*>(target)==request.Job.Pattern)
@@ -668,6 +668,7 @@ static NTSTATUS EpiWddmRunPagingInner(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SU
     ULONG pos = S->Start;
     while (pos < S->End)
     {
+        if (EpiGpuQuarantined()) { return STATUS_DEVICE_NOT_READY; }
         const ULONG cursor=pos;
         const EPI_PAGING_REC* h = reinterpret_cast<const EPI_PAGING_REC*>(S->Buffer + pos);
         if (S->End - pos < sizeof(*h) || h->Bytes < sizeof(*h) || h->Bytes > S->End - pos || (h->Bytes % 8) != 0)
@@ -682,6 +683,12 @@ static NTSTATUS EpiWddmRunPagingInner(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SU
             return STATUS_INVALID_PARAMETER;
         }
         pos += h->Bytes;
+        if (h->Kind == EPI_PREC_MAP || h->Kind == EPI_PREC_UNMAP)
+        {
+            if (!EpiApplyApertureRecord(W->Aperture, W->AperturePages, h))
+            { EpiPagingError(W,EpiPagingRecordBounds,S,cursor,h); return STATUS_INVALID_PARAMETER; }
+            continue;
+        }
         if (h->Kind == EPI_PREC_PTE)
         {
             const EPI_PTE_REC* r = reinterpret_cast<const EPI_PTE_REC*>(h);
@@ -753,7 +760,7 @@ static NTSTATUS EpiWddmRunPagingInner(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SU
         }
         case DXGK_OPERATION_VIRTUAL_FILL:
             if (!EpiW3cFill(W, S, &op->FillVirtual)) { EpiRunFillVirtual(W, S, &op->FillVirtual); }
-            if (op->FillVirtual.FillSizeInBytes>=sizeof(ULONG))
+            if (!EpiGpuQuarantined() && op->FillVirtual.FillSizeInBytes>=sizeof(ULONG))
             { EpiW2WriteTest(W,S,op->FillVirtual.DestinationVirtualAddress); }
             break;
         case DXGK_OPERATION_FLUSH_TLB:

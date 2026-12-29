@@ -232,6 +232,8 @@ struct GMU_TEST {
     EPI_W2B_FAULT_TRACE W2Fault;
     EPI_W2B_CP_TRACE W2Cp;
 };
+static volatile LONG g_GpuQuarantined=0;
+BOOLEAN EpiGpuQuarantined() { return InterlockedCompareExchange(&g_GpuQuarantined,0,0)!=0; }
 static GMU_TEST* g_KeptGmu = NULL; // debugger-visible ownership of quarantined allocations
 static const ULONG GmuG1Iova[]={0x70000000,0x70010000,0x70020000};
 static const ULONG GmuG1Size[]={0xA000,0x8000,0x1000};
@@ -508,6 +510,7 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
     }
     ULONG result=EPI_GMU_OK, configured=0, rsccConfigured=0;
     NTSTATUS st=STATUS_SUCCESS;
+    BOOLEAN detached=FALSE;
     BOOLEAN smmuAttempted=FALSE, released=FALSE, rsccSaved=FALSE, rpmhStopIssued=FALSE, needRsccWake=FALSE;
     const ULONGLONG bases[]={EPI_GMU_PAGE_C_PHYS,EPI_GMU_PAGE_A_PHYS,EPI_GMU_PAGE_B_PHYS,
                              EPI_GMU_ITCM_PHYS_,EPI_GMU_DTCM_PHYS_,EPI_GMU_RSCC_PHYS};
@@ -826,7 +829,10 @@ cleanup:
     if (rsccSaved) { EpiSetValue(Diag,L"GpuGmuRsccSetup",REG_BINARY,p->rscc,sizeof(p->rscc)); }
     if (released)
     {
-        // Reset write/readback is mandatory even if breadcrumb persistence fails here.
+        // Reset/RSCC collapse is unsafe until both GBIF clients and firmware have stopped.
+        if (GxOn && p->gx.Attempted && (!NT_SUCCESS(p->gx.HaltStatus) ||
+            !NT_SUCCESS(p->gx.SlumberStatus) || !NT_SUCCESS(p->gx.BusyStatus)))
+        { result=EPI_GMU_E_TEARDOWN; goto keep; }
         GmuStep(Params,0x630);
         WRITE_REGISTER_ULONG(GmuReg(s,R_CM3_SYSRESET),1);
         const BOOLEAN reset=READ_REGISTER_ULONG(GmuReg(s,R_CM3_SYSRESET))==1;
@@ -851,6 +857,9 @@ cleanup:
             if (GxOn && p->gx.Attempted)
             { GmuGxStep(Params,0x7F3,&p->gx); GmuGxSnap(s,Cc,&p->gx,4); }
             if (!idle) { result=EPI_GMU_E_TEARDOWN; goto keep; }
+            // GmuHfiIdle confirmed GX off in both GDSCR and HM. Only now release CX GBIF.
+            if (GxOn && p->gx.Attempted)
+            { WRITE_REGISTER_ULONG(static_cast<volatile ULONG*>(s->Maps[6])+0x45,0); }
         }
     }
     if (GxOn)
@@ -882,6 +891,7 @@ cleanup:
     }
     // The GPU can no longer reach memory through the SMMU: release everything it has borrowed, before anything below can fail
     // and return through keep. Close fence admission before a released worker can submit the next job.
+    detached=TRUE;
     if (W3a) { EpiW3Close(); }
     if (W2b) { GmuW2bDetached(s); }
     if (W3a)
@@ -973,6 +983,17 @@ cleanup:
     ExFreePoolWithTag(p,EPI_GMU_TAG);
     return result;
 keep:
+    if (W2b && !detached)
+    {
+        // Abort stack-backed waits only after blocking fence retirement. Keep owner copies,
+        // roots, mappings and the in-flight DMA slot quarantined until reboot.
+        InterlockedExchange(&g_GpuQuarantined,1);
+        if (W3a) { EpiW3Close(); }
+        EpiW2bClose();
+        if (W3cFill) { EpiW3cClose(); }
+        if (W4a) { EpiW4aClose(); }
+        if (W5Ib) { EpiW5Close(); }
+    }
     if (G3c) { EpiSetValue(Diag,L"GpuGmuG3c",REG_BINARY,&p->g3c,sizeof(p->g3c)); }
     if (G4) { EpiSetValue(Diag,L"GpuGmuG4",REG_BINARY,&p->g4,sizeof(p->g4)); }
     if (G5) { EpiSetValue(Diag,L"GpuGmuG5",REG_BINARY,&p->g5,sizeof(p->g5)); }

@@ -564,6 +564,9 @@ inline ULONG* GmuAddrReg(ULONG i) {
 static bool bootCompletes=true, resetFails=false;
 static bool smmuEnableFails=false, smmuDisableFails=false;
 static ULONG gmuWrites=0;
+static bool dropHaltAck=false, dropSlumber=false;
+static std::vector<ULONG> haltWrites;
+static ULONG slumberCalls=0;
 static ULONG failGmuStep=0xFFFFFFFF;
 static bool failCxHaltClear=false, failRbbmHaltClear=false;
 static ULONG gxPageProtection=0;
@@ -1265,7 +1268,10 @@ inline void GmuMmioWrite(volatile ULONG* p,ULONG v) {
         cc[0x100C/4]=(cc[0x100C/4]&~1UL)|0x80000000UL;
         gPages[1][0xD0]=0; gPages[1][0xEC]=0;
     }
-    if(p==gPages[6]+0x45) gPages[6][0x46]=v; // CX GBIF HALT ACK, including clear
+    if(p==gPages[6]+0x45) {
+        haltWrites.push_back(v);
+        gPages[6][0x46]=(dropHaltAck && v==3) ? 2 : v;
+    }
     if(p==gPages[8]+0x16) gPages[8][0x17]=v;
     if(p==gPages[2]+0x307 && v==1) {
         gPages[5][4]|=1UL<<16; gPages[5][0x101]=1; // sleeping RSCC remains busy after REQ clears
@@ -1285,6 +1291,11 @@ inline void GmuMmioWrite(volatile ULONG* p,ULONG v) {
     if(p==gPages[1]+0x194 && v==1 && hfiMemory) {
         ULONG* cmd=hfiMemory+6; ULONG* rsp=hfiMemory+18;
         const ULONG header=hfiMemory[0x400+cmd[10]], w=rsp[11];
+        if((header&0xFF)==33) {
+            ++slumberCalls;
+            assert(gPages[6][0x45]==3 && gPages[6][0x46]==3);
+            if(dropSlumber) return;
+        }
         ULONG* data=hfiMemory+0x800;
         data[w]=(1UL<<16)|(3UL<<8)|126;
         data[(w+1)&0x3FF]=header; data[(w+2)&0x3FF]=0; data[(w+3)&0x3FF]=0xFAFAFAFA;

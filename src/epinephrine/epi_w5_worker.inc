@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // W-5a worker side: mailbox and user-mode PM4 IB1 dispatch from WDDM SubmitCommandVirtual.
 // Included by wddm/queue.inc and tools/smmu_test/w5_test.cxx.
-// Includer provides: EPI_WDDM (with W5 trace), EPI_DMA_SUB, EpiVaMap, EpiUnmapPage, EpiW2Cache,
+// Includer provides: EPI_WDDM (with W5 trace), EPI_DMA_SUB, EpiVaResolve, EpiPtCacheFlush,
 // EpiGpuSessionWake, KeQueryInterruptTimePrecise.
 
 static KSPIN_LOCK g_W5Lock = 0;
@@ -80,25 +80,23 @@ VOID EpiW5Close(VOID)
 
 #define EPI_W5_VA_LIMIT (1ULL << 36)
 
-// Validate that every page of [IbVa, IbVa + IbBytes) is mapped in the submitting context's GpuMmu
-// page table and clean its CPU cache lines so Adreno CP fetches fresh PM4 words written by user mode.
+#include "wddm/pt_scope.inc"
+// Turnip writes WC IBs. Validate every leaf without creating a cached CPU alias.
 static BOOLEAN EpiW5PrepareIb(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S, ULONGLONG IbVa, ULONG IbBytes)
 {
+    EPI_PT_SCOPE scope = { W };
     ULONGLONG va = IbVa;
     ULONG left = IbBytes;
     while (left != 0)
     {
         const ULONG pageLeft = PAGE_SIZE - static_cast<ULONG>(va & (PAGE_SIZE - 1));
         const ULONG chunk = (left < pageLeft) ? left : pageLeft;
-        BOOLEAN mapped = FALSE;
-        ULONGLONG leaf = 0;
-        PUCHAR p = EpiVaMap(W, S, va, 2, &mapped, &leaf);
-        if (p == NULL) { return FALSE; }
-        EpiW2Cache(p, chunk, FALSE);
-        EpiUnmapPage(W, 2, p - (va & (PAGE_SIZE - 1)), mapped);
+        ULONGLONG pa = 0;
+        if (!EpiVaResolve(W, S, va, &pa) || pa < PAGE_SIZE) { return FALSE; }
         va += chunk;
         left -= chunk;
     }
+    KeMemoryBarrier();
     return TRUE;
 }
 

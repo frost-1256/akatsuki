@@ -337,7 +337,7 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
                     if (fence==NULL || fence->Va==NULL || !fence->Mapped) { st=STATUS_INVALID_DEVICE_STATE; }
                     else
                     {
-                        st=EpiGpuIrqTryArm(gpu,static_cast<volatile ULONG*>(fence->Va),GmuReg(S,0x23B15),GmuW3bLive,&px,irq);
+                        st=EpiGpuIrqTryArm(gpu,static_cast<volatile ULONG*>(fence->Va),GmuReg(S,0x23B15),GmuW3bLive,&px,irq,px.Cc+0x100C/4,GmuReg(S,0x1F8D0));
                         if (NT_SUCCESS(st)) { st=GmuW3bTrial(&px,static_cast<volatile ULONG*>(fence->Va)); irq->TrialStatus=st; }
                         else if (st==STATUS_DEVICE_NOT_READY && !irq->Armed) { st=STATUS_SUCCESS; }
                     }
@@ -518,7 +518,7 @@ static NTSTATUS GmuRunSession(GMU_TEST* S,HANDLE Params,volatile ULONG* Cc,const
         if (S->W5.Enabled) { EpiW5StopAccepting(); }
         if (S->W3b0)
         {
-            const NTSTATUS disarm=EpiGpuIrqDisarm(GmuW3bLive,&px,&S->Irq);
+            const NTSTATUS disarm=EpiGpuIrqDisarm(&S->Irq);
             if (!NT_SUCCESS(disarm))
             {
                 // Only an ISR that may still use the mappings keeps everything. Otherwise the teardown goes on: it is what

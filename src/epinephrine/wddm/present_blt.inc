@@ -5,6 +5,24 @@
 
 static EPI_PBLT_DIAG g_EpiPblt = {};
 
+#include "pt_scope.inc"
+static VOID EpiPresentCommand(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S, _In_ const EPI_PBLT_CMD* c);
+static VOID EpiWddmRunPresent(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
+{
+    EPI_PT_SCOPE scope = { W };
+    // A no-op word (flips, refused handles) is shorter than a command.
+    if (S->Buffer == NULL || S->End > S->Size || S->End < S->Start || S->End - S->Start < sizeof(EPI_PBLT_CMD)) { return; }
+    const EPI_PBLT_CMD* c = reinterpret_cast<const EPI_PBLT_CMD*>(S->Buffer + S->Start);
+    if (c->Magic != EPI_PBLT_MAGIC) { return; }
+    g_EpiPblt.Runs++;
+    if (c->Bytes < FIELD_OFFSET(EPI_PBLT_CMD, Rects) || c->Bytes > S->End - S->Start || c->RectCount > (c->Bytes - FIELD_OFFSET(EPI_PBLT_CMD, Rects)) / sizeof(RECT))
+    {
+        g_EpiPblt.RunBad++;
+        return;
+    }
+    EpiPresentCommand(W, S, c);
+}
+
 // Present names allocations by the handle DxgkDdiOpenAllocation returned (EPI_DEVICE_ALLOCATION), not by the
 // DxgkDdiCreateAllocation handle that DxgkDdiSetVidPnSourceAddress gets. The objects are in nonpaged pool; anything
 // that is not a resident kernel address is refused before it is read.
@@ -292,7 +310,6 @@ static BOOLEAN EpiPbltRun(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S, _In_ c
     }
     EpiPbltClose(W, &src);
     EpiPbltClose(W, &dst);
-    EpiPtCacheFlush(W);
     g_EpiPblt.Kb += (ULONG)(bytes / 1024);
     g_EpiPblt.FbKb += Fb->Bytes / 1024;
     return ok;

@@ -229,7 +229,7 @@ VOID EpiWddmStop(_Inout_ EPI_WDDM** ppW)
     EpiPtCacheFlush(W);
     EpiWddmWriteTrace(W);
     *ppW = NULL;
-    if (W->W4b.SafeToFreeVidMem) { EpiWddmFreeVidMem(&W->VidMem, &W->VidMemSize); }
+    if (W->W4b.SafeToFreeVidMem && !EpiGpuQuarantined()) { EpiWddmFreeVidMem(&W->VidMem, &W->VidMemSize); }
     for (ULONG i = 0; i < EPI_PT_LEVELS; ++i) { ExFreePoolWithTag(W->PtCache[i].Mdl, EPI_WDDM_TAG); }
     for (ULONG i = 0; i < RTL_NUMBER_OF(W->MapMdl); ++i) { ExFreePoolWithTag(W->MapMdl[i], EPI_WDDM_TAG); }
     if (W->Aperture != NULL) { ExFreePoolWithTag(W->Aperture, EPI_WDDM_TAG); W->Aperture = NULL; }

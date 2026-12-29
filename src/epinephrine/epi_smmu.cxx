@@ -459,7 +459,9 @@ NTSTATUS EpiSmmuEnable(EPI_SMMU* C, volatile ULONG* Cc, volatile ULONG* GmuA)
     if (idr1 != 0x30000007UL) { mismatch |= 1UL << 1; }
     if (idr2 != 0x5511UL)     { mismatch |= 1UL << 2; }
     if (idr7 != 0x24UL)       { mismatch |= 1UL << 3; }
-    if (scr0 != 0x002C0406UL) { mismatch |= 1UL << 4; }
+    // Arm IHI 0062D.c, SMMU_CR0: MTCFG[20]=0 selects default bypass
+    // attributes. Allow only the observed MemAttr[0] variation. Never write CR0.
+    if ((scr0 & ~0x00010000UL) != 0x002C0406UL) { mismatch |= 1UL << 4; }
     C->IdSnapshot.Version = 1;
     C->IdSnapshot.Bytes = sizeof(C->IdSnapshot);
     C->IdSnapshot.Idr0 = idr0;

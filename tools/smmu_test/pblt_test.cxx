@@ -65,7 +65,7 @@ struct DXGKARG_PRESENT
 #define EPI_DALLOC_OBJ 0x4F445045u
 struct EPI_ALLOC_DESC { ULONG Magic, Flags; UINT Width, Height, Pitch; D3DDDIFORMAT Format; };
 struct EPI_DEVICE_ALLOCATION { ULONG Magic; void* Alloc; EPI_ALLOC_DESC Desc; };
-struct EPI_DMA_SUB { int Unused; };
+struct EPI_DMA_SUB { PUCHAR Buffer; ULONG Size, Start, End; };
 struct EPI_BATCH_ITEM { PUCHAR Page; ULONG SysIdx; BOOLEAN Valid; };
 struct EPI_WDDM
 {
@@ -119,7 +119,10 @@ static PUCHAR EpiBatchItemPtr(const EPI_WDDM*, const EPI_BATCH_ITEM* Item, PUCHA
 {
     return (Item->Valid && SysVa != NULL) ? Item->Page : NULL;
 }
-static VOID EpiPtCacheFlush(EPI_WDDM*) {}
+static ULONG flushes;
+static VOID EpiPtCacheFlush(EPI_WDDM*) { ++flushes; }
+static ULONG commands;
+static VOID EpiPresentCommand(EPI_WDDM*, const EPI_DMA_SUB*, const EPI_PBLT_CMD*) { ++commands; }
 
 #include "../../src/epinephrine/wddm/present_blt.inc"
 
@@ -135,6 +138,18 @@ static EPI_PBLT_SIDE makeSide(ULONG w, ULONG h, ULONG pitch, ULONG format)
 
 int main()
 {
+    EPI_PBLT_CMD sample={};
+    EpiWddmRunPresent(&W,&S);
+    S.Buffer=reinterpret_cast<PUCHAR>(&sample); S.Size=S.End=sizeof(sample);
+    EpiWddmRunPresent(&W,&S); // bad magic
+    sample.Magic=EPI_PBLT_MAGIC;
+    EpiWddmRunPresent(&W,&S); // short command
+    sample.Bytes=sizeof(sample); sample.RectCount=2;
+    EpiWddmRunPresent(&W,&S); // truncated rectangles
+    assert(flushes==4 && !commands);
+    sample.RectCount=1;
+    EpiWddmRunPresent(&W,&S);
+    assert(flushes==5 && commands==1);
     W.VidMemPa.QuadPart = 0x90000000LL;
     W.VidMemSize = 0x8000000;
     W.AperturePages = EPI_WDDM_APERTURE_PAGES;

@@ -17,6 +17,36 @@ static bool EpiValidPteRecord(const EPI_PAGING_REC* h)
     return h->Bytes == EPI_PREC_ALIGN(sizeof(*r) + n * sizeof(DXGK_PTE));
 }
 
+// A large mapping may span several DMA buffers. MultipassOffset counts emitted pages.
+static ULONG EpiBuildApertureRecord(void* dst, ULONG bytes, ULONG first, ULONG count, const PFN_NUMBER* pages)
+{
+    if (!dst || bytes < sizeof(EPI_APERTURE_REC) || !count) { return 0; }
+    const ULONG capacity = (bytes - (ULONG)sizeof(EPI_APERTURE_REC)) / (ULONG)sizeof(PFN_NUMBER);
+    if (pages && count > capacity) { count = capacity; }
+    if (!count) { return 0; }
+    auto* r = static_cast<EPI_APERTURE_REC*>(dst);
+    r->H.Kind = pages ? EPI_PREC_MAP : EPI_PREC_UNMAP;
+    r->H.Bytes = (ULONG)(sizeof(*r) + (pages ? count * sizeof(PFN_NUMBER) : 0));
+    r->First = first;
+    r->Count = count;
+    if (pages) { RtlCopyMemory(r + 1, pages, count * sizeof(PFN_NUMBER)); }
+    return count;
+}
+
+static bool EpiApplyApertureRecord(PFN_NUMBER* aperture, SIZE_T capacity, const EPI_PAGING_REC* h)
+{
+    if (!aperture || h->Bytes < sizeof(EPI_APERTURE_REC)) { return false; }
+    const auto* r = reinterpret_cast<const EPI_APERTURE_REC*>(h);
+    if (!r->Count || r->First > capacity || r->Count > capacity - r->First) { return false; }
+    const SIZE_T bytes = (SIZE_T)r->Count * sizeof(PFN_NUMBER);
+    if (h->Kind == EPI_PREC_MAP && h->Bytes == sizeof(*r) + bytes)
+    { RtlCopyMemory(aperture + r->First, r + 1, bytes); }
+    else if (h->Kind == EPI_PREC_UNMAP && h->Bytes == sizeof(*r))
+    { RtlZeroMemory(aperture + r->First, bytes); }
+    else { return false; }
+    return true;
+}
+
 // Walk only metadata, never dereference historical DMA addresses. A complete
 // run is evidence of a candidate, not authority to use a stale CPU pointer.
 template<class Record, class Address>

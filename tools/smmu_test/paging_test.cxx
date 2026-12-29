@@ -10,12 +10,31 @@ using DXGK_PTE = ULONGLONG;
 #define EPI_PT_ENTRIES_AT(l) ((l)==2 ? 64u : 512u)
 #define EPI_WDDM_PAGING_BUFFER_SIZE 65536u
 #include "../../src/epinephrine/wddm/paging_layout.inc"
-#include "../../src/epinephrine/wddm/paging_records.inc"
+using PFN_NUMBER = ULONGLONG;
 
 #include <cstring>
 #define RtlCopyMemory(d,s,n) std::memcpy(d,s,n)
 #define RtlZeroMemory(d,n) std::memset(d,0,n)
+#include "../../src/epinephrine/wddm/paging_records.inc"
 #include "../../src/epinephrine/wddm/paging_store.inc"
+
+static void testAperture()
+{
+    PFN_NUMBER aperture[4]={0,9,10,0}, pages[]={41,42};
+    struct Record { EPI_APERTURE_REC r; PFN_NUMBER data[2]; } a={}, b={}, c={};
+    assert(!EpiBuildApertureRecord(&a,16,1,2,pages));
+    assert(EpiBuildApertureRecord(&a,24,1,2,pages)==1);
+    assert(EpiBuildApertureRecord(&b,sizeof(b),2,1,pages+1)==1);
+    assert(EpiBuildApertureRecord(&c,16,1,2,nullptr)==2);
+    pages[0]=pages[1]=99;
+    assert(aperture[1]==9 && aperture[2]==10);
+    assert(EpiApplyApertureRecord(aperture,4,&a.r.H) && aperture[1]==41 && aperture[2]==10);
+    assert(EpiApplyApertureRecord(aperture,4,&b.r.H) && aperture[2]==42);
+    assert(!EpiApplyApertureRecord(aperture,2,&c.r.H) && aperture[1]==41);
+    assert(EpiApplyApertureRecord(aperture,4,&c.r.H) && !aperture[1] && !aperture[2]);
+    a.r.H.Bytes=16;
+    assert(!EpiApplyApertureRecord(aperture,4,&a.r.H));
+}
 
 static void testStore()
 {
@@ -125,6 +144,7 @@ static void testStore()
 
 int main()
 {
+    testAperture();
     testStore();
     assert(EpiPublishPagingRange(true, 8, 65528));
     assert(!EpiPublishPagingRange(false, 0, 65536));

@@ -237,5 +237,5 @@ static NTSTATUS GmuW3bTrial(GMU_P2_CTX* X,volatile ULONG* Fence)
     }
     if (!NT_SUCCESS(st)) { return st; }
     X->W->W2Extra+=5;
-    return EpiGpuIrqWaitDelivery(GmuW3bLive,X,t,baseline);
+    return EpiGpuIrqWaitDelivery(t,baseline);
 }

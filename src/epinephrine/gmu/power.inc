@@ -216,11 +216,13 @@ static NTSTATUS GmuGxSlumber(GMU_TEST* S, HANDLE Params, volatile ULONG* Cc,
     st=GmuGxStep(Params,0x7D3,T);
     if (NT_SUCCESS(st))
     {
-        WRITE_REGISTER_ULONG(halt,2);
-        st=GmuGxWait(ack,2,2,10,1000,&T->HaltPolls[1],&T->HaltAck[1]);
+        WRITE_REGISTER_ULONG(halt,3);
+        st=GmuGxWait(ack,3,3,10,1000,&T->HaltPolls[1],&T->HaltAck[1]);
     }
     if (!NT_SUCCESS(st) && NT_SUCCESS(T->HaltStatus)) { T->HaltStatus=st; }
-    GmuGxStep(Params,0x7D4,T); WRITE_REGISTER_ULONG(halt,0);
+    // Keep both requests asserted through PREPARE_SLUMBER. Never power down a live bus.
+    if (!NT_SUCCESS(T->HaltStatus)) { return T->HaltStatus; }
+    GmuGxStep(Params,0x7D4,T);
     st=GmuGxStep(Params,0x7D5,T);
     if (NT_SUCCESS(st))
     {
@@ -230,7 +232,7 @@ static NTSTATUS GmuGxSlumber(GMU_TEST* S, HANDLE Params, volatile ULONG* Cc,
     ULONG slumber[3]={};
     T->SlumberStatus=GmuHfiExchange(S,Params,slumber,RTL_NUMBER_OF(slumber),33,6,0x7E0,Hfi,&Hfi->Messages[5]);
     Hfi->Messages[5].Status=T->SlumberStatus;
-    // Continue every shutdown phase regardless of halt / slumber / busy failures.
+    if (!NT_SUCCESS(T->SlumberStatus)) { return T->SlumberStatus; }
     GmuGxStep(Params,0x7F0,T);
     WRITE_REGISTER_ULONG(GmuReg(S,0x23B10),0);
     WRITE_REGISTER_ULONG(GmuReg(S,R_CX_FALNEXT_INTF),1);
@@ -244,7 +246,7 @@ static NTSTATUS GmuGxSlumber(GMU_TEST* S, HANDLE Params, volatile ULONG* Cc,
         T->QueueEmpty[q]=h[10]==h[11] ? 1 : 0;
     }
     GmuHfiQueues(S,Hfi,7); GmuGxSnap(S,Cc,T,2);
-    return T->SlumberStatus;
+    return T->BusyStatus;
 }
 static BOOLEAN GmuGxRpmhStop(GMU_TEST* S, HANDLE Params, GMU_GX_TRACE* T)
 {

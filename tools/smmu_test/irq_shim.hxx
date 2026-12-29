@@ -20,7 +20,11 @@ static ULONG regs[1024],fence[1024],unmasked;
 static unsigned reads,writes; static bool sticky,deliver; static ULONGLONG now=1000;
 static std::vector<int> events;
 static void OnWrite(volatile ULONG*,ULONG);
-inline ULONG READ_REGISTER_ULONG(volatile ULONG* p) { ++reads; return *p; }
+static ULONG gdscr, gxHm;
+inline ULONG READ_REGISTER_ULONG(volatile ULONG* p) {
+    if (p!=&gdscr && p!=&gxHm) { ++reads; }
+    return *p;
+}
 inline void WRITE_REGISTER_ULONG(volatile ULONG* p,ULONG v) { ++writes; OnWrite(p,v); }
 inline void KeMemoryBarrier() {}
 inline LONG InterlockedExchange(volatile LONG* p,LONG v) {LONG old=*p;*p=v;return old;}

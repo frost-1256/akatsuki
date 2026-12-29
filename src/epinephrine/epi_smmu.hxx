@@ -70,7 +70,7 @@ struct EPI_SMMU_ID_SNAPSHOT {
     ULONG Idr1;         // 0x24, expected 0x30000007
     ULONG Idr2;         // 0x28, expected 0x5511
     ULONG Idr7;         // 0x3C, expected 0x24
-    ULONG Scr0;         // 0x00, expected 0x002C0406
+    ULONG Scr0;         // 0x00, raw 0x002C0406 or 0x002D0406 (MTCFG=0)
     ULONG MismatchMask; // bit0=IDR0, bit1=IDR1, bit2=IDR2, bit3=IDR7, bit4=sCR0
 };
 static_assert(sizeof(EPI_SMMU_ID_SNAPSHOT)==32,"SMMU ID snapshot diagnostic ABI");

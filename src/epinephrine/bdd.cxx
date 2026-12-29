@@ -1052,7 +1052,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::GetScanLine(_Inout_ DXGKARG_GETSCANLINE* pGetScan
 
 BOOLEAN BASIC_DISPLAY_DRIVER::InterruptRoutine(_In_  ULONG MessageNumber)
 {
-    // Epinephrine W-3b-0 (section 9.21.97): the GPU first (EpiGpuIsr touches no MMIO unless armed), then the INTF1
+    // Epinephrine W-3b-0 (section 9.21.97): the GPU first (EpiGpuIsr checks GDSCR/HM before GX MMIO when armed), then the INTF1
     // frame interrupt in hardware VSync mode (WP2b-3e). Both are asked every time: whether IRQ 332 and the MDP
     // interrupt share a line is not known.
     ULONG64 qpc = 0;

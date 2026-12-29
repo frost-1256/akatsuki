@@ -73,7 +73,26 @@ int main() {
     assert(EpiSmmuQueryIdSnapshot(c,&snap)==0 && snap.Version==1 && snap.Bytes==32);
     assert(snap.Idr0==0x4C017E06 && snap.Idr1==0x30000007 && snap.Idr2==0x5511 && snap.Idr7==0x24);
     assert(snap.Scr0==0x002C0407 && snap.MismatchMask==(1UL<<4));
-    mmio[0]&=~1UL;
+    // Both observed words must pass. Every other single-bit change must fail closed.
+    for (ULONG base : {0x002C0406UL, 0x002D0406UL}) {
+        for (ULONG bit=0; bit<32; ++bit) {
+            if (bit==16) continue;
+            mmio[0]=base^(1UL<<bit);
+            assert(EpiSmmuEnable(c,cc,gmu)==STATUS_NOT_SUPPORTED && mmioWrites==before);
+            assert(EpiSmmuQueryIdSnapshot(c,&snap)==0 && snap.Scr0==mmio[0] && snap.MismatchMask==(1UL<<4));
+        }
+    }
+    mmio[0]=0x002D0406;
+    for (ULONG offset : {0x814UL, Cb+6UL*0x1000UL}) {
+        mmio[offset/4]=(offset==0x814 ? 0x80000000UL : 1UL);
+        assert(EpiSmmuEnable(c,cc,gmu)==STATUS_DEVICE_BUSY && mmioWrites==before);
+        mmio[offset/4]=0;
+    }
+    assert(EpiSmmuEnable(c,cc,gmu)==0);
+    assert(EpiSmmuQueryIdSnapshot(c,&snap)==0 && snap.Scr0==0x002D0406 && !snap.MismatchMask);
+    assert(EpiSmmuDisable(c)==0 && mmio[0]==0x002D0406);
+    before=mmioWrites;
+    mmio[0]=0x002C0406;
     // Verify each ID register mismatch and multi-register capture without short-circuiting.
     mmio[0x20/4]=0xDEAD0000; mmio[0x28/4]=0x5512;
     assert(EpiSmmuEnable(c,cc,gmu)==STATUS_NOT_SUPPORTED); assert(mmioWrites==before);

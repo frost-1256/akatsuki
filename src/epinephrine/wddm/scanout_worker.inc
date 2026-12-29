@@ -78,7 +78,7 @@ static VOID EpiWddmScanout(_Inout_ EPI_WDDM* W)
                     gpuDone = EpiW4aScanout(W, (ULONG)address, width, height, pitch,
                                             dst, m->DispInfo.Width, m->DispInfo.Height, m->DispInfo.Pitch);
                 }
-                if (!gpuDone)
+                if (!gpuDone && !EpiGpuQuarantined())
                 {
                     const PUCHAR src = (apSrc != NULL) ? apSrc : W->VidMem + address;
                     for (ULONG y = 0; y < rows; ++y)
@@ -241,7 +241,7 @@ static VOID EpiWddmWorker(_In_ PVOID Context)
         W->T.WorkerPhase = 1;
         EpiWddmRunQueue(W);
         W->T.WorkerPhase = 2;
-        if (!W->ResetState) { EpiWddmScanout(W); }
+        if (!W->ResetState && !EpiGpuQuarantined()) { EpiWddmScanout(W); }
         KeSetEvent(&W->WorkerIdle,0,FALSE);
         const ULONGLONG now = KeQueryInterruptTime();
         if (W->WatchThread == NULL && now - lastTrace >= 10000000ULL)
@@ -264,6 +264,7 @@ static KSTART_ROUTINE EpiWddmWatch;
 static VOID EpiWddmWatch(_In_ PVOID Context)
 {
     EPI_WDDM* W = static_cast<EPI_WDDM*>(Context);
+    const ULONG priority = EpiWddmWorkerPriority(W);
     // Device Parameters\EpiFrameThumb = 1 (one shot): also store the framebuffer samples as EpiDiag WddmFrameThumb.
     ULONG* thumb = NULL;
     HANDLE hParams = NULL, hDiag = NULL;
@@ -284,7 +285,10 @@ static VOID EpiWddmWatch(_In_ PVOID Context)
         if (W->Exit || W->WatchExit) { break; }
         if (InterlockedCompareExchange(&W->ResetState, 0, 0) == EpiSuspended) { continue; }
         W->T.WatchWrites++;
-        EpiWddmProbeFrame(W, thumb, EPI_FRAME_THUMB_MAX);   // diagnostics: at normal priority
+        // Match the worker while sampling under ScanLock. Keep registry I/O at normal priority.
+        const KPRIORITY old = priority ? KeSetPriorityThread(KeGetCurrentThread(), static_cast<KPRIORITY>(priority)) : 0;
+        EpiWddmProbeFrame(W, thumb, EPI_FRAME_THUMB_MAX);
+        if (priority) { KeSetPriorityThread(KeGetCurrentThread(), old); }
         EpiWddmWriteTrace(W);
         if (g_EpiWddmPersistent && !W->BootStrikesCleared && W->T.WatchWrites >= 15 && W->T.ScanCopies >= 1)
         {

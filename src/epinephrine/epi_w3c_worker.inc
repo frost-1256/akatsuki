@@ -185,6 +185,7 @@ static BOOLEAN EpiW3cRun(EPI_WDDM* W,const EPI_DMA_SUB* S,EPI_W3C_JOB* J,
     KeWaitForSingleObject(&request.Done,Executive,KernelMode,FALSE,NULL);
     const ULONGLONG t1=KeQueryInterruptTimePrecise(&qpc);
     *J=request.Job;
+    if (EpiGpuQuarantined()) { return TRUE; } // suppress CPU replay on a still-attached root
     const BOOLEAN verified=EpiW3cFinish(W,S,J,NT_SUCCESS(J->Status),endpoints);
     const ULONGLONG t2=KeQueryInterruptTimePrecise(&qpc);
     const ULONG us=(ULONG)((t1-t0)/10);

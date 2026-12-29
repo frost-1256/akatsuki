@@ -90,22 +90,16 @@ struct EPI_WDDM {
     EPI_W5_WORKER_TRACE W5;
 };
 
-static UCHAR g_MockIbPage[PAGE_SIZE * 2];
+static ULONG g_Walks, g_Flushes, g_PtLive;
 static BOOLEAN g_MapShouldFail = FALSE;
 static ULONGLONG g_MapFailVa = 0;
-static ULONG g_CacheCleanBytes = 0;
-static ULONG g_CacheCleanCalls = 0;
-static ULONG g_UnmapCalls = 0;
-
-static PUCHAR EpiVaMap(EPI_WDDM*, const EPI_DMA_SUB*, ULONGLONG Va, ULONG, BOOLEAN* Mapped, ULONGLONG* Leaf)
+static BOOLEAN EpiVaResolve(EPI_WDDM*, const EPI_DMA_SUB*, ULONGLONG Va, ULONGLONG* Pa)
 {
-    if (g_MapShouldFail && (g_MapFailVa == 0 || (Va & ~0xFFFULL) == g_MapFailVa)) { return NULL; }
-    *Mapped = TRUE;
-    if (Leaf) { *Leaf = 0x703ULL; }
-    return g_MockIbPage + (Va & (PAGE_SIZE - 1));
+    ++g_Walks; ++g_PtLive;
+    *Pa = Va + PAGE_SIZE;
+    return !(g_MapShouldFail && (g_MapFailVa == 0 || (Va & ~0xFFFULL) == g_MapFailVa));
 }
-static VOID EpiUnmapPage(EPI_WDDM*, ULONG, PUCHAR, BOOLEAN) { ++g_UnmapCalls; }
-static VOID EpiW2Cache(PVOID, SIZE_T Bytes, BOOLEAN) { ++g_CacheCleanCalls; g_CacheCleanBytes += (ULONG)Bytes; }
+static VOID EpiPtCacheFlush(EPI_WDDM*) { ++g_Flushes; g_PtLive=0; }
 
 static VOID (*g_OnWake)(VOID) = NULL;
 static VOID EpiGpuSessionWake(VOID)
@@ -410,12 +404,9 @@ int main(void)
         sub.RootOffset = 0x22334000ULL;
 
         g_MapShouldFail = FALSE;
-        g_CacheCleanBytes = 0;
-        g_CacheCleanCalls = 0;
-        g_UnmapCalls = 0;
-
+        g_Walks=g_Flushes=0;
         CHECK(EpiW5Execute(&W, &sub) == STATUS_SUCCESS, "happy path execute succeeds");
-        CHECK(g_CacheCleanCalls == 2 && g_CacheCleanBytes == 512 && g_UnmapCalls == 2, "2-page IB cache cleaned & unmapped");
+        CHECK(g_Walks==2 && g_Flushes==1 && !g_PtLive, "2-page IB resolved without CPU mapping");
         CHECK(W.W5.Jobs == 1 && W.W5.Good == 1 && W.W5.Failed == 0 && W.W5.Disabled == 0, "worker trace counts");
         CHECK(S.W5.Trace.Jobs == 1 && S.W5.Trace.Good == 1 && S.W5.Trace.Stage == 3 && S.W5.Trace.TotalDwords == 128, "owner trace counts");
         CHECK(g_CapturedPktCount == 2, "2 RB0 packets emitted (IB + boot restore)");
@@ -487,9 +478,16 @@ int main(void)
 
         // Unmapped IB page -> MapFail
         sub.DmaVa = 0x2000ULL; sub.End = 64;
-        g_MapShouldFail = TRUE; g_MapFailVa = 0x2000ULL;
+        g_Flushes=0; g_MapShouldFail = TRUE; g_MapFailVa = 0x2000ULL;
         CHECK(EpiW5Execute(&W, &sub) == STATUS_ACCESS_VIOLATION && W.W5.MapFail == 1 && W.W5.Disabled == 0, "unmapped IB counted as MapFail without disabling");
+        CHECK(g_Flushes==1 && !g_PtLive, "failed IB walk flushed");
+        CHECK(!EpiW5PrepareIb(&W,&sub,0x1FF0,32) && g_Flushes==2 && !g_PtLive, "second leaf failure flushed");
         g_MapShouldFail = FALSE;
+        g_OnWake=[]() {
+            EPI_W5_JOB job={};
+            if (EpiW5Take(&job)) { EpiW5Close(); }
+        };
+        CHECK(EpiW5Execute(&W,&sub)==STATUS_CANCELLED && !g_W5Request && !g_W5Taken, "quarantine wakes taken IB");
         EpiW5Close();
     }
 

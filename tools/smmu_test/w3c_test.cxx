@@ -117,6 +117,7 @@ static ULONG wakes = 0;
 VOID EpiGpuSessionWake() { assert(lockDepth == 0 && phase == BEFORE); ++wakes; phase = WAITING; }
 
 inline NTSTATUS KeWaitForSingleObject(KEVENT* e, int, int, BOOLEAN, LARGE_INTEGER* t);   // the owner, below
+static BOOLEAN EpiGpuQuarantined() { return FALSE; }
 #include "../../src/epinephrine/epi_w3c_worker.inc"
 
 // ---- the GPU owner, run from the worker's wait ----
