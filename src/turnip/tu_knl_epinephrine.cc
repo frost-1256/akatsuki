@@ -58,8 +58,13 @@ typedef LONG NTSTATUS;
  */
 #define EPI_W5_MAX_IB_BYTES   65536u
 
-#define EPI_ESCAPE_MAGIC          0x43534550u /* 'PESC' */
-#define EPI_ESCAPE_CONTEXT_STATUS 1u
+#define EPI_ESCAPE_MAGIC            0x43534550u /* 'PESC' */
+#define EPI_ESCAPE_CONTEXT_STATUS   1u
+#define EPI_ESCAPE_WARM_RESTART     2u
+#define EPI_ESCAPE_PANEL_HBM        3u
+#define EPI_ESCAPE_QUERY_GPU_INFO   4u
+#define EPI_ESCAPE_GPU_INFO_VERSION 1u
+#define EPI_ESCAPE_ADAPTER_NAME_LEN 64u
 
 /* EPI_ESCAPE in epi_wddm.hxx */
 struct epi_escape {
@@ -68,6 +73,32 @@ struct epi_escape {
    uint32_t dropped;     /* IB1s that did not run although their fence signals */
    uint32_t last_status; /* NTSTATUS of the last one */
 };
+
+/* EPI_ESCAPE_GPU_INFO in epi_wddm.hxx (fixed 128-byte ABI v1) */
+struct epi_escape_gpu_info {
+   uint32_t magic;
+   uint32_t op;
+   uint32_t struct_version;
+   uint32_t struct_bytes;
+   uint32_t chip_id;
+   uint32_t gpu_id;
+   uint32_t gmem_size_bytes;
+   uint32_t ccu_count;
+   uint64_t gmem_base;
+   uint32_t va_bits;
+   uint32_t max_freq_hz;
+   uint32_t features;
+   uint32_t soc_id;
+   uint32_t panel_id;
+   uint32_t reserved;
+   char     adapter_name[EPI_ESCAPE_ADAPTER_NAME_LEN];
+};
+static_assert(sizeof(struct epi_escape_gpu_info) == 128, "EPI_ESCAPE_GPU_INFO must be 128 bytes");
+static_assert(offsetof(struct epi_escape_gpu_info, chip_id) == 0x10 &&
+              offsetof(struct epi_escape_gpu_info, gmem_base) == 0x20 &&
+              offsetof(struct epi_escape_gpu_info, va_bits) == 0x28 &&
+              offsetof(struct epi_escape_gpu_info, adapter_name) == 0x40,
+              "EPI_ESCAPE_GPU_INFO field offsets must match epi_wddm.hxx");
 
 struct epi_adapter_private_info {
    uint32_t magic;
@@ -93,6 +124,13 @@ struct epi_physical_device {
    LUID adapter_luid;
    uint32_t vidmem_bytes;
    uint32_t wddm_version;
+   uint32_t ccu_count;
+   uint32_t va_bits;
+   uint32_t max_freq_hz;
+   uint32_t features;
+   uint32_t soc_id;
+   uint32_t panel_id;
+   bool has_kmd_gpu_info;
 };
 
 struct epi_device {
@@ -113,8 +151,17 @@ struct epi_submit_entry {
    uint32_t size;
 };
 
+struct epi_bind_entry {
+   uint64_t dst_va;
+   D3DKMT_HANDLE hAllocation; /* 0 = unmap / map-zero */
+   uint64_t bo_offset;
+   uint64_t size;
+   bool mapped_zero;
+};
+
 struct epi_queue_submit {
    struct util_dynarray entries;
+   struct util_dynarray binds;
    uint32_t max_ib_bytes; /* including the chained IB1s, which are not in entries */
 };
 
@@ -211,6 +258,35 @@ epi_wait_paging_fence(struct epi_device *edev, uint64_t val)
    w.ObjectHandleArray = &edev->hPagingFence;
    w.FenceValueArray = &val;
    return D3DKMTWaitForSynchronizationObjectFromCpu(&w);
+}
+
+/* Caller must hold edev->submit_mutex.
+ * D3DKMTUpdateGpuVirtualAddress waits until hRenderFence >= FenceValue, applies
+ * the page table updates + TLB flush on VidMm's paging engine, and signals
+ * hRenderFence = FenceValue + 1 upon completion.
+ */
+static NTSTATUS
+epi_update_gpu_va(struct epi_device *edev,
+                  D3DDDI_UPDATEGPUVIRTUALADDRESS_OPERATION *ops,
+                  uint32_t op_count,
+                  uint64_t *out_fence)
+{
+   const uint64_t wait_fence = edev->render_fence_val;
+   D3DKMT_UPDATEGPUVIRTUALADDRESS u = {};
+   u.hDevice = edev->hDevice;
+   u.hContext = edev->hContext;
+   u.hFenceObject = edev->hRenderFence;
+   u.NumOperations = op_count;
+   u.Operations = ops;
+   u.FenceValue = wait_fence;
+   u.Flags.DoNotWait = 0;
+
+   NTSTATUS st = D3DKMTUpdateGpuVirtualAddress(&u);
+   if (NT_SUCCESS(st)) {
+      edev->render_fence_val = wait_fence + 1;
+      *out_fence = edev->render_fence_val;
+   }
+   return st;
 }
 
 /* ---- vk_sync implementation backed by WDDM monitored fences ---- */
@@ -571,7 +647,6 @@ epi_bo_init(struct tu_device *dev, struct vk_object_base *base,
             const char *name)
 {
    (void)align;
-   (void)client_iova;
    (void)mem_property;
    (void)lazy_vma;
 
@@ -638,13 +713,19 @@ epi_bo_init(struct tu_device *dev, struct vk_object_base *base,
    D3DDDI_MAPGPUVIRTUALADDRESS m = {};
    m.hPagingQueue = edev->hPagingQueue;
    m.hAllocation = hAlloc;
+   m.BaseAddress = client_iova;
+   if (client_iova == 0 && (flags & TU_BO_ALLOC_REPLAYABLE)) {
+      m.MinimumAddress = 0x100000000ull;
+      m.MaximumAddress = (1ull << 36) - 65536ull;
+   }
    m.SizeInPages = alloc_size / 4096ull;
    m.Protection.Write = (flags & TU_BO_ALLOC_GPU_READ_ONLY) ? 0u : 1u;
    st = D3DKMTMapGpuVirtualAddress(&m);
    if (st == STATUS_PENDING)
       st = epi_wait_paging_fence(edev, m.PagingFenceValue);
    if (!NT_SUCCESS(st) || m.VirtualAddress == 0) {
-      mesa_loge("epinephrine: MapGpuVirtualAddress(%s) failed 0x%08x", name ? name : "", (unsigned)st);
+      mesa_loge("epinephrine: MapGpuVirtualAddress(%s, base=0x%llx) failed 0x%08x",
+                name ? name : "", (unsigned long long)client_iova, (unsigned)st);
       D3DKMT_EVICT ev = {};
       ev.hDevice = edev->hDevice;
       ev.NumAllocations = 1;
@@ -656,7 +737,8 @@ epi_bo_init(struct tu_device *dev, struct vk_object_base *base,
       da.AllocationCount = 1;
       D3DKMTDestroyAllocation2(&da);
       vk_free(&dev->vk.alloc, bo);
-      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return vk_error(dev, client_iova ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS
+                                       : VK_ERROR_OUT_OF_DEVICE_MEMORY);
    }
 
    bo->gem_handle = hAlloc;
@@ -791,8 +873,10 @@ epi_submit_create(struct tu_device *device)
 {
    struct epi_queue_submit *sub = static_cast<struct epi_queue_submit *>(
       vk_zalloc(&device->vk.alloc, sizeof(*sub), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE));
-   if (sub)
+   if (sub) {
       util_dynarray_init(&sub->entries, NULL);
+      util_dynarray_init(&sub->binds, NULL);
+   }
    return sub;
 }
 
@@ -803,6 +887,7 @@ epi_submit_finish(struct tu_device *device, void *_submit)
    if (!sub)
       return;
    util_dynarray_fini(&sub->entries);
+   util_dynarray_fini(&sub->binds);
    vk_free(&device->vk.alloc, sub);
 }
 
@@ -856,8 +941,18 @@ epi_submit_add_bind(struct tu_device *device, void *_submit,
                     struct tu_sparse_vma *vma, uint64_t vma_offset,
                     struct tu_bo *bo, uint64_t bo_offset, uint64_t size)
 {
-   (void)device; (void)_submit; (void)vma; (void)vma_offset;
-   (void)bo; (void)bo_offset; (void)size;
+   (void)device;
+   struct epi_queue_submit *sub = static_cast<struct epi_queue_submit *>(_submit);
+   if (!sub || !vma || !vma->epi.iova || size == 0)
+      return;
+
+   struct epi_bind_entry b = {};
+   b.dst_va = vma->epi.iova + vma_offset;
+   b.hAllocation = bo ? bo->gem_handle : 0;
+   b.bo_offset = bo ? bo_offset : 0;
+   b.size = align64(size, 4096ull);
+   b.mapped_zero = vma->epi.mapped_zero;
+   util_dynarray_append(&sub->binds, b);
 }
 
 static VkResult
@@ -885,38 +980,100 @@ epi_queue_submit(struct tu_queue *queue, void *_submit,
    mtx_lock(&edev->submit_mutex);
    epi_memory_barrier();
 
+   const unsigned bind_count = util_dynarray_num_elements(&sub->binds, struct epi_bind_entry);
    const unsigned count = util_dynarray_num_elements(&sub->entries, struct epi_submit_entry);
-   struct epi_submit_entry *entries =
-      static_cast<struct epi_submit_entry *>(sub->entries.data);
+   uint64_t fence_val = 0;
 
-   for (unsigned i = 0; i < count; ++i) {
-      D3DKMT_SUBMITCOMMAND sc = {};
-      sc.Commands = entries[i].gpuva;
-      sc.CommandLength = entries[i].size;
-      sc.BroadcastContextCount = 1;
-      sc.BroadcastContext[0] = edev->hContext;
-      NTSTATUS st = D3DKMTSubmitCommand(&sc);
+   if (bind_count > 0) {
+      D3DDDI_UPDATEGPUVIRTUALADDRESS_OPERATION stack_ops[32];
+      D3DDDI_UPDATEGPUVIRTUALADDRESS_OPERATION *ops = stack_ops;
+      if (bind_count > ARRAY_SIZE(stack_ops)) {
+         ops = static_cast<D3DDDI_UPDATEGPUVIRTUALADDRESS_OPERATION *>(
+            vk_zalloc(&dev->vk.alloc, sizeof(*ops) * bind_count, 8,
+                      VK_SYSTEM_ALLOCATION_SCOPE_COMMAND));
+         if (!ops) {
+            mtx_unlock(&edev->submit_mutex);
+            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+      } else {
+         memset(stack_ops, 0, sizeof(stack_ops[0]) * bind_count);
+      }
+
+      const struct epi_bind_entry *binds =
+         static_cast<const struct epi_bind_entry *>(sub->binds.data);
+      for (unsigned i = 0; i < bind_count; ++i) {
+         const struct epi_bind_entry *b = &binds[i];
+         if (b->hAllocation != 0) {
+            ops[i].OperationType = D3DDDI_UPDATEGPUVIRTUALADDRESS_MAP;
+            ops[i].Map.BaseAddress = b->dst_va;
+            ops[i].Map.SizeInBytes = b->size;
+            ops[i].Map.hAllocation = b->hAllocation;
+            ops[i].Map.AllocationOffsetInBytes = b->bo_offset;
+            ops[i].Map.AllocationSizeInBytes = b->size;
+         } else {
+            ops[i].OperationType = D3DDDI_UPDATEGPUVIRTUALADDRESS_UNMAP;
+            ops[i].Unmap.BaseAddress = b->dst_va;
+            ops[i].Unmap.SizeInBytes = b->size;
+            if (b->mapped_zero)
+               ops[i].Unmap.Protection.Zero = 1;
+            else
+               ops[i].Unmap.Protection.NoAccess = 1;
+         }
+      }
+
+      NTSTATUS st = epi_update_gpu_va(edev, ops, bind_count, &fence_val);
+      if (ops != stack_ops)
+         vk_free(&dev->vk.alloc, ops);
       if (!NT_SUCCESS(st)) {
          mtx_unlock(&edev->submit_mutex);
-         return vk_device_set_lost(&dev->vk, "D3DKMTSubmitCommand(va=0x%llx, bytes=%u) failed 0x%08x",
-                                   (unsigned long long)entries[i].gpuva, entries[i].size, (unsigned)st);
+         return vk_device_set_lost(&dev->vk, "D3DKMTUpdateGpuVirtualAddress(ops=%u) failed 0x%08x",
+                                   bind_count, (unsigned)st);
+      }
+
+      /* Wait for VidMm page table updates + SMMU TLB flush to complete before
+       * running dependent IB1s or signaling vk_sync objects.
+       */
+      VkResult wr = epi_wait_fence_val(edev, fence_val, UINT64_MAX);
+      if (wr != VK_SUCCESS) {
+         mtx_unlock(&edev->submit_mutex);
+         return vk_device_set_lost(&dev->vk, "wait for sparse VA update fence %llu failed (%d)",
+                                   (unsigned long long)fence_val, (int)wr);
       }
    }
 
-   uint64_t fence_val = ++edev->render_fence_val;
-   D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 sig = {};
-   sig.ObjectCount = 1;
-   sig.ObjectHandleArray = &edev->hRenderFence;
-   sig.BroadcastContextCount = 1;
-   sig.BroadcastContextArray = &edev->hContext;
-   sig.MonitoredFenceValueArray = &fence_val;
-   NTSTATUS st = D3DKMTSignalSynchronizationObjectFromGpu2(&sig);
-   mtx_unlock(&edev->submit_mutex);
+   if (count > 0 || bind_count == 0) {
+      struct epi_submit_entry *entries =
+         static_cast<struct epi_submit_entry *>(sub->entries.data);
 
-   if (!NT_SUCCESS(st)) {
-      return vk_device_set_lost(&dev->vk, "D3DKMTSignalSynchronizationObjectFromGpu2 failed 0x%08x",
-                                (unsigned)st);
+      for (unsigned i = 0; i < count; ++i) {
+         D3DKMT_SUBMITCOMMAND sc = {};
+         sc.Commands = entries[i].gpuva;
+         sc.CommandLength = entries[i].size;
+         sc.BroadcastContextCount = 1;
+         sc.BroadcastContext[0] = edev->hContext;
+         NTSTATUS st = D3DKMTSubmitCommand(&sc);
+         if (!NT_SUCCESS(st)) {
+            mtx_unlock(&edev->submit_mutex);
+            return vk_device_set_lost(&dev->vk, "D3DKMTSubmitCommand(va=0x%llx, bytes=%u) failed 0x%08x",
+                                      (unsigned long long)entries[i].gpuva, entries[i].size, (unsigned)st);
+         }
+      }
+
+      fence_val = ++edev->render_fence_val;
+      D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 sig = {};
+      sig.ObjectCount = 1;
+      sig.ObjectHandleArray = &edev->hRenderFence;
+      sig.BroadcastContextCount = 1;
+      sig.BroadcastContextArray = &edev->hContext;
+      sig.MonitoredFenceValueArray = &fence_val;
+      NTSTATUS st = D3DKMTSignalSynchronizationObjectFromGpu2(&sig);
+      if (!NT_SUCCESS(st)) {
+         mtx_unlock(&edev->submit_mutex);
+         return vk_device_set_lost(&dev->vk, "D3DKMTSignalSynchronizationObjectFromGpu2 failed 0x%08x",
+                                   (unsigned)st);
+      }
    }
+   mtx_unlock(&edev->submit_mutex);
 
    p_atomic_set(&queue->fence, (int)(uint32_t)fence_val);
 
@@ -946,15 +1103,93 @@ epi_sparse_vma_init(struct tu_device *dev, struct vk_object_base *base,
                     enum tu_sparse_vma_flags flags, uint64_t size,
                     uint64_t align, uint64_t client_iova)
 {
-   (void)base; (void)out_vma; (void)out_iova; (void)flags;
-   (void)size; (void)align; (void)client_iova;
-   return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+   (void)base;
+   (void)align;
+
+   struct epi_device *edev = static_cast<struct epi_device *>(dev->epi_dev);
+   if (!edev)
+      return vk_error(dev, VK_ERROR_DEVICE_LOST);
+
+   uint64_t alloc_size = align64(size ? size : 65536ull, 65536ull);
+   if (alloc_size == 0 || alloc_size > ((1ull << 36) - 0x100000000ull))
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+   D3DDDI_RESERVEGPUVIRTUALADDRESS r = {};
+   r.hAdapter = edev->hAdapter;
+   r.BaseAddress = (flags & TU_SPARSE_VMA_REPLAYABLE) ? client_iova : 0;
+   if (r.BaseAddress == 0) {
+      r.MinimumAddress = 0x100000000ull;
+      r.MaximumAddress = (1ull << 36) - 65536ull;
+   }
+   r.Size = alloc_size;
+   r.Reserved0 = 0;
+
+   NTSTATUS st = D3DKMTReserveGpuVirtualAddress(&r);
+   if (!NT_SUCCESS(st) || r.VirtualAddress == 0) {
+      mesa_loge("epinephrine: D3DKMTReserveGpuVirtualAddress(size=0x%llx, base=0x%llx) failed 0x%08x",
+                (unsigned long long)alloc_size, (unsigned long long)r.BaseAddress, (unsigned)st);
+      return vk_error(dev, r.BaseAddress ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS
+                                         : VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
+
+   const bool mapped_zero = (flags & TU_SPARSE_VMA_MAP_ZERO) != 0;
+   if (mapped_zero) {
+      D3DDDI_UPDATEGPUVIRTUALADDRESS_OPERATION op = {};
+      op.OperationType = D3DDDI_UPDATEGPUVIRTUALADDRESS_UNMAP;
+      op.Unmap.BaseAddress = r.VirtualAddress;
+      op.Unmap.SizeInBytes = alloc_size;
+      op.Unmap.Protection.Zero = 1;
+
+      mtx_lock(&edev->submit_mutex);
+      uint64_t fence_val = 0;
+      st = epi_update_gpu_va(edev, &op, 1, &fence_val);
+      VkResult wr = NT_SUCCESS(st) ? epi_wait_fence_val(edev, fence_val, UINT64_MAX) : VK_ERROR_DEVICE_LOST;
+      mtx_unlock(&edev->submit_mutex);
+
+      if (!NT_SUCCESS(st) || wr != VK_SUCCESS) {
+         mesa_loge("epinephrine: D3DKMTUpdateGpuVirtualAddress(MAP_ZERO va=0x%llx size=0x%llx) failed 0x%08x",
+                   (unsigned long long)r.VirtualAddress, (unsigned long long)alloc_size, (unsigned)st);
+         D3DKMT_FREEGPUVIRTUALADDRESS f = {};
+         f.hAdapter = edev->hAdapter;
+         f.BaseAddress = r.VirtualAddress;
+         f.Size = alloc_size;
+         D3DKMTFreeGpuVirtualAddress(&f);
+         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      }
+   }
+
+   out_vma->epi.iova = r.VirtualAddress;
+   out_vma->epi.size = alloc_size;
+   out_vma->epi.mapped_zero = mapped_zero;
+   *out_iova = r.VirtualAddress;
+   return VK_SUCCESS;
 }
 
 static void
 epi_sparse_vma_finish(struct tu_device *device, struct tu_sparse_vma *vma)
 {
-   (void)device; (void)vma;
+   if (!device || !vma || !vma->epi.iova || !vma->epi.size)
+      return;
+
+   struct epi_device *edev = static_cast<struct epi_device *>(device->epi_dev);
+   if (edev) {
+      mtx_lock(&edev->submit_mutex);
+      uint64_t fv = edev->render_fence_val;
+      mtx_unlock(&edev->submit_mutex);
+
+      if (fv > 0)
+         (void)epi_wait_fence_val(edev, fv, UINT64_MAX);
+
+      D3DKMT_FREEGPUVIRTUALADDRESS f = {};
+      f.hAdapter = edev->hAdapter;
+      f.BaseAddress = vma->epi.iova;
+      f.Size = vma->epi.size;
+      D3DKMTFreeGpuVirtualAddress(&f);
+   }
+
+   vma->epi.iova = 0;
+   vma->epi.size = 0;
+   vma->epi.mapped_zero = false;
 }
 
 static const struct tu_knl epi_knl_funcs = {
@@ -1056,16 +1291,84 @@ tu_knl_epinephrine_load(struct tu_instance *instance)
 
    device->instance = instance;
    device->epi_pdev = epdev;
+   static_assert(sizeof(LUID) == VK_LUID_SIZE, "LUID size must match VK_LUID_SIZE");
+   memcpy(device->luid, &found_luid, VK_LUID_SIZE);
+   device->luid_valid = true;
    device->local_fd = -1;
    device->master_fd = -1;
    device->kgsl_dma_fd = -1;
 
-   /* Nothing Phone (1) SM7325 / Adreno 642L (adreno-635.0) */
-   device->dev_id.gpu_id = 635;
-   device->dev_id.chip_id = 0x06030500u;
-   fd_dev_check_gmem_size(&device->dev_id, 512 * 1024);
-   device->gmem_size = debug_get_num_option("TU_GMEM", 512 * 1024);
-   device->gmem_base = 0x01000000ull;
+   /* Query dynamic GPU/SoC capabilities via EPI_ESCAPE_QUERY_GPU_INFO (v20.0.2.198+).
+    * Seamless fallback to hardcoded SM7325 / Adreno 642L defaults on older KMDs (e.g. v197).
+    */
+   struct epi_escape_gpu_info gpu_info = {};
+   bool have_gpu_info = false;
+   {
+      D3DKMT_OPENADAPTERFROMLUID oa = {};
+      oa.AdapterLuid = found_luid;
+      if (NT_SUCCESS(D3DKMTOpenAdapterFromLuid(&oa)) && oa.hAdapter) {
+         gpu_info.magic = EPI_ESCAPE_MAGIC;
+         gpu_info.op = EPI_ESCAPE_QUERY_GPU_INFO;
+         gpu_info.struct_version = EPI_ESCAPE_GPU_INFO_VERSION;
+         gpu_info.struct_bytes = sizeof(gpu_info);
+
+         D3DKMT_ESCAPE esc = {};
+         esc.hAdapter = oa.hAdapter;
+         esc.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
+         esc.pPrivateDriverData = &gpu_info;
+         esc.PrivateDriverDataSize = sizeof(gpu_info);
+
+         NTSTATUS esc_st = D3DKMTEscape(&esc);
+         if (NT_SUCCESS(esc_st) &&
+             gpu_info.magic == EPI_ESCAPE_MAGIC &&
+             gpu_info.op == EPI_ESCAPE_QUERY_GPU_INFO &&
+             gpu_info.chip_id != 0) {
+            have_gpu_info = true;
+         }
+
+         D3DKMT_CLOSEADAPTER ca = { oa.hAdapter };
+         D3DKMTCloseAdapter(&ca);
+      }
+   }
+
+   uint32_t chip_id = 0x06030500u;
+   uint32_t gpu_id = 635u;
+   uint32_t gmem_size = 512u * 1024u;
+   uint64_t gmem_base = 0x01000000ull;
+   uint32_t ccu_count = 2u;
+   uint32_t va_bits = 36u;
+
+   if (have_gpu_info) {
+      chip_id = gpu_info.chip_id;
+      if (gpu_info.gpu_id != 0)
+         gpu_id = gpu_info.gpu_id;
+      if (gpu_info.gmem_size_bytes != 0)
+         gmem_size = gpu_info.gmem_size_bytes;
+      if (gpu_info.gmem_base != 0)
+         gmem_base = gpu_info.gmem_base;
+      if (gpu_info.ccu_count != 0)
+         ccu_count = gpu_info.ccu_count;
+      if (gpu_info.va_bits >= 36u && gpu_info.va_bits <= 48u)
+         va_bits = gpu_info.va_bits;
+
+      epdev->max_freq_hz = gpu_info.max_freq_hz;
+      epdev->features = gpu_info.features;
+      epdev->soc_id = gpu_info.soc_id;
+      epdev->panel_id = gpu_info.panel_id;
+      epdev->has_kmd_gpu_info = true;
+
+      mesa_logi("epinephrine: KMD GPU info chip_id=0x%08x gpu_id=%u gmem=%uKB",
+                chip_id, gpu_id, gmem_size / 1024u);
+   }
+
+   epdev->ccu_count = ccu_count;
+   epdev->va_bits = va_bits;
+
+   device->dev_id.gpu_id = gpu_id;
+   device->dev_id.chip_id = chip_id;
+   fd_dev_check_gmem_size(&device->dev_id, gmem_size);
+   device->gmem_size = debug_get_num_option("TU_GMEM", gmem_size);
+   device->gmem_base = gmem_base;
    device->uche_trap_base = 0x1fffffffff000ull;
 
    device->has_gpu_timestamp = true;
@@ -1084,21 +1387,27 @@ tu_knl_epinephrine_load(struct tu_instance *instance)
    device->heap.size = found_heap ? found_heap : tu_get_system_heap_size(device);
    device->heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
 
-   device->has_set_iova = false;
+   device->has_set_iova = true;
    device->has_iova_align = false;
    device->has_cached_coherent_memory = false;
    device->has_cached_non_coherent_memory = false;
-   device->has_sparse = false;
+   device->has_sparse = true;
    device->has_sparse_prr = false;
    device->has_lazy_bos = false;
    device->va_start = 0x100000000ull;
-   device->va_size = 0;
+   device->va_size = (1ull << va_bits) - device->va_start;
    device->has_preemption = false;
    device->is_perf_cntr_selectable = false;
 
-   device->ubwc_config.highest_bank_bit = 14;
-   device->ubwc_config.bank_swizzle_levels = 0x6;
-   device->ubwc_config.macrotile_mode = FDL_MACROTILE_8_CHANNEL;
+   if (chip_id == 0x06030500u) {
+      device->ubwc_config.highest_bank_bit = 14;
+      device->ubwc_config.bank_swizzle_levels = 0x6;
+      device->ubwc_config.macrotile_mode = FDL_MACROTILE_8_CHANNEL;
+   } else {
+      device->ubwc_config.highest_bank_bit = 0;
+      device->ubwc_config.bank_swizzle_levels = ~0u;
+      device->ubwc_config.macrotile_mode = FDL_MACROTILE_INVALID;
+   }
 
    instance->knl = &epi_knl_funcs;
 

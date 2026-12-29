@@ -282,6 +282,10 @@ static bool CreateImage(EpiVkDevice* d, EpiVkResource* r)
         ici.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
         if (ici.imageType == VK_IMAGE_TYPE_3D && (r->bindFlags & (D3D10_DDI_BIND_RENDER_TARGET | D3D11_DDI_BIND_UNORDERED_ACCESS)))
             ici.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+        if (d->hasMsrtss && ici.imageType == VK_IMAGE_TYPE_2D && r->samples == 1u && (r->bindFlags & D3D10_DDI_BIND_RENDER_TARGET)) {
+            ici.flags |= VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT;
+            r->msrtssCapable = true;
+        }
     }
     ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;

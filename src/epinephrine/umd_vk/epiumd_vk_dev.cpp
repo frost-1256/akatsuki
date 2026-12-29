@@ -37,6 +37,8 @@ void APIENTRY EpiVkStubVoid() {}
 HRESULT APIENTRY EpiVkStubOk() { return S_OK; }
 HRESULT APIENTRY EpiVkStubNotImpl() { return E_NOTIMPL; }
 
+VkSampleCountFlags SampleCounts(EpiVkDevice* d, DXGI_FORMAT fmt);
+
 #include "epiumd_vk_cmd.inc"
 #include "epiumd_vk_mem.inc"
 #include "epiumd_vk_query.inc"
@@ -87,6 +89,9 @@ struct EpiVkFeatureChain {
     VkPhysicalDeviceTransformFeedbackFeaturesEXT xfb = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT };
     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT divisor = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT };
     VkPhysicalDeviceCustomBorderColorFeaturesEXT border = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT };
+    VkPhysicalDeviceMultisampledRenderToSingleSampledFeaturesEXT msrtss = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_FEATURES_EXT
+    };
     std::vector<const char*> extensions;
 
     // Links the structures of the extensions that exist.
@@ -107,6 +112,7 @@ struct EpiVkFeatureChain {
         ext(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME, xfb);
         ext(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME, divisor);
         ext(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, border);
+        ext(VK_EXT_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_EXTENSION_NAME, msrtss);
         if (HasExtension(avail, VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME)) extensions.push_back(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
     }
 };
@@ -140,6 +146,7 @@ bool SelectFeatures(EpiVkDevice* d, const std::vector<VkExtensionProperties>& av
     NEED(f2, features.shaderStorageImageReadWithoutFormat);
     NEED(f2, features.shaderStorageImageWriteWithoutFormat);
     NEED(f2, features.fragmentStoresAndAtomics);
+    NEED(f2, features.vertexPipelineStoresAndAtomics);
     NEED(f2, features.independentBlend);
     WANT(f13, robustImageAccess);
     WANT(f12, shaderOutputViewportIndex);
@@ -159,7 +166,6 @@ bool SelectFeatures(EpiVkDevice* d, const std::vector<VkExtensionProperties>& av
     WANT(f2, features.fillModeNonSolid);
     WANT(f2, features.imageCubeArray);
     WANT(f2, features.logicOp);
-    WANT(f2, features.vertexPipelineStoresAndAtomics);
     WANT(f2, features.shaderClipDistance);
     WANT(f2, features.shaderCullDistance);
     WANT(f2, features.shaderImageGatherExtended);
@@ -172,6 +178,7 @@ bool SelectFeatures(EpiVkDevice* d, const std::vector<VkExtensionProperties>& av
     WANT(divisor, vertexAttributeInstanceRateZeroDivisor);
     WANT(border, customBorderColors);
     WANT(border, customBorderColorWithoutFormat);
+    WANT(msrtss, multisampledRenderToSingleSampled);
 #undef NEED
 #undef WANT
     if (missing) {
@@ -182,6 +189,7 @@ bool SelectFeatures(EpiVkDevice* d, const std::vector<VkExtensionProperties>& av
     d->hasXfb = on.xfb.transformFeedback != VK_FALSE;
     d->hasDivisor = on.divisor.vertexAttributeInstanceRateDivisor && on.divisor.vertexAttributeInstanceRateZeroDivisor;
     d->hasCustomBorder = on.border.customBorderColors && on.border.customBorderColorWithoutFormat;
+    d->hasMsrtss = on.msrtss.multisampledRenderToSingleSampled != VK_FALSE;
     return true;
 }
 
@@ -368,8 +376,8 @@ bool InitVulkanDevice(EpiVkDevice* d, bool probeOnly, bool runSelfTest)
 {
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE] = {};
     if (!CreateVulkanDevice(d, name) || !CreateDeviceObjects(d, probeOnly) || (runSelfTest && !TestGpu(d))) return false;
-    EpiVkLogVerbose("Vulkan ready: %s xfb=%d divisor=%d border=%d viewports=%d heap=%llu MB slots=%u", name, (int)d->hasXfb, (int)d->hasDivisor,
-             (int)d->hasCustomBorder, (int)d->feats.multiViewport, (unsigned long long)(d->memProps.memoryHeaps[0].size >> 20), d->slotCount);
+    EpiVkLogVerbose("Vulkan ready: %s xfb=%d divisor=%d border=%d msrtss=%d viewports=%d heap=%llu MB slots=%u", name, (int)d->hasXfb, (int)d->hasDivisor,
+             (int)d->hasCustomBorder, (int)d->hasMsrtss, (int)d->feats.multiViewport, (unsigned long long)(d->memProps.memoryHeaps[0].size >> 20), d->slotCount);
     return true;
 }
 
@@ -453,13 +461,12 @@ void APIENTRY VkCheckFormatSupport(D3D10DDI_HDEVICE hDev, DXGI_FORMAT fmt, UINT*
     const VkFormatProperties p = FormatProps(d, f.vkFmt);
     const VkFormatFeatureFlags img = p.optimalTilingFeatures, buf = p.bufferFeatures;
     const bool depth = (f.aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
-    const bool uint = EpiVkNumericKind(f.vkFmt) == EpiVkNumeric::Uint;
     UINT s = 0;
     if (img & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) s |= D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE | D3D11_1DDI_FORMAT_SUPPORT_SHADER_GATHER;
     if (!depth && (img & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
         s |= D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET;
         if (img & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) s |= D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
-        if (uint && d->feats.logicOp) s |= D3D11_1DDI_FORMAT_SUPPORT_OUTPUT_MERGER_LOGIC_OP;
+        if (!f.isSrgb && EpiVkSupportsLogicOp(f.vkFmt) && d->feats.logicOp) s |= D3D11_1DDI_FORMAT_SUPPORT_OUTPUT_MERGER_LOGIC_OP;
     }
     const VkFormatFeatureFlags target = depth ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
     if (img & target) {

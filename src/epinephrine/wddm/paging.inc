@@ -175,7 +175,7 @@ static ULONGLONG EpiPtePa(_Inout_ EPI_WDDM* W, UINT Segment, ULONGLONG Address)
 // Section 9.21.95: DXGK_PTE -> stage 1 descriptor. Level 0 is the leaf (page descriptor), the others hold tables.
 static ULONGLONG EpiPteToDesc(_Inout_ EPI_WDDM* W, const DXGK_PTE& e, ULONG Level)
 {
-    if (!e.Valid) { EPI_COUNT(W, PtInvalid); return 0; }
+    if (!e.Valid && !(Level == 0 && e.Zero)) { EPI_COUNT(W, PtInvalid); return 0; }
     if (Level != 0)
     {   // Page tables are in system memory (PageTableSegmentId 0).
         const ULONGLONG pa = EpiPtePa(W, (UINT)e.Segment, e.PageTableAddress << PAGE_SHIFT);

@@ -18,6 +18,7 @@
 #include "epi_gmu.hxx"
 #include "epi_present.hxx"
 #include "epi_w3.hxx"
+#include "epi_soc_profile.hxx"
 extern "C" {
 #include <ntstrsafe.h>
 }
@@ -239,7 +240,7 @@ static ULONG EpiCmdDbDump(HANDLE hParams, HANDLE hDiag)
 static VOID EpiSmmuDump(HANDLE hParams, HANDLE hDiag, PWCHAR Text)
 {
     PHYSICAL_ADDRESS pa;
-    pa.QuadPart = EPI_ASMMU_BASE;
+    pa.QuadPart = EpiDefaultSocProfile()->GpuSmmuBase;
     PVOID map = MmMapIoSpaceEx(pa, EPI_ASMMU_MAP_LEN, PAGE_READONLY | PAGE_NOCACHE);
     if (map == NULL) { EpiCat(Text, L"smmu_map", 0); return; }
     volatile ULONG* g = static_cast<volatile ULONG*>(map);
@@ -286,8 +287,10 @@ static BOOLEAN EpiSmmuWriteTest(HANDLE hParams, HANDLE hDiag, volatile ULONG* Cc
         { 0x00800, 0, 0x84000005, 0, 0 }// SMR0: valid, mask 0x400, SID 5; publish last
     };
     ULONG status = 0, written = 0;
+    const EPI_SOC_PROFILE* soc = EpiDefaultSocProfile();
+    const SIZE_T smmuLen = soc->GpuSmmuSize;
     PHYSICAL_ADDRESS pa;
-    pa.QuadPart = EPI_ASMMU_BASE;
+    pa.QuadPart = soc->GpuSmmuBase;
     EpiGpuStep(hParams, 0x35E);
     // Never reset an already running processor or power down an active GX.
     if (READ_REGISTER_ULONG(static_cast<volatile ULONG*>(GmuA)) != 1 ||
@@ -295,7 +298,7 @@ static BOOLEAN EpiSmmuWriteTest(HANDLE hParams, HANDLE hDiag, volatile ULONG* Cc
         (READ_REGISTER_ULONG(Cc + 0x100C / 4) & 0x80000001UL) != 1 ||
         (READ_REGISTER_ULONG(Cc + 0x5000 / 4) & EPI_CBCR_CLK_OFF) != 0)
     { status = 2; }
-    PVOID map = status == 0 ? MmMapIoSpaceEx(pa, EPI_SMMU_WRITE_LEN, PAGE_READWRITE | PAGE_NOCACHE) : NULL;
+    PVOID map = status == 0 ? MmMapIoSpaceEx(pa, smmuLen, PAGE_READWRITE | PAGE_NOCACHE) : NULL;
     if (status == 0 && map == NULL) { status = 1; }
     if (map != NULL)
     {
@@ -332,7 +335,7 @@ static BOOLEAN EpiSmmuWriteTest(HANDLE hParams, HANDLE hDiag, volatile ULONG* Cc
                 if (r[i].Restored != r[i].Original) { status = 6; }
             }
         }
-        MmUnmapIoSpace(map, EPI_SMMU_WRITE_LEN);
+        MmUnmapIoSpace(map, smmuLen);
     }
     EpiSetValue(hDiag, L"GpuSmmuW", REG_BINARY, r, sizeof(r));
     EpiSetDword(hDiag, L"GpuSmmuWStatus", status);
@@ -386,7 +389,8 @@ static ULONG EpiRsccWriteTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc,
     }
     if (status == 0)
     {
-        PHYSICAL_ADDRESS pa; pa.QuadPart = EPI_RSCC_BASE;
+        const EPI_SOC_PROFILE* soc = EpiDefaultSocProfile();
+        PHYSICAL_ADDRESS pa; pa.QuadPart = soc->GpuBase + soc->RsccOffset;
         map = MmMapIoSpaceEx(pa, EPI_RSCC_MAP_LEN, PAGE_READWRITE | PAGE_NOCACHE);
         if (map == NULL) { status = 1; }
     }
@@ -460,7 +464,7 @@ static ULONG EpiSmmuAfterCollapse(HANDLE hParams, HANDLE hDiag, volatile ULONG* 
     if (status == 0)
     {
         PHYSICAL_ADDRESS pa;
-        pa.QuadPart = EPI_ASMMU_BASE;
+        pa.QuadPart = EpiDefaultSocProfile()->GpuSmmuBase;
         map = MmMapIoSpaceEx(pa, EPI_ASMMU_MAP_LEN, PAGE_READONLY | PAGE_NOCACHE);
         if (map == NULL) { status = 3; }
         else
@@ -496,8 +500,7 @@ restore:
 // on the a650 family (dword 0x1C400). Everything else (icache at 0x4000, dummy at 0x60000000) lives in memory
 // behind the adreno SMMU and is only counted here. The CM3 stays in reset: no boot register is written.
 // The file is read before the CX window; the TCM writes run inside it and are read back.
-#define EPI_GMU_FW_PATH         L"\\DosDevices\\C:\\Epinephrine\\fw\\a660_gmu.bin"
-#define EPI_SQE_FW_PATH         L"\\DosDevices\\C:\\Epinephrine\\fw\\a660_sqe.fw"
+#define EPI_FW_DIR_PREFIX       L"\\DosDevices\\C:\\Epinephrine\\fw\\"
 #define EPI_GMU_FW_MAX          0x40000
 #define EPI_GMU_ITCM_PHYS       (EPI_GPU_BASE + 0x1B400ULL * 4)   // 0x3D6D000
 #define EPI_GMU_DTCM_PHYS       (EPI_GPU_BASE + 0x1C400ULL * 4)   // 0x3D71000
@@ -506,6 +509,26 @@ restore:
 #define EPI_GMU_DTCM_ADDR       0x10004000UL
 #define EPI_GMU_FW_VER_DTCM_OFF 0x3FE0          // CORE_FW_VERSION (dword 0x1D3F8) sits in the DTCM
 #define EPI_GMU_SYSRESET_DWORD  0x1F800
+
+// Zero-alloc ASCII firmware filename -> kernel NT path conversion (from EpiDefaultSocProfile()).
+static BOOLEAN EpiBuildFwPathW(_In_opt_z_ const char* FwName, _Out_writes_(OutCch) WCHAR* OutBuf, SIZE_T OutCch)
+{
+    static const WCHAR prefix[] = EPI_FW_DIR_PREFIX;
+    const SIZE_T prefixLen = RTL_NUMBER_OF(prefix) - 1;
+    if (FwName == NULL || FwName[0] == '\0' || OutBuf == NULL || OutCch <= prefixLen + 1)
+    {
+        return FALSE;
+    }
+    RtlCopyMemory(OutBuf, prefix, prefixLen * sizeof(WCHAR));
+    SIZE_T i = 0;
+    for (; FwName[i] != '\0'; ++i)
+    {
+        if (prefixLen + i + 1 >= OutCch) { return FALSE; }
+        OutBuf[prefixLen + i] = static_cast<WCHAR>(static_cast<UCHAR>(FwName[i]));
+    }
+    OutBuf[prefixLen + i] = L'\0';
+    return TRUE;
+}
 
 typedef struct _EPI_GMU_FW
 {
@@ -570,8 +593,10 @@ static ULONG EpiGmuFwRead(HANDLE hParams, EPI_GMU_FW* Fw)
     FILE_STANDARD_INFORMATION info = {};
     ULONG st = 0;
 
+    WCHAR pathBuf[128];
+    if (!EpiBuildFwPathW(EpiDefaultSocProfile()->GmuFwName, pathBuf, RTL_NUMBER_OF(pathBuf))) { return 1; }
     EpiGpuStep(hParams, 0x410);
-    RtlInitUnicodeString(&path, EPI_GMU_FW_PATH);
+    RtlInitUnicodeString(&path, pathBuf);
     InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     if (!NT_SUCCESS(ZwCreateFile(&h, GENERIC_READ | SYNCHRONIZE, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
                                  FILE_SHARE_READ, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
@@ -614,7 +639,9 @@ static NTSTATUS EpiSqeFwRead(HANDLE Params,EPI_GMU_FW* Fw)
     NTSTATUS st=EpiSetDword(Params,L"EpiGpuProbeStep",0x420);
     if (NT_SUCCESS(st)) { st=ZwFlushKey(Params); }
     if (!NT_SUCCESS(st)) { return st; }
-    RtlInitUnicodeString(&path,EPI_SQE_FW_PATH);
+    WCHAR pathBuf[128];
+    if (!EpiBuildFwPathW(EpiDefaultSocProfile()->SqeFwName, pathBuf, RTL_NUMBER_OF(pathBuf))) { return STATUS_INVALID_PARAMETER; }
+    RtlInitUnicodeString(&path,pathBuf);
     InitializeObjectAttributes(&oa,&path,OBJ_CASE_INSENSITIVE|OBJ_KERNEL_HANDLE,NULL,NULL);
     st=ZwCreateFile(&file,GENERIC_READ|SYNCHRONIZE,&oa,&iosb,NULL,FILE_ATTRIBUTE_NORMAL,FILE_SHARE_READ,
                     FILE_OPEN,FILE_SYNCHRONOUS_IO_NONALERT|FILE_NON_DIRECTORY_FILE,NULL,0);
@@ -649,7 +676,9 @@ static NTSTATUS EpiZapFwRead(HANDLE Params,EPI_GMU_FW* Fw)
     NTSTATUS st=EpiSetDword(Params,L"EpiGpuProbeStep",0x430);
     if (NT_SUCCESS(st)) { st=ZwFlushKey(Params); }
     if (!NT_SUCCESS(st)) { return st; }
-    RtlInitUnicodeString(&path,L"\\DosDevices\\C:\\Epinephrine\\fw\\a660_zap.elf");
+    WCHAR pathBuf[128];
+    if (!EpiBuildFwPathW(EpiDefaultSocProfile()->ZapFwName, pathBuf, RTL_NUMBER_OF(pathBuf))) { return STATUS_INVALID_PARAMETER; }
+    RtlInitUnicodeString(&path,pathBuf);
     InitializeObjectAttributes(&oa,&path,OBJ_CASE_INSENSITIVE|OBJ_KERNEL_HANDLE,NULL,NULL);
     st=ZwCreateFile(&file,GENERIC_READ|SYNCHRONIZE,&oa,&iosb,NULL,FILE_ATTRIBUTE_NORMAL,FILE_SHARE_READ,
                     FILE_OPEN,FILE_SYNCHRONOUS_IO_NONALERT|FILE_NON_DIRECTORY_FILE,NULL,0);
@@ -681,10 +710,11 @@ static ULONG EpiGmuFwLoadTcm(HANDLE hParams, const EPI_GMU_FW* Fw, PVOID GmuA, P
     EpiCat(Text, L"fw_cm3_sysreset", sysreset);
     if ((sysreset & 1) == 0) { return 4; }
 
+    const ULONGLONG gpuBase = EpiDefaultSocProfile()->GpuBase;
     PHYSICAL_ADDRESS pa;
-    pa.QuadPart = EPI_GMU_ITCM_PHYS;
+    pa.QuadPart = gpuBase + 0x1B400ULL * 4;
     PVOID itcm = MmMapIoSpaceEx(pa, EPI_GMU_TCM_LEN, PAGE_READWRITE | PAGE_NOCACHE);
-    pa.QuadPart = EPI_GMU_DTCM_PHYS;
+    pa.QuadPart = gpuBase + 0x1C400ULL * 4;
     PVOID dtcm = MmMapIoSpaceEx(pa, EPI_GMU_TCM_LEN, PAGE_READWRITE | PAGE_NOCACHE);
     ULONG st = 0;
     if (itcm == NULL || dtcm == NULL) { st = 5; goto out; }
@@ -799,18 +829,21 @@ static ULONG EpiGpuCxTest(HANDLE hParams, HANDLE hDiag, ULONG Flags, ULONG Flags
 
     // 3. GMU registers
     {
+        const ULONGLONG gpuBase = EpiDefaultSocProfile()->GpuBase;
+        const ULONGLONG pageA = gpuBase + 0x1F800ULL * 4;
+        const ULONGLONG pageB = gpuBase + 0x23800ULL * 4;
         PHYSICAL_ADDRESS pa;
-        pa.QuadPart = EPI_GMU_PAGE_A;
+        pa.QuadPart = pageA;
         gmuA = MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE);
-        pa.QuadPart = EPI_GMU_PAGE_B;
+        pa.QuadPart = pageB;
         gmuB = MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE);
         if (gmuA == NULL || gmuB == NULL) { status = 12; goto restore; }
         for (ULONG i = 0; i < RTL_NUMBER_OF(g_EpiGmuRegs); ++i)
         {
-            const ULONGLONG phys = EPI_GPU_BASE + (ULONGLONG)g_EpiGmuRegs[i].Dword * 4;
-            const BOOLEAN inB = (phys >= EPI_GMU_PAGE_B) ? TRUE : FALSE;
+            const ULONGLONG phys = gpuBase + (ULONGLONG)g_EpiGmuRegs[i].Dword * 4;
+            const BOOLEAN inB = (phys >= pageB) ? TRUE : FALSE;
             volatile ULONG* base = static_cast<volatile ULONG*>(inB ? gmuB : gmuA);
-            const ULONG off = (ULONG)(phys - (inB ? EPI_GMU_PAGE_B : EPI_GMU_PAGE_A));
+            const ULONG off = (ULONG)(phys - (inB ? pageB : pageA));
             EpiGpuStep(hParams, 0x320 + i);
             EpiCat(Text, g_EpiGmuRegs[i].Name, READ_REGISTER_ULONG(base + off / 4));
             if (i == 3) { KeStallExecutionProcessor(100); }
@@ -895,16 +928,18 @@ static ULONG EpiGpuCxTest(HANDLE hParams, HANDLE hDiag, ULONG Flags, ULONG Flags
     // 3b. G1c-0: RSCC / GPU PDC state (read only)
     if (Flags & 4)
     {
+        const EPI_SOC_PROFILE* soc = EpiDefaultSocProfile();
+        const ULONGLONG rsccBase = soc->GpuBase + soc->RsccOffset;
         EPI_PAIRS out = {};
         out.Buf = static_cast<PULONG>(ExAllocatePool2(POOL_FLAG_PAGED, EPI_RPMH_MAX_PAIRS * 2 * sizeof(ULONG), 'gpEE'));
         PHYSICAL_ADDRESS pa;
-        pa.QuadPart = EPI_RSCC_BASE;
+        pa.QuadPart = rsccBase;
         PVOID rscc = MmMapIoSpaceEx(pa, EPI_RSCC_MAP_LEN, PAGE_READONLY | PAGE_NOCACHE);
         pa.QuadPart = EPI_PDC_BASE + EPI_PDC_MAP_OFF;
         PVOID pdc = MmMapIoSpaceEx(pa, EPI_PDC_MAP_LEN, PAGE_READONLY | PAGE_NOCACHE);
         if (out.Buf != NULL && rscc != NULL && pdc != NULL)
         {
-            EpiDumpRanges(hParams, 0x330, &out, static_cast<volatile ULONG*>(rscc), EPI_RSCC_BASE, EPI_RSCC_BASE,
+            EpiDumpRanges(hParams, 0x330, &out, static_cast<volatile ULONG*>(rscc), rsccBase, rsccBase,
                           g_EpiRsccRanges, RTL_NUMBER_OF(g_EpiRsccRanges));
             // GPU PDC read: EpiGpuProbe bit3 only. Reading GPU_ENABLE_PDC (0xB294500) reset the phone on
             // 2026-11-07 (breadcrumb 0x338), probably a hypervisor stage-2 fault.
@@ -1128,6 +1163,9 @@ static VOID EpiGpuProbeRun(_In_ const EPI_HW_RESOURCES* pRes, _In_ PDEVICE_OBJEC
     ULONG n = 0;
     PULONG pairs = NULL;
     PWCHAR text = NULL;
+    const EPI_SOC_PROFILE* soc = EpiDefaultSocProfile();
+    const ULONGLONG gpuCcBase = soc->GpuCcBase;
+    const SIZE_T gpuCcLen = soc->GpuCcSize;
     PVOID gcc = NULL;
     PVOID gpucc = NULL;
     ULONG flags = 0;
@@ -1300,8 +1338,8 @@ static VOID EpiGpuProbeRun(_In_ const EPI_HW_RESOURCES* pRes, _In_ PDEVICE_OBJEC
         PHYSICAL_ADDRESS pa;
         pa.QuadPart = EPI_GCC_BASE + EPI_GCC_MAP_OFF;
         gcc = MmMapIoSpaceEx(pa, EPI_GCC_MAP_LEN, PAGE_READONLY | PAGE_NOCACHE);
-        pa.QuadPart = EPI_GPU_CC_BASE;
-        gpucc = MmMapIoSpaceEx(pa, (SIZE_T)EPI_GPU_CC_LEN, ((flags & EPI_GPU_CX_FLAGS) ? PAGE_READWRITE : PAGE_READONLY) | PAGE_NOCACHE);
+        pa.QuadPart = gpuCcBase;
+        gpucc = MmMapIoSpaceEx(pa, gpuCcLen, ((flags & EPI_GPU_CX_FLAGS) ? PAGE_READWRITE : PAGE_READONLY) | PAGE_NOCACHE);
         if (gcc == NULL || gpucc == NULL) { status = 4; goto done; }
     }
 
@@ -1329,7 +1367,7 @@ static VOID EpiGpuProbeRun(_In_ const EPI_HW_RESOURCES* pRes, _In_ PDEVICE_OBJEC
             const ULONG off = g_EpiGpuCcRegs[i].Offset;
             EpiGpuStep(hParams, 0x200 + i);
             const ULONG v = READ_REGISTER_ULONG(c + off / 4);
-            pairs[n * 2] = (ULONG)EPI_GPU_CC_BASE + off;
+            pairs[n * 2] = (ULONG)gpuCcBase + off;
             pairs[n * 2 + 1] = v;
             ++n;
             WCHAR line[64];
@@ -1359,7 +1397,7 @@ static VOID EpiGpuProbeRun(_In_ const EPI_HW_RESOURCES* pRes, _In_ PDEVICE_OBJEC
 
 done:
     if (status != 1) { EpiGpuStep(hParams, 0xFFFF); }     // 0xFFFF = probe returned
-    if (gpucc != NULL && !keepCx) { MmUnmapIoSpace(gpucc, (SIZE_T)EPI_GPU_CC_LEN); }
+    if (gpucc != NULL && !keepCx) { MmUnmapIoSpace(gpucc, gpuCcLen); }
     if (gcc != NULL) { MmUnmapIoSpace(gcc, EPI_GCC_MAP_LEN); }
     if (pairs != NULL && n != 0) { EpiSetValue(hDiag, L"GpuProbe", REG_BINARY, pairs, n * 2 * sizeof(ULONG)); }
     if (text != NULL && text[0] != L'\0')

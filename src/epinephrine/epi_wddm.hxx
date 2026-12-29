@@ -18,6 +18,8 @@
 #include "epi_w5.hxx"
 #include "epi_pblt.hxx"
 #include "epi_surface.hxx"
+#include "epi_soc_profile.hxx"
+#include "epi_panel_profile.hxx"
 // Include after BDD.hxx.
 
 // Segments (same layout as ROS): 1 = aperture (DMA and paging buffers), 2 = video memory (physically contiguous
@@ -106,9 +108,11 @@ typedef struct _EPI_UMD_ADAPTER_INFO
 
 // D3DKMTEscape (D3DKMT_ESCAPE_DRIVERPRIVATE, no flags) with hContext set: what the context's render work came to.
 // Also defined in Turnip's tu_knl_epinephrine.cc.
-#define EPI_ESCAPE_MAGIC 0x43534550u     // 'PESC'
+#define EPI_ESCAPE_MAGIC          0x43534550u     // 'PESC'
 #define EPI_ESCAPE_CONTEXT_STATUS 1
 #define EPI_ESCAPE_WARM_RESTART   2      // Admin-only (SE_LOAD_DRIVER_PRIVILEGE): graceful live GPU warm restart
+#define EPI_ESCAPE_PANEL_HBM      3      // Reserved for Milestone C0 FOD HBM control
+#define EPI_ESCAPE_QUERY_GPU_INFO 4      // Read-only hardware capabilities (any process, incl. AppContainer/LPAC)
 typedef struct _EPI_ESCAPE
 {
     ULONG    Magic;                      // in
@@ -116,6 +120,36 @@ typedef struct _EPI_ESCAPE
     ULONG    Dropped;                    // out: command buffers whose fence completed although they did not run
     NTSTATUS LastStatus;                 // out: why the last one did not run
 } EPI_ESCAPE;
+
+// Read-only GPU/SoC/Panel capability handshake returned by EPI_ESCAPE_QUERY_GPU_INFO (Op = 4).
+// Fixed-size ABI mirrored in Turnip's tu_knl_epinephrine.cc and host profile_test.cxx.
+#define EPI_ESCAPE_GPU_INFO_VERSION 1u
+#define EPI_ESCAPE_ADAPTER_NAME_LEN 64u
+typedef struct _EPI_ESCAPE_GPU_INFO
+{
+    ULONG     Magic;                                // +0x00 in:  EPI_ESCAPE_MAGIC ('PESC')
+    ULONG     Op;                                   // +0x04 in:  EPI_ESCAPE_QUERY_GPU_INFO (4)
+    ULONG     StructVersion;                        // +0x08 in/out: EPI_ESCAPE_GPU_INFO_VERSION (1)
+    ULONG     StructBytes;                          // +0x0C in/out: sizeof(EPI_ESCAPE_GPU_INFO) (128)
+    ULONG     ChipId;                               // +0x10 out: Freedreno chip_id (e.g. 0x06030500)
+    ULONG     GpuId;                                // +0x14 out: Freedreno gpu_id (e.g. 635)
+    ULONG     GmemSizeBytes;                        // +0x18 out: GMEM size in bytes (e.g. 524288)
+    ULONG     CcuCount;                             // +0x1C out: CCU count (e.g. 2)
+    ULONGLONG GmemBase;                             // +0x20 out: GMEM base address (e.g. 0x01000000)
+    ULONG     VaBits;                               // +0x28 out: GPU VA width in bits (e.g. 36)
+    ULONG     MaxFreqHz;                            // +0x2C out: Max GX clock in Hz (e.g. 550000000)
+    ULONG     Features;                             // +0x30 out: EPI_GPU_FEAT_* bitmask
+    ULONG     SocId;                                // +0x34 out: EPI_SOC_ID
+    ULONG     PanelId;                              // +0x38 out: EPI_PANEL_ID
+    ULONG     Reserved;                             // +0x3C out: 0
+    CHAR      AdapterName[EPI_ESCAPE_ADAPTER_NAME_LEN]; // +0x40..+0x7F out: NUL-terminated ASCII name
+} EPI_ESCAPE_GPU_INFO;
+static_assert(sizeof(EPI_ESCAPE_GPU_INFO) == 128, "EPI_ESCAPE_GPU_INFO ABI v1 size");
+static_assert(FIELD_OFFSET(EPI_ESCAPE_GPU_INFO, ChipId) == 0x10 &&
+              FIELD_OFFSET(EPI_ESCAPE_GPU_INFO, GmemBase) == 0x20 &&
+              FIELD_OFFSET(EPI_ESCAPE_GPU_INFO, VaBits) == 0x28 &&
+              FIELD_OFFSET(EPI_ESCAPE_GPU_INFO, AdapterName) == 0x40,
+              "EPI_ESCAPE_GPU_INFO ABI v1 field offsets");
 
 // DDI call counters in the WddmTrace diagnostic (index into EPI_WDDM_TRACE.Ddi).
 enum EPI_WDDM_DDI

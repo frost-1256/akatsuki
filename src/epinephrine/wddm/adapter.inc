@@ -168,9 +168,13 @@ NTSTATUS APIENTRY EpiWddmQueryAdapterInfo(IN_CONST_HANDLE hAdapter, IN_CONST_PDX
         DXGK_GPUMMUCAPS mmu;
         DXGK_GPUMMUCAPS* m = &mmu;
         RtlZeroMemory(m, sizeof(*m));
+        const EPI_SOC_PROFILE* soc = EpiDefaultSocProfile();
+        m->ReadOnlyMemorySupported = 1;
+        m->ZeroInPteSupported = 1;
         m->CacheCoherentMemorySupported = 1;
+        m->DualPteSupported = 0;                           // single 4 KB leaf granule (64 KB tile = 16 x 4 KB)
         m->PageTableUpdateMode = DXGK_PAGETABLEUPDATE_CPU_VIRTUAL;
-        m->VirtualAddressBitCount = EPI_GPUVA_BITS;
+        m->VirtualAddressBitCount = (soc->VaBits <= EPI_GPUVA_BITS) ? soc->VaBits : EPI_GPUVA_BITS;
         m->LeafPageTableSizeFor64KPagesInBytes = 0;        // no 64 KB pages
         m->PageTableLevelCount = EPI_PT_LEVELS;
         RtlCopyMemory(p->pOutputData, m, min((SIZE_T)p->OutputDataSize, sizeof(*m)));
@@ -263,11 +267,12 @@ NTSTATUS APIENTRY EpiWddmQueryAdapterInfo(IN_CONST_HANDLE hAdapter, IN_CONST_PDX
         RtlZeroMemory(g, sizeof(*g));
         if (mode != 3)
         {
-            static const WCHAR none[] = L"none", one[] = L"1.0", arch[] = L"Adreno 635";
-            static_assert(sizeof(none) <= sizeof(g->BiosVersion) && sizeof(arch) <= sizeof(g->GpuArchitecture), "name");
+            const EPI_SOC_PROFILE* soc = EpiDefaultSocProfile();
+            static const WCHAR none[] = L"none", one[] = L"1.0";
+            static_assert(sizeof(none) <= sizeof(g->BiosVersion), "name");
             if (mode == 1) { RtlCopyMemory(g->BiosVersion, one, sizeof(one)); }
             else { RtlCopyMemory(g->BiosVersion, none, sizeof(none)); }
-            RtlCopyMemory(g->GpuArchitecture, arch, sizeof(arch));
+            RtlStringCbPrintfW(g->GpuArchitecture, sizeof(g->GpuArchitecture), L"Adreno %u", soc->GpuId);
         }
         return STATUS_SUCCESS;
     }

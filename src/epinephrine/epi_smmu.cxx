@@ -8,6 +8,7 @@
 #include "epi_hw.hxx"
 #endif
 #include "epi_smmu.hxx"
+#include "epi_soc_profile.hxx"
 
 static const ULONG Tag = 'smEE';
 static const SIZE_T Page = 4096;
@@ -327,7 +328,7 @@ static NTSTATUS Sync(EPI_SMMU* C, ULONG Step)
 }
 static VOID ReleaseHardware(EPI_SMMU* C)
 {
-    MmUnmapIoSpace(const_cast<ULONG*>(C->Regs), RegisterLength);
+    MmUnmapIoSpace(const_cast<ULONG*>(C->Regs), EpiDefaultSocProfile()->GpuSmmuSize);
     C->Regs = NULL; C->Cc = NULL; C->Gmu = NULL; C->Saved = FALSE; C->Enabled = FALSE;
     InterlockedExchangePointer(&Owner, NULL);
 }
@@ -442,8 +443,9 @@ NTSTATUS EpiSmmuEnable(EPI_SMMU* C, volatile ULONG* Cc, volatile ULONG* GmuA)
     C->Cc = Cc; C->Gmu = GmuA;
     if (!WindowReady(C, TRUE))
     { C->Cc = NULL; C->Gmu = NULL; InterlockedExchangePointer(&Owner, NULL); return STATUS_INVALID_DEVICE_STATE; }
-    PHYSICAL_ADDRESS pa; pa.QuadPart = 0x03DA0000ULL;
-    C->Regs = static_cast<volatile ULONG*>(MmMapIoSpaceEx(pa, RegisterLength, PAGE_READWRITE|PAGE_NOCACHE));
+    const EPI_SOC_PROFILE* soc = EpiDefaultSocProfile();
+    PHYSICAL_ADDRESS pa; pa.QuadPart = static_cast<decltype(pa.QuadPart)>(soc->GpuSmmuBase);
+    C->Regs = static_cast<volatile ULONG*>(MmMapIoSpaceEx(pa, soc->GpuSmmuSize, PAGE_READWRITE|PAGE_NOCACHE));
     if (C->Regs == NULL)
     { C->Cc = NULL; C->Gmu = NULL; InterlockedExchangePointer(&Owner, NULL); return STATUS_INSUFFICIENT_RESOURCES; }
     volatile ULONG* s = C->Regs;

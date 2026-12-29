@@ -1,6 +1,6 @@
 @echo off
 setlocal
-set ROOT=C:\Users\spring\Desktop\spacewar_woa
+for %%I in ("%~dp0..\..\..\..") do set ROOT=%%~fI
 set SRC=%ROOT%\akatsuki\src\epinephrine\umd_vk
 set OUT=%ROOT%\akatsuki\build\umd_vk
 set DXBC_INC=%ROOT%\akatsuki-vendor\dxvk\subprojects\dxbc-spirv
@@ -10,8 +10,13 @@ set VK_INC=%ROOT%\akatsuki-vendor\mesa\include
 
 set EWDK_INC=H:\Program Files\Windows Kits\10\Include\10.0.28000.0
 set EWDK_LIB=H:\Program Files\Windows Kits\10\Lib\10.0.28000.0
-set VC_VER=14.44.35207
-for /d %%D in ("H:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\*") do set VC_DIR=%%D
+set VC_DIR=
+for /d %%D in ("H:\Program Files\Microsoft Visual Studio\18\BuildTools\VC\Tools\MSVC\*") do set VC_DIR=%%D
+if not defined VC_DIR for /d %%D in ("H:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\*") do set VC_DIR=%%D
+if not defined VC_DIR (
+    echo ERROR: MSVC toolchain not found under H:\Program Files\Microsoft Visual Studio\{18,2022}
+    exit /b 1
+)
 
 if not exist "%OUT%" mkdir "%OUT%"
 
@@ -38,8 +43,12 @@ echo [4/4] Linking epiumd_vk.dll...
  "%OUT%\epiumd_vk_dxbc.obj" "%OUT%\epiumd_vk_dev.obj" "%OUT%\epiumd_vk_entry.obj" "%DXBC_LIB%" ^
  kernel32.lib user32.lib gdi32.lib advapi32.lib /OUT:"%OUT%\epiumd_vk.dll" || exit /b 1
 
-echo Signing epiumd_vk.dll...
-"H:\Program Files\Windows Kits\10\bin\10.0.28000.0\x64\signtool.exe" sign /v /sha1 270E894625FF92924385BB9C7774E455D464F890 /fd SHA256 "%OUT%\epiumd_vk.dll" || exit /b 1
+if defined CERT (
+    echo Signing epiumd_vk.dll...
+    "H:\Program Files\Windows Kits\10\bin\10.0.28000.0\x64\signtool.exe" sign /v /sha1 %CERT% /fd SHA256 "%OUT%\epiumd_vk.dll" || exit /b 1
+) else (
+    echo Skipping signing ^(set CERT env var to test-sign^).
+)
 
 dir "%OUT%\epiumd_vk.dll"
 echo BUILD_OK

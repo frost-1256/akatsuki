@@ -650,7 +650,7 @@ index 584583e..a121992 100644
  }
 +#endif
 diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
-index d735338..e151f6b 100644
+index d735338..0d72f4c 100644
 --- a/src/freedreno/vulkan/tu_device.cc
 +++ b/src/freedreno/vulkan/tu_device.cc
 @@ -172,6 +172,9 @@ static const struct vk_instance_extension_table tu_instance_extensions_supported
@@ -705,7 +705,26 @@ index d735338..e151f6b 100644
     /* VK_EXT_present_timing */
     features->presentTiming = true;
     features->presentAtRelativeTime = true;
-@@ -1850,7 +1854,12 @@ tu_physical_device_init(struct tu_physical_device *device,
+@@ -978,9 +982,15 @@ tu_get_physical_device_properties_1_1(struct tu_physical_device *pdevice,
+ {
+    memcpy(p->deviceUUID, pdevice->device_uuid, VK_UUID_SIZE);
+    memcpy(p->driverUUID, pdevice->driver_uuid, VK_UUID_SIZE);
+-   memset(p->deviceLUID, 0, VK_LUID_SIZE);
+-   p->deviceNodeMask = 0;
+-   p->deviceLUIDValid = false;
++   if (pdevice->luid_valid) {
++      memcpy(p->deviceLUID, pdevice->luid, VK_LUID_SIZE);
++      p->deviceNodeMask = 1;
++      p->deviceLUIDValid = true;
++   } else {
++      memset(p->deviceLUID, 0, VK_LUID_SIZE);
++      p->deviceNodeMask = 0;
++      p->deviceLUIDValid = false;
++   }
+ 
+    p->subgroupSize = tu_subgroup_size(pdevice);
+    p->subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
+@@ -1850,7 +1860,12 @@ tu_physical_device_init(struct tu_physical_device *device,
      * exposes a single device.
      */
     device->memory_budget = vk_memory_budget_acquire(
@@ -719,7 +738,7 @@ index d735338..e151f6b 100644
     if (!device->memory_budget) {
        result = vk_startup_errorf(instance, VK_ERROR_OUT_OF_HOST_MEMORY,
                                   "memory budget alloc fail");
-@@ -1956,12 +1965,21 @@ tu_physical_device_finish(struct tu_physical_device *device)
+@@ -1956,12 +1971,21 @@ tu_physical_device_finish(struct tu_physical_device *device)
     tu_wsi_finish(device);
  #endif
  
@@ -742,7 +761,7 @@ index d735338..e151f6b 100644
  
     disk_cache_destroy(device->vk.disk_cache);
     vk_free(&device->instance->vk.alloc, const_cast<char *>(device->name));
-@@ -3790,6 +3808,22 @@ tu_AllocateMemory(VkDevice _device,
+@@ -3790,6 +3814,22 @@ tu_AllocateMemory(VkDevice _device,
  
     const uint64_t alignment = mem->vk.alignment;
  
@@ -765,7 +784,7 @@ index d735338..e151f6b 100644
     if (fd_info && fd_info->handleType) {
        assert(fd_info->handleType ==
                  VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
-@@ -3806,7 +3840,9 @@ tu_AllocateMemory(VkDevice _device,
+@@ -3806,7 +3846,9 @@ tu_AllocateMemory(VkDevice _device,
                             alignment, alloc_flags, fd_info->fd);
        if (result == VK_SUCCESS) {
           /* take ownership and close the fd */
@@ -776,10 +795,19 @@ index d735338..e151f6b 100644
     } else if (mem->vk.ahardware_buffer) {
  #ifdef VK_USE_PLATFORM_ANDROID_KHR
 diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
-index 0ef3a06..e798e78 100644
+index 0ef3a06..0e98bf5 100644
 --- a/src/freedreno/vulkan/tu_device.h
 +++ b/src/freedreno/vulkan/tu_device.h
-@@ -107,6 +107,9 @@ struct tu_physical_device
+@@ -92,6 +92,8 @@ struct tu_physical_device
+    uint8_t driver_uuid[VK_UUID_SIZE];
+    uint8_t device_uuid[VK_UUID_SIZE];
+    uint8_t cache_uuid[VK_UUID_SIZE];
++   uint8_t luid[VK_LUID_SIZE];
++   bool luid_valid;
+ 
+    struct wsi_device wsi_device;
+ 
+@@ -107,6 +109,9 @@ struct tu_physical_device
  
     int kgsl_dma_fd;
     enum tu_kgsl_dma_type kgsl_dma_type;
@@ -789,7 +817,7 @@ index 0ef3a06..e798e78 100644
  
     uint32_t gmem_size;
     uint64_t gmem_base;
-@@ -317,6 +320,9 @@ struct tu_device
+@@ -317,6 +322,9 @@ struct tu_device
     struct tu_physical_device *physical_device;
     uint32_t device_idx;
     int fd;
@@ -881,10 +909,23 @@ index e2b0a14..8857649 100644
 +#endif
  }
 diff --git a/src/freedreno/vulkan/tu_knl.h b/src/freedreno/vulkan/tu_knl.h
-index 99049cb..fe4bd1b 100644
+index 99049cb..b089c33 100644
 --- a/src/freedreno/vulkan/tu_knl.h
 +++ b/src/freedreno/vulkan/tu_knl.h
-@@ -126,6 +126,12 @@ struct tu_sparse_vma {
+@@ -120,12 +120,25 @@ struct tu_sparse_vma {
+       struct {
+          struct tu_bo *virtual_bo;
+       } kgsl;
++#ifdef TU_HAS_EPINEPHRINE
++      struct {
++         uint64_t iova;
++         uint64_t size;
++         bool mapped_zero;
++      } epi;
++#endif
+    };
+ };
+ 
  struct tu_knl {
     const char *name;
  
@@ -897,7 +938,7 @@ index 99049cb..fe4bd1b 100644
     VkResult (*device_init)(struct tu_device *dev);
     void (*device_finish)(struct tu_device *dev);
     int (*device_get_gpu_timestamp)(struct tu_device *dev, uint64_t *ts);
-@@ -241,6 +247,26 @@ tu_bo_init_dmabuf(struct tu_device *dev,
+@@ -241,6 +254,26 @@ tu_bo_init_dmabuf(struct tu_device *dev,
                    enum tu_bo_alloc_flags flags,
                    int fd);
  
@@ -924,7 +965,7 @@ index 99049cb..fe4bd1b 100644
  int
  tu_bo_export_dmabuf(struct tu_device *dev, struct tu_bo *bo);
  
-@@ -286,6 +312,7 @@ void tu_sparse_vma_finish(struct tu_device *device,
+@@ -286,6 +319,7 @@ void tu_sparse_vma_finish(struct tu_device *device,
                            struct tu_sparse_vma *vma);
  
  VkResult tu_knl_kgsl_load(struct tu_instance *instance, int fd);
@@ -1124,3 +1165,448 @@ index b664ce1..03bde38 100644
          'header': os.path.basename(args.out_h),
          'instance_entrypoints': instance_entrypoints,
          'instance_prefixes': instance_prefixes,
+diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win32.cpp
+index 0792998..ad6be7c 100644
+--- a/src/vulkan/wsi/wsi_common_win32.cpp
++++ b/src/vulkan/wsi/wsi_common_win32.cpp
+@@ -42,10 +42,17 @@
+ 
+ #include <dcomp.h>
+ 
++#if defined(__aarch64__) || defined(_M_ARM64)
++#include <arm_neon.h>
++#endif
++
+ #if defined(__GNUC__)
+ #pragma GCC diagnostic ignored "-Wint-to-pointer-cast"      // warning: cast to pointer from integer of different size
+ #endif
+ 
++typedef HRESULT (WINAPI *PFN_wsi_DwmIsCompositionEnabled)(BOOL *);
++typedef HRESULT (WINAPI *PFN_wsi_DwmFlush)(void);
++
+ struct wsi_win32;
+ 
+ struct wsi_win32 {
+@@ -59,6 +66,11 @@ struct wsi_win32 {
+       IDXGIFactory4 *factory;
+       IDCompositionDevice *dcomp;
+    } dxgi;
++   struct {
++      HMODULE dwmapi_mod;
++      PFN_wsi_DwmIsCompositionEnabled DwmIsCompositionEnabled;
++      PFN_wsi_DwmFlush DwmFlush;
++   } vsync;
+ };
+ 
+ enum wsi_win32_image_state {
+@@ -77,6 +89,7 @@ struct wsi_win32_image {
+    struct {
+       HDC dc;
+       HBITMAP bmp;
++      HGDIOBJ old_bmp;
+       int bmp_row_pitch;
+       void *ppvBits;
+    } sw;
+@@ -180,7 +193,7 @@ wsi_win32_surface_get_capabilities(VkIcdSurfaceBase *surf,
+    VkIcdSurfaceWin32 *surface = (VkIcdSurfaceWin32 *)surf;
+ 
+    RECT win_rect;
+-   if (!GetClientRect(surface->hwnd, &win_rect))
++   if (!IsWindow(surface->hwnd) || !GetClientRect(surface->hwnd, &win_rect))
+       return VK_ERROR_SURFACE_LOST_KHR;
+ 
+    caps->surfaceCapabilities.minImageCount = 1;
+@@ -201,16 +214,15 @@ wsi_win32_surface_get_capabilities(VkIcdSurfaceBase *surf,
+       caps->surfaceCapabilities.minImageCount = 1;
+       /* Software callbacke, there is no real maximum */
+       caps->surfaceCapabilities.maxImageCount = 0;
+-      /* GDI StretchBlt is opaque-only. */
++      /* GDI BitBlt is opaque-only. */
+       caps->surfaceCapabilities.supportedCompositeAlpha =
+          VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    }
+ 
+-   caps->surfaceCapabilities.currentExtent = {
+-      (uint32_t)win_rect.right - (uint32_t)win_rect.left,
+-      (uint32_t)win_rect.bottom - (uint32_t)win_rect.top
+-   };
+-   caps->surfaceCapabilities.minImageExtent = { 1u, 1u };
++   uint32_t width = win_rect.right > win_rect.left ? (uint32_t)(win_rect.right - win_rect.left) : 0u;
++   uint32_t height = win_rect.bottom > win_rect.top ? (uint32_t)(win_rect.bottom - win_rect.top) : 0u;
++   caps->surfaceCapabilities.currentExtent = { width, height };
++   caps->surfaceCapabilities.minImageExtent = { MIN2(1u, width), MIN2(1u, height) };
+    caps->surfaceCapabilities.maxImageExtent = {
+       wsi_device->maxImageDimension2D,
+       wsi_device->maxImageDimension2D,
+@@ -340,6 +352,7 @@ static const struct {
+    { VK_FORMAT_B8G8R8A8_UNORM },
+    { VK_FORMAT_R8G8B8A8_UNORM },
+    { VK_FORMAT_B8G8R8A8_SRGB },
++   { VK_FORMAT_R8G8B8A8_SRGB },
+ };
+ 
+ 
+@@ -404,10 +417,7 @@ wsi_win32_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
+    return vk_outarray_status(&out);
+ }
+ 
+-static const VkPresentModeKHR present_modes_gdi[] = {
+-   VK_PRESENT_MODE_FIFO_KHR,
+-};
+-static const VkPresentModeKHR present_modes_dxgi[] = {
++static const VkPresentModeKHR present_modes[] = {
+    VK_PRESENT_MODE_IMMEDIATE_KHR,
+    VK_PRESENT_MODE_MAILBOX_KHR,
+    VK_PRESENT_MODE_FIFO_KHR,
+@@ -419,15 +429,8 @@ wsi_win32_surface_get_present_modes(VkIcdSurfaceBase *surface,
+                                     uint32_t* pPresentModeCount,
+                                     VkPresentModeKHR* pPresentModes)
+ {
+-   const VkPresentModeKHR *array;
+-   size_t array_size;
+-   if (wsi_device->sw || !wsi_device->win32.get_d3d12_command_queue) {
+-      array = present_modes_gdi;
+-      array_size = ARRAY_SIZE(present_modes_gdi);
+-   } else {
+-      array = present_modes_dxgi;
+-      array_size = ARRAY_SIZE(present_modes_dxgi);
+-   }
++   const VkPresentModeKHR *array = present_modes;
++   const size_t array_size = ARRAY_SIZE(present_modes);
+ 
+    if (pPresentModes == NULL) {
+       *pPresentModeCount = array_size;
+@@ -596,31 +599,38 @@ wsi_win32_image_init(VkDevice device_h,
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   VkIcdSurfaceWin32 *win32_surface = (VkIcdSurfaceWin32 *)create_info->surface;
+-   chain->wnd = win32_surface->hwnd;
+    image->chain = chain;
+ 
+    if (chain->dxgi)
+       return VK_SUCCESS;
+ 
+-   chain->chain_dc = GetDC(chain->wnd);
+    image->sw.dc = CreateCompatibleDC(chain->chain_dc);
+-   HBITMAP bmp = NULL;
++   if (!image->sw.dc) {
++      wsi_destroy_image(&chain->base, &image->base);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
+ 
+    BITMAPINFO info = {};
+-   info.bmiHeader.biSize = sizeof(BITMAPINFO);
+-   info.bmiHeader.biWidth = create_info->imageExtent.width;
+-   info.bmiHeader.biHeight = -create_info->imageExtent.height;
++   info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
++   info.bmiHeader.biWidth = (LONG)create_info->imageExtent.width;
++   info.bmiHeader.biHeight = -(LONG)create_info->imageExtent.height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+ 
+-   bmp = CreateDIBSection(image->sw.dc, &info, DIB_RGB_COLORS, &image->sw.ppvBits, NULL, 0);
+-   assert(bmp && image->sw.ppvBits);
++   HBITMAP bmp = CreateDIBSection(image->sw.dc, &info, DIB_RGB_COLORS, &image->sw.ppvBits, NULL, 0);
++   if (!bmp || !image->sw.ppvBits) {
++      if (bmp)
++         DeleteObject(bmp);
++      DeleteDC(image->sw.dc);
++      image->sw.dc = NULL;
++      wsi_destroy_image(&chain->base, &image->base);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
+ 
+-   SelectObject(image->sw.dc, bmp);
++   image->sw.old_bmp = SelectObject(image->sw.dc, bmp);
+ 
+-   BITMAP header;
++   BITMAP header = {};
+    int status = GetObject(bmp, sizeof(BITMAP), &header);
+    (void)status;
+    image->sw.bmp_row_pitch = header.bmWidthBytes;
+@@ -637,10 +647,18 @@ wsi_win32_image_finish(struct wsi_win32_swapchain *chain,
+    if (image->dxgi.swapchain_res)
+       image->dxgi.swapchain_res->Release();
+ 
+-   if (image->sw.dc)
+-      DeleteDC(image->sw.dc);
+-   if(image->sw.bmp)
++   if (image->sw.dc && image->sw.old_bmp) {
++      SelectObject(image->sw.dc, image->sw.old_bmp);
++      image->sw.old_bmp = NULL;
++   }
++   if (image->sw.bmp) {
+       DeleteObject(image->sw.bmp);
++      image->sw.bmp = NULL;
++   }
++   if (image->sw.dc) {
++      DeleteDC(image->sw.dc);
++      image->sw.dc = NULL;
++   }
+    wsi_destroy_image(&chain->base, &image->base);
+ }
+ 
+@@ -654,7 +672,10 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
+    for (uint32_t i = 0; i < chain->base.image_count; i++)
+       wsi_win32_image_finish(chain, allocator, &chain->images[i]);
+ 
+-   DeleteDC(chain->chain_dc);
++   if (chain->chain_dc) {
++      ReleaseDC(chain->wnd, chain->chain_dc);
++      chain->chain_dc = NULL;
++   }
+ 
+    if (chain->surface->current_swapchain == chain)
+       chain->surface->current_swapchain = NULL;
+@@ -768,6 +789,25 @@ wsi_win32_acquire_idle_cpu_image(struct wsi_win32_swapchain *chain,
+    return result;
+ }
+ 
++static VkResult
++wsi_win32_check_window_extent(struct wsi_win32_swapchain *chain)
++{
++   RECT rect;
++   if (!IsWindow(chain->wnd) || !GetClientRect(chain->wnd, &rect)) {
++      chain->status = VK_ERROR_SURFACE_LOST_KHR;
++      return VK_ERROR_SURFACE_LOST_KHR;
++   }
++
++   uint32_t w = rect.right > rect.left ? (uint32_t)(rect.right - rect.left) : 0u;
++   uint32_t h = rect.bottom > rect.top ? (uint32_t)(rect.bottom - rect.top) : 0u;
++   if (w == 0 || h == 0 ||
++       w != chain->extent.width || h != chain->extent.height) {
++      return VK_ERROR_OUT_OF_DATE_KHR;
++   }
++
++   return VK_SUCCESS;
++}
++
+ static VkResult
+ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
+                              const VkAcquireNextImageInfoKHR *info,
+@@ -780,6 +820,10 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
+    if (chain->status != VK_SUCCESS)
+       return chain->status;
+ 
++   VkResult extent_status = wsi_win32_check_window_extent(chain);
++   if (extent_status != VK_SUCCESS)
++      return extent_status;
++
+    /* acquire timeout has to be explicitly handled for sw wsi */
+    if (!chain->dxgi)
+       return wsi_win32_acquire_idle_cpu_image(chain, info, image_index);
+@@ -849,6 +893,90 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
+    return VK_SUCCESS;
+ }
+ 
++static inline void
++wsi_win32_copy_row_swap_rb(uint8_t *dst, const uint8_t *src, uint32_t width_pixels)
++{
++   uint32_t x = 0;
++#if defined(__aarch64__) || defined(_M_ARM64)
++   static const uint8_t kSwizzleIdx[16] = {
++      2, 1, 0, 3,  6, 5, 4, 7,  10, 9, 8, 11,  14, 13, 12, 15
++   };
++   const uint8x16_t idx = vld1q_u8(kSwizzleIdx);
++
++   /* 16 pixels (64 bytes) per iteration: 4x 128-bit coalesced WC loads */
++   for (; x + 16 <= width_pixels; x += 16) {
++      const uint8_t *s = src + (size_t)x * 4;
++      uint8_t *d = dst + (size_t)x * 4;
++      uint8x16_t v0 = vld1q_u8(s);
++      uint8x16_t v1 = vld1q_u8(s + 16);
++      uint8x16_t v2 = vld1q_u8(s + 32);
++      uint8x16_t v3 = vld1q_u8(s + 48);
++      vst1q_u8(d,      vqtbl1q_u8(v0, idx));
++      vst1q_u8(d + 16, vqtbl1q_u8(v1, idx));
++      vst1q_u8(d + 32, vqtbl1q_u8(v2, idx));
++      vst1q_u8(d + 48, vqtbl1q_u8(v3, idx));
++   }
++   /* 4 pixels (16 bytes) per iteration */
++   for (; x + 4 <= width_pixels; x += 4) {
++      uint8x16_t v = vld1q_u8(src + (size_t)x * 4);
++      vst1q_u8(dst + (size_t)x * 4, vqtbl1q_u8(v, idx));
++   }
++#endif
++   const uint32_t *s32 = (const uint32_t *)src;
++   uint32_t *d32 = (uint32_t *)dst;
++   for (; x < width_pixels; x++) {
++      uint32_t p = s32[x];
++      d32[x] = (p & 0xff00ff00u) | ((p >> 16) & 0xffu) | ((p & 0xffu) << 16);
++   }
++}
++
++static inline void
++wsi_win32_copy_row_bgra(uint8_t *dst, const uint8_t *src, uint32_t width_pixels)
++{
++#if defined(__aarch64__) || defined(_M_ARM64)
++   uint32_t x = 0;
++   /* 16 pixels (64 bytes) per iteration: 4x 128-bit coalesced WC loads */
++   for (; x + 16 <= width_pixels; x += 16) {
++      const uint8_t *s = src + (size_t)x * 4;
++      uint8_t *d = dst + (size_t)x * 4;
++      uint8x16_t v0 = vld1q_u8(s);
++      uint8x16_t v1 = vld1q_u8(s + 16);
++      uint8x16_t v2 = vld1q_u8(s + 32);
++      uint8x16_t v3 = vld1q_u8(s + 48);
++      vst1q_u8(d,      v0);
++      vst1q_u8(d + 16, v1);
++      vst1q_u8(d + 32, v2);
++      vst1q_u8(d + 48, v3);
++   }
++   /* 4 pixels (16 bytes) per iteration */
++   for (; x + 4 <= width_pixels; x += 4) {
++      uint8x16_t v = vld1q_u8(src + (size_t)x * 4);
++      vst1q_u8(dst + (size_t)x * 4, v);
++   }
++   const uint32_t *s32 = (const uint32_t *)src;
++   uint32_t *d32 = (uint32_t *)dst;
++   for (; x < width_pixels; x++)
++      d32[x] = s32[x];
++#else
++   memcpy(dst, src, (size_t)width_pixels * 4);
++#endif
++}
++
++static void
++wsi_win32_wait_vsync(struct wsi_win32_swapchain *chain)
++{
++   struct wsi_win32 *wsi = chain->wsi;
++   if (wsi->vsync.DwmFlush) {
++      BOOL dwm_enabled = FALSE;
++      if (!wsi->vsync.DwmIsCompositionEnabled ||
++          (SUCCEEDED(wsi->vsync.DwmIsCompositionEnabled(&dwm_enabled)) && dwm_enabled)) {
++         if (SUCCEEDED(wsi->vsync.DwmFlush()))
++            return;
++      }
++   }
++   Sleep(1);
++}
++
+ static VkResult
+ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+                         uint32_t image_index,
+@@ -861,32 +989,48 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+ 
+    assert(image->state == WSI_IMAGE_DRAWING);
+ 
++   if (chain->status != VK_SUCCESS) {
++      wsi_win32_set_image_idle(chain, image);
++      return chain->status;
++   }
++
++   VkResult extent_status = wsi_win32_check_window_extent(chain);
++   if (extent_status != VK_SUCCESS) {
++      wsi_win32_set_image_idle(chain, image);
++      return extent_status;
++   }
++
+    if (chain->dxgi)
+       return wsi_win32_queue_present_dxgi(chain, image, damage);
+ 
+-   char *ptr = (char *)image->base.cpu_map;
+-   char *dptr = (char *)image->sw.ppvBits;
++   const uint8_t *ptr = (const uint8_t *)image->base.cpu_map;
++   uint8_t *dptr = (uint8_t *)image->sw.ppvBits;
+    /* 32-bit GDI bitmaps are BGRA. */
+-   const bool swap_rb = chain->base.image_info.create.format == VK_FORMAT_R8G8B8A8_UNORM;
++   const VkFormat fmt = chain->base.image_info.create.format;
++   const bool swap_rb = fmt == VK_FORMAT_R8G8B8A8_UNORM ||
++                        fmt == VK_FORMAT_R8G8B8A8_SRGB;
+ 
+    for (unsigned h = 0; h < chain->extent.height; h++) {
+-      if (swap_rb) {
+-         const uint32_t *src = (const uint32_t *)ptr;
+-         uint32_t *dst = (uint32_t *)dptr;
+-         for (unsigned w = 0; w < chain->extent.width; w++)
+-            dst[w] = (src[w] & 0xff00ff00) | ((src[w] >> 16) & 0xff) | ((src[w] & 0xff) << 16);
+-      } else {
+-         memcpy(dptr, ptr, chain->extent.width * 4);
+-      }
++      if (swap_rb)
++         wsi_win32_copy_row_swap_rb(dptr, ptr, chain->extent.width);
++      else
++         wsi_win32_copy_row_bgra(dptr, ptr, chain->extent.width);
+       dptr += image->sw.bmp_row_pitch;
+       ptr += image->base.row_pitches[0];
+    }
+-   if (!StretchBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height, image->sw.dc, 0, 0, chain->extent.width, chain->extent.height, SRCCOPY))
+-      chain->status = VK_ERROR_MEMORY_MAP_FAILED;
++   if (!BitBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height,
++               image->sw.dc, 0, 0, SRCCOPY)) {
++      chain->status = IsWindow(chain->wnd) ? VK_ERROR_OUT_OF_DATE_KHR
++                                           : VK_ERROR_SURFACE_LOST_KHR;
++   }
+ 
++   VkResult result = chain->status;
+    wsi_win32_set_image_idle(chain, image);
+ 
+-   return chain->status;
++   if (result == VK_SUCCESS && chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR)
++      wsi_win32_wait_vsync(chain);
++
++   return result;
+ }
+ 
+ /* Flip-model swapchains can't have sRGB formats, but sRGB views of their
+@@ -900,6 +1044,7 @@ get_dxgi_swapchain_format(VkFormat vk_format)
+    case VK_FORMAT_B8G8R8A8_SRGB:
+       return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case VK_FORMAT_R8G8B8A8_UNORM:
++   case VK_FORMAT_R8G8B8A8_SRGB:
+       return DXGI_FORMAT_R8G8B8A8_UNORM;
+    default:
+       return DXGI_FORMAT_UNKNOWN;
+@@ -1058,11 +1203,26 @@ wsi_win32_surface_create_swapchain(
+    chain->status = VK_SUCCESS;
+ 
+    chain->surface = surface;
++   chain->wnd = surface->base.hwnd;
+ 
+    if (image_params->image_type == WSI_IMAGE_TYPE_DXGI) {
+       result = wsi_win32_surface_create_swapchain_dxgi(surface, device, wsi, create_info, chain);
+       if (result != VK_SUCCESS)
+          goto fail;
++   } else {
++      if (!IsWindow(chain->wnd)) {
++         result = VK_ERROR_SURFACE_LOST_KHR;
++         goto fail;
++      }
++      if (create_info->imageExtent.width == 0 || create_info->imageExtent.height == 0) {
++         result = VK_ERROR_OUT_OF_DATE_KHR;
++         goto fail;
++      }
++      chain->chain_dc = GetDC(chain->wnd);
++      if (!chain->chain_dc) {
++         result = VK_ERROR_SURFACE_LOST_KHR;
++         goto fail;
++      }
+    }
+ 
+    for (uint32_t image = 0; image < num_images; image++) {
+@@ -1178,6 +1338,14 @@ wsi_win32_init_wsi(struct wsi_device *wsi_device,
+       }
+    }
+ 
++   wsi->vsync.dwmapi_mod = LoadLibraryW(L"dwmapi.dll");
++   if (wsi->vsync.dwmapi_mod) {
++      wsi->vsync.DwmIsCompositionEnabled =
++         (PFN_wsi_DwmIsCompositionEnabled)GetProcAddress(wsi->vsync.dwmapi_mod, "DwmIsCompositionEnabled");
++      wsi->vsync.DwmFlush =
++         (PFN_wsi_DwmFlush)GetProcAddress(wsi->vsync.dwmapi_mod, "DwmFlush");
++   }
++
+    wsi->base.get_support = wsi_win32_surface_get_support;
+    wsi->base.get_capabilities2 = wsi_win32_surface_get_capabilities2;
+    wsi->base.get_formats = wsi_win32_surface_get_formats;
+@@ -1209,6 +1377,8 @@ wsi_win32_finish_wsi(struct wsi_device *wsi_device,
+       wsi->dxgi.factory->Release();
+    if (wsi->dxgi.dcomp)
+       wsi->dxgi.dcomp->Release();
++   if (wsi->vsync.dwmapi_mod)
++      FreeLibrary(wsi->vsync.dwmapi_mod);
+ 
+    vk_free(alloc, wsi);
+ }

@@ -61,6 +61,7 @@
 #include "epi_smmu.hxx"
 #include "epi_gmu.hxx"
 #include "epi_zap.hxx"
+#include "epi_soc_profile.hxx"
 #include "epi_w2b.hxx"
 #include "epi_w3.hxx"
 #include "epi_w3c.hxx"
@@ -413,6 +414,11 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
     if (p==NULL) { return EPI_GMU_E_NOMEM; }
     g_GmuStepName=L"EpiGpuProbeStep";
     GmuBootTracesInit(p,VoteGx,Disp,W1,W2b);
+    const EPI_SOC_PROFILE* soc=EpiDefaultSocProfile();
+    for (ULONG i=0;i<RTL_NUMBER_OF(p->setup);++i)
+    {
+        if (p->setup[i].Reg==R_HFI_SFR_ADDR) { p->setup[i].Value=soc->GmuChipId; }
+    }
     EpiSetDword(Diag,L"GpuRsccWarmWake",0);
     EpiSetDword(Diag,L"GpuGmuKeepCx",0);
     EpiSetDword(Diag,L"GpuGmuFaultStatus",static_cast<ULONG>(STATUS_NOT_FOUND));
@@ -512,8 +518,9 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
     NTSTATUS st=STATUS_SUCCESS;
     BOOLEAN detached=FALSE;
     BOOLEAN smmuAttempted=FALSE, released=FALSE, rsccSaved=FALSE, rpmhStopIssued=FALSE, needRsccWake=FALSE;
-    const ULONGLONG bases[]={EPI_GMU_PAGE_C_PHYS,EPI_GMU_PAGE_A_PHYS,EPI_GMU_PAGE_B_PHYS,
-                             EPI_GMU_ITCM_PHYS_,EPI_GMU_DTCM_PHYS_,EPI_GMU_RSCC_PHYS};
+    const ULONGLONG gpuBase=soc->GpuBase;
+    const ULONGLONG bases[]={gpuBase+0x1F400ULL*4,gpuBase+0x1F800ULL*4,gpuBase+0x23800ULL*4,
+                             gpuBase+0x1B400ULL*4,gpuBase+0x1C400ULL*4,gpuBase+soc->RsccOffset};
     if (!GmuPlan(s,Fw,FwLen)) { result=EPI_GMU_E_FW; goto cleanup; }
     if (G1)
     {
@@ -546,7 +553,7 @@ ULONG EpiGmuBootTest(HANDLE Params, HANDLE Diag, volatile ULONG* Cc, const UCHAR
     { result=EPI_GMU_E_PRECOND; goto cleanup; }
     if (VoteGx)
     {
-        PHYSICAL_ADDRESS pa; pa.QuadPart=EPI_GMU_GBIF_PHYS;
+        PHYSICAL_ADDRESS pa; pa.QuadPart=gpuBase+0xF000ULL;
         s->Maps[6]=MmMapIoSpaceEx(pa,PAGE_SIZE,PAGE_READWRITE|PAGE_NOCACHE);
         pa.QuadPart=EPI_GMU_GCC_VOTE_PHYS;
         s->Maps[7]=MmMapIoSpaceEx(pa,PAGE_SIZE,(FastClock ? PAGE_READWRITE : PAGE_READONLY)|PAGE_NOCACHE);

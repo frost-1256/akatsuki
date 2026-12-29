@@ -118,9 +118,81 @@ static void TestSurface()
     CHECK(sizeof(EPI_SURFACE_TRAILER) == 16u && offsetof(EPI_SURFACE_TRAILER, Stamp) == 8u);
 }
 
+static void TestD3d12Backend()
+{
+    WCHAR dir[MAX_PATH] = {}, cfg[MAX_PATH] = {};
+    GetTempPathW(ARRAYSIZE(dir), dir);
+    swprintf_s(cfg, L"%sepi_umd_d3d12_test_%lu.cfg", dir, GetCurrentProcessId());
+    DeleteFileW(cfg);
+
+    // Missing file -> deny (false) by default.
+    CHECK(!EpiPickD3d12Backend(cfg, "epid3d12demo.exe"));
+    CHECK(!EpiPickD3d12Backend(cfg, "dwm.exe"));
+    CHECK(!EpiPickD3d12Backend(NULL, "epid3d12demo.exe"));
+    CHECK(!EpiPickD3d12Backend(L"", "epid3d12demo.exe"));
+    CHECK(!EpiPickD3d12Backend(cfg, NULL));
+    CHECK(!EpiPickD3d12Backend(cfg, ""));
+
+    // Empty D3d12Apps= -> deny (false).
+    WritePrivateProfileStringW(L"umd", L"D3d12Apps", L"", cfg);
+    CHECK(!EpiPickD3d12Backend(cfg, "epid3d12demo.exe"));
+    CHECK(!EpiPickD3d12Backend(cfg, "dwm.exe"));
+
+    // Whitespace / separators / none -> deny (false).
+    WritePrivateProfileStringW(L"umd", L"D3d12Apps", L" ; , \t", cfg);
+    CHECK(!EpiPickD3d12Backend(cfg, "epid3d12demo.exe"));
+    WritePrivateProfileStringW(L"umd", L"D3d12Apps", L"none", cfg);
+    CHECK(!EpiPickD3d12Backend(cfg, "epid3d12demo.exe"));
+
+    // Exact exe name matches case-insensitively (including full path) and denies others.
+    WritePrivateProfileStringW(L"umd", L"D3d12Apps", L"epid3d12demo.exe", cfg);
+    CHECK(EpiPickD3d12Backend(cfg, "epid3d12demo.exe"));
+    CHECK(EpiPickD3d12Backend(cfg, "EpiD3D12Demo.EXE"));
+    CHECK(EpiPickD3d12Backend(cfg, "C:\\tools\\EpiD3D12Demo.exe"));
+    CHECK(!EpiPickD3d12Backend(cfg, "dwm.exe"));
+    CHECK(!EpiPickD3d12Backend(cfg, "epid3d12demo.exe2"));
+
+    // Comma and semicolon-separated list.
+    WritePrivateProfileStringW(L"umd", L"D3d12Apps", L"epid3d12demo.exe, dx12cube.exe; test12.exe", cfg);
+    CHECK(EpiPickD3d12Backend(cfg, "epid3d12demo.exe"));
+    CHECK(EpiPickD3d12Backend(cfg, "DX12CUBE.EXE"));
+    CHECK(EpiPickD3d12Backend(cfg, "test12.exe"));
+    CHECK(!EpiPickD3d12Backend(cfg, "explorer.exe"));
+
+    // Wildcard * matches all processes.
+    WritePrivateProfileStringW(L"umd", L"D3d12Apps", L"*", cfg);
+    CHECK(EpiPickD3d12Backend(cfg, "epid3d12demo.exe"));
+    CHECK(EpiPickD3d12Backend(cfg, "dwm.exe"));
+    CHECK(EpiPickD3d12Backend(cfg, "explorer.exe"));
+
+    // Wildcard with exclusion: *,!dwm.exe excludes dwm.exe case-insensitively.
+    WritePrivateProfileStringW(L"umd", L"D3d12Apps", L"*,!dwm.exe", cfg);
+    CHECK(!EpiPickD3d12Backend(cfg, "dwm.exe"));
+    CHECK(!EpiPickD3d12Backend(cfg, "DWM.EXE"));
+    CHECK(EpiPickD3d12Backend(cfg, "epid3d12demo.exe"));
+    CHECK(EpiPickD3d12Backend(cfg, "explorer.exe"));
+
+    // ForceWarp=1 ALWAYS overrides D3d12Apps=* and explicit exe names to false.
+    WritePrivateProfileStringW(L"umd", L"D3d12Apps", L"*", cfg);
+    WritePrivateProfileStringW(L"umd", L"ForceWarp", L"1", cfg);
+    CHECK(!EpiPickD3d12Backend(cfg, "epid3d12demo.exe"));
+    CHECK(!EpiPickD3d12Backend(cfg, "dwm.exe"));
+
+    WritePrivateProfileStringW(L"umd", L"D3d12Apps", L"epid3d12demo.exe", cfg);
+    CHECK(!EpiPickD3d12Backend(cfg, "epid3d12demo.exe"));
+
+    // ForceWarp=0 restores D3d12Apps matching.
+    WritePrivateProfileStringW(L"umd", L"ForceWarp", L"0", cfg);
+    CHECK(EpiPickD3d12Backend(cfg, "epid3d12demo.exe"));
+    CHECK(!EpiPickD3d12Backend(cfg, "dwm.exe"));
+
+    DeleteFileW(cfg);
+}
+
 int main()
 {
     TestAppList();
+    TestD3d12Backend();
     TestLog();
     TestSurface();
     printf("umd_cfg_test: %d checks, %d failures\n", g_Checks, g_Fails);

@@ -365,6 +365,7 @@ static void EndRendering(EpiVkDevice* d)
     CloseSegment(d, EpiVkQcOcclusion);
     d->vk.CmdEndRendering(d->cmd);
     d->inRendering = false;
+    d->passMsrtssSamples = 0;
 }
 
 // Everything recorded so far happens before everything that follows.

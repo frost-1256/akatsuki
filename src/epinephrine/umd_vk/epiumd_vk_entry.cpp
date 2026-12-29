@@ -90,12 +90,14 @@ static HRESULT APIENTRY EpiVkGetCaps(D3D10DDI_HADAPTER, const D3D10_2DDIARG_GETC
         return S_OK;
     case D3D11DDICAPS_3DPIPELINESUPPORT:
         if (p->DataSize != sizeof(D3D11DDI_3DPIPELINESUPPORT_CAPS)) return E_UNEXPECTED;
-        // Feature levels 9_1 through 11_0. 11_1 needs UAV-only rendering with a forced sample count, minimum precision
-        // and other options that are not implemented; applications use them without asking once the level is there.
+        // Feature levels 9_1 through 11_1: 64 UAVs across all stages, LogicOp on non-float/non-sRGB color formats,
+        // CB offsetting & partial update, ClearView, UAV-only ForcedSampleCount, and TIR via MSRTSS (clamped to
+        // Adreno 642L's 4x max MSAA hardware limit). Shader min-precision stays 0 (optional for FL 11_1).
         static_cast<D3D11DDI_3DPIPELINESUPPORT_CAPS*>(p->pData)->Caps =
             D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0) |
             D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_1) |
             D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_11_0) |
+            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_11_1) |
             D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_9_1) |
             D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_9_2) |
             D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_9_3);

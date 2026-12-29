@@ -54,6 +54,10 @@ cl /nologo /EHsc /W4 /WX /std:c++17 /I"%~dp0." /Fo"%OUT%\\" /Fe"%OUT%\paging_tes
 if not "%errorlevel%"=="0" exit /b 1
 "%OUT%\paging_test.exe"
 if not "%errorlevel%"=="0" exit /b 1
+cl /nologo /EHsc /W4 /WX /std:c++17 /I"%~dp0." /Fo"%OUT%\\" /Fe"%OUT%\sparse_test.exe" "%~dp0sparse_test.cxx"
+if not "%errorlevel%"=="0" exit /b 1
+"%OUT%\sparse_test.exe"
+if not "%errorlevel%"=="0" exit /b 1
 cl /nologo /EHsc /W4 /WX /std:c++17 /I"%~dp0." /Fo"%OUT%\\" /Fe"%OUT%\reset_test.exe" "%~dp0reset_test.cxx"
 if not "%errorlevel%"=="0" exit /b 1
 "%OUT%\reset_test.exe"
@@ -79,4 +83,8 @@ if not "%errorlevel%"=="0" exit /b 1
 cl /nologo /EHsc /W4 /WX /std:c++17 /I"%~dp0." /I"%VK_INC%" /Fo"%OUT%\\" /Fe"%OUT%\pipeline_cache_test.exe" "%~dp0pipeline_cache_test.cxx"
 if not "%errorlevel%"=="0" exit /b 1
 "%OUT%\pipeline_cache_test.exe"
+if not "%errorlevel%"=="0" exit /b 1
+cl /nologo /EHsc /W4 /WX /std:c++17 /I"%~dp0." /Fo"%OUT%\\" /Fe"%OUT%\profile_test.exe" "%~dp0profile_test.cxx"
+if not "%errorlevel%"=="0" exit /b 1
+"%OUT%\profile_test.exe"
 exit /b %errorlevel%

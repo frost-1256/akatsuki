@@ -14,6 +14,10 @@
 // process) can only read the file when its ACL allows it, and get the default if it does not.
 #define EPI_VK_APPS_DEFAULT L"*"
 
+// umd.cfg D3d12Apps: same list syntax as VkApps, except default is empty (deny all) so inbox OS apps stay on WARP
+// D3D12 until explicitly opted in. ForceWarp=1 always overrides D3d12Apps to false.
+#define EPI_D3D12_APPS_DEFAULT L""
+
 static inline const WCHAR* EpiBaseName(const WCHAR* Path)
 {
     const WCHAR* base = Path;
@@ -50,6 +54,28 @@ static inline BOOL EpiAppListAllows(const WCHAR* List, const WCHAR* Exe)
         }
     }
     return (allowed || (exceptions && !names)) ? TRUE : FALSE;
+}
+
+static inline bool EpiPickD3d12Backend(const WCHAR* CfgPath, const char* ExeName)
+{
+    if (CfgPath == NULL || CfgPath[0] == 0 || ExeName == NULL || ExeName[0] == 0) { return false; }
+
+    WCHAR forceWarp[32] = {};
+    GetPrivateProfileStringW(L"umd", L"ForceWarp", L"", forceWarp, (DWORD)(sizeof(forceWarp) / sizeof(forceWarp[0])),
+                             CfgPath);
+    if (forceWarp[0] != 0 && wcstoul(forceWarp, NULL, 0) != 0) { return false; }
+
+    WCHAR list[512] = {};
+    GetPrivateProfileStringW(L"umd", L"D3d12Apps", EPI_D3D12_APPS_DEFAULT, list,
+                             (DWORD)(sizeof(list) / sizeof(list[0])), CfgPath);
+    if (list[0] == 0) { return false; }
+
+    WCHAR exeW[MAX_PATH] = {};
+    if (MultiByteToWideChar(CP_UTF8, 0, ExeName, -1, exeW, (int)(sizeof(exeW) / sizeof(exeW[0]))) <= 0)
+    {
+        return false;
+    }
+    return EpiAppListAllows(list, EpiBaseName(exeW)) != FALSE;
 }
 
 // Opens a log for one more line. A full file becomes OldPath, which replaces the previous one. INVALID_HANDLE_VALUE

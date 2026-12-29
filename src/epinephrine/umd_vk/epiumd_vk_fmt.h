@@ -346,16 +346,96 @@ static inline EpiVkNumeric EpiVkNumericKind(VkFormat f)
     }
 }
 
+static inline bool EpiVkSupportsLogicOp(VkFormat f)
+{
+    switch (f) {
+    case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8G8_UNORM:
+    case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16G16_UNORM: case VK_FORMAT_R16G16B16A16_UNORM:
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+    case VK_FORMAT_R5G6B5_UNORM_PACK16: case VK_FORMAT_A1R5G5B5_UNORM_PACK16: case VK_FORMAT_A4R4G4B4_UNORM_PACK16:
+    case VK_FORMAT_R8_SNORM: case VK_FORMAT_R8G8_SNORM: case VK_FORMAT_R8G8B8A8_SNORM:
+    case VK_FORMAT_R16_SNORM: case VK_FORMAT_R16G16_SNORM: case VK_FORMAT_R16G16B16A16_SNORM:
+    case VK_FORMAT_R8_UINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8B8A8_UINT:
+    case VK_FORMAT_R16_UINT: case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16B16A16_UINT:
+    case VK_FORMAT_R32_UINT: case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32B32_UINT: case VK_FORMAT_R32G32B32A32_UINT:
+    case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+    case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8B8A8_SINT:
+    case VK_FORMAT_R16_SINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16B16A16_SINT:
+    case VK_FORMAT_R32_SINT: case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32B32_SINT: case VK_FORMAT_R32G32B32A32_SINT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Channels of the formats that typed buffer UAVs and integer clears can have, from the lowest bit up
+enum class EpiVkChannel : uint8_t { None, Raw, Unorm, Snorm, Float };
+struct EpiVkTexelLayout { EpiVkChannel kind; uint8_t count; uint8_t bits[4]; };
+
+static inline EpiVkTexelLayout EpiVkGetTexelLayout(VkFormat f)
+{
+    const auto same = [](EpiVkChannel k, uint8_t n, uint8_t b) { return EpiVkTexelLayout{ k, n, { b, b, b, b } }; };
+    switch (f) {
+    case VK_FORMAT_R8_UINT:  case VK_FORMAT_R8_SINT:                  return same(EpiVkChannel::Raw, 1, 8);
+    case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:               return same(EpiVkChannel::Raw, 2, 8);
+    case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R8G8B8A8_SINT:       return same(EpiVkChannel::Raw, 4, 8);
+    case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT:                 return same(EpiVkChannel::Raw, 1, 16);
+    case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16_SINT:           return same(EpiVkChannel::Raw, 2, 16);
+    case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R16G16B16A16_SINT: return same(EpiVkChannel::Raw, 4, 16);
+    case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT: case VK_FORMAT_R32_SFLOAT: return same(EpiVkChannel::Raw, 1, 32);
+    case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32_SFLOAT: return same(EpiVkChannel::Raw, 2, 32);
+    case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT: case VK_FORMAT_R32G32B32A32_SFLOAT: return same(EpiVkChannel::Raw, 4, 32);
+    case VK_FORMAT_A2B10G10R10_UINT_PACK32:                           return { EpiVkChannel::Raw, 4, { 10, 10, 10, 2 } };
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:                          return { EpiVkChannel::Unorm, 4, { 10, 10, 10, 2 } };
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32:                           return { EpiVkChannel::Float, 3, { 11, 11, 10, 0 } };
+    case VK_FORMAT_R8_UNORM:                                          return same(EpiVkChannel::Unorm, 1, 8);
+    case VK_FORMAT_R8G8_UNORM:                                        return same(EpiVkChannel::Unorm, 2, 8);
+    case VK_FORMAT_R8G8B8A8_UNORM:                                    return same(EpiVkChannel::Unorm, 4, 8);
+    case VK_FORMAT_R16_UNORM:                                         return same(EpiVkChannel::Unorm, 1, 16);
+    case VK_FORMAT_R16G16_UNORM:                                      return same(EpiVkChannel::Unorm, 2, 16);
+    case VK_FORMAT_R16G16B16A16_UNORM:                                return same(EpiVkChannel::Unorm, 4, 16);
+    case VK_FORMAT_R8_SNORM:                                          return same(EpiVkChannel::Snorm, 1, 8);
+    case VK_FORMAT_R8G8_SNORM:                                        return same(EpiVkChannel::Snorm, 2, 8);
+    case VK_FORMAT_R8G8B8A8_SNORM:                                    return same(EpiVkChannel::Snorm, 4, 8);
+    case VK_FORMAT_R16_SNORM:                                         return same(EpiVkChannel::Snorm, 1, 16);
+    case VK_FORMAT_R16G16_SNORM:                                      return same(EpiVkChannel::Snorm, 2, 16);
+    case VK_FORMAT_R16G16B16A16_SNORM:                                return same(EpiVkChannel::Snorm, 4, 16);
+    case VK_FORMAT_R16_SFLOAT:                                        return same(EpiVkChannel::Float, 1, 16);
+    case VK_FORMAT_R16G16_SFLOAT:                                     return same(EpiVkChannel::Float, 2, 16);
+    case VK_FORMAT_R16G16B16A16_SFLOAT:                               return same(EpiVkChannel::Float, 4, 16);
+    default:                                                          return { EpiVkChannel::None, 0, {} };
+    }
+}
+
+static inline uint32_t EpiVkFloatToUint(float f, uint32_t bits)
+{
+    if (!(f > 0.0f)) return 0u;   // <= 0 and NaN become 0
+    if (bits >= 32u) return f >= 4294967040.0f ? 0xFFFFFFFFu : (uint32_t)f;
+    const uint32_t max = (1u << bits) - 1u;
+    return f >= (float)max ? max : (uint32_t)f;
+}
+
+static inline int32_t EpiVkFloatToSint(float f, uint32_t bits)
+{
+    if (!(f == f)) return 0;      // NaN becomes 0
+    if (bits >= 32u) return f <= -2147483648.0f ? INT32_MIN : f >= 2147483520.0f ? INT32_MAX : (int32_t)f;
+    const int32_t minVal = -(int32_t)(1u << (bits - 1u));
+    const int32_t maxVal = (int32_t)((1u << (bits - 1u)) - 1u);
+    return f <= (float)minVal ? minVal : f >= (float)maxVal ? maxVal : (int32_t)f;
+}
+
 // ClearRenderTargetView and ClearView pass floats, also for integer formats. Formats without alpha are read back as 1.
 static inline VkClearColorValue EpiVkClearColor(const EpiVkFormatInfo& fi, const FLOAT c[4])
 {
     VkClearColorValue v = {};
+    const EpiVkTexelLayout l = EpiVkGetTexelLayout(fi.vkFmt);
     switch (EpiVkNumericKind(fi.vkFmt)) {
     case EpiVkNumeric::Uint:
-        for (int i = 0; i < 4; ++i) v.uint32[i] = c[i] <= 0.0f ? 0u : c[i] >= 4294967040.0f ? 0xFFFFFFFFu : (uint32_t)c[i];
+        for (int i = 0; i < 4; ++i) v.uint32[i] = EpiVkFloatToUint(c[i], (uint32_t)i < l.count ? l.bits[i] : 32u);
         break;
     case EpiVkNumeric::Sint:
-        for (int i = 0; i < 4; ++i) v.int32[i] = c[i] <= -2147483648.0f ? INT32_MIN : c[i] >= 2147483520.0f ? INT32_MAX : (int32_t)c[i];
+        for (int i = 0; i < 4; ++i) v.int32[i] = EpiVkFloatToSint(c[i], (uint32_t)i < l.count ? l.bits[i] : 32u);
         break;
     default:
         for (int i = 0; i < 4; ++i) v.float32[i] = c[i];
@@ -404,45 +484,6 @@ static inline VkClearColorValue EpiVkClearUintColor(VkFormat f, const UINT c[4])
     return v;
 }
 
-// Channels of the formats that typed buffer UAVs can have, from the lowest bit up
-enum class EpiVkChannel : uint8_t { None, Raw, Unorm, Snorm, Float };
-struct EpiVkTexelLayout { EpiVkChannel kind; uint8_t count; uint8_t bits[4]; };
-
-static inline EpiVkTexelLayout EpiVkGetTexelLayout(VkFormat f)
-{
-    const auto same = [](EpiVkChannel k, uint8_t n, uint8_t b) { return EpiVkTexelLayout{ k, n, { b, b, b, b } }; };
-    switch (f) {
-    case VK_FORMAT_R8_UINT:  case VK_FORMAT_R8_SINT:                  return same(EpiVkChannel::Raw, 1, 8);
-    case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:               return same(EpiVkChannel::Raw, 2, 8);
-    case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R8G8B8A8_SINT:       return same(EpiVkChannel::Raw, 4, 8);
-    case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT:                 return same(EpiVkChannel::Raw, 1, 16);
-    case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16_SINT:           return same(EpiVkChannel::Raw, 2, 16);
-    case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R16G16B16A16_SINT: return same(EpiVkChannel::Raw, 4, 16);
-    case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT: case VK_FORMAT_R32_SFLOAT: return same(EpiVkChannel::Raw, 1, 32);
-    case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32_SFLOAT: return same(EpiVkChannel::Raw, 2, 32);
-    case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT: case VK_FORMAT_R32G32B32A32_SFLOAT: return same(EpiVkChannel::Raw, 4, 32);
-    case VK_FORMAT_A2B10G10R10_UINT_PACK32:                           return { EpiVkChannel::Raw, 4, { 10, 10, 10, 2 } };
-    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:                          return { EpiVkChannel::Unorm, 4, { 10, 10, 10, 2 } };
-    case VK_FORMAT_B10G11R11_UFLOAT_PACK32:                           return { EpiVkChannel::Float, 3, { 11, 11, 10, 0 } };
-    case VK_FORMAT_R8_UNORM:                                          return same(EpiVkChannel::Unorm, 1, 8);
-    case VK_FORMAT_R8G8_UNORM:                                        return same(EpiVkChannel::Unorm, 2, 8);
-    case VK_FORMAT_R8G8B8A8_UNORM:                                    return same(EpiVkChannel::Unorm, 4, 8);
-    case VK_FORMAT_R16_UNORM:                                         return same(EpiVkChannel::Unorm, 1, 16);
-    case VK_FORMAT_R16G16_UNORM:                                      return same(EpiVkChannel::Unorm, 2, 16);
-    case VK_FORMAT_R16G16B16A16_UNORM:                                return same(EpiVkChannel::Unorm, 4, 16);
-    case VK_FORMAT_R8_SNORM:                                          return same(EpiVkChannel::Snorm, 1, 8);
-    case VK_FORMAT_R8G8_SNORM:                                        return same(EpiVkChannel::Snorm, 2, 8);
-    case VK_FORMAT_R8G8B8A8_SNORM:                                    return same(EpiVkChannel::Snorm, 4, 8);
-    case VK_FORMAT_R16_SNORM:                                         return same(EpiVkChannel::Snorm, 1, 16);
-    case VK_FORMAT_R16G16_SNORM:                                      return same(EpiVkChannel::Snorm, 2, 16);
-    case VK_FORMAT_R16G16B16A16_SNORM:                                return same(EpiVkChannel::Snorm, 4, 16);
-    case VK_FORMAT_R16_SFLOAT:                                        return same(EpiVkChannel::Float, 1, 16);
-    case VK_FORMAT_R16G16_SFLOAT:                                     return same(EpiVkChannel::Float, 2, 16);
-    case VK_FORMAT_R16G16B16A16_SFLOAT:                               return same(EpiVkChannel::Float, 4, 16);
-    default:                                                          return { EpiVkChannel::None, 0, {} };
-    }
-}
-
 // Texel with the low bits of each value in its channel. Returns its size in bytes, 0 for formats without a layout.
 static inline UINT EpiVkTexelFromUint(VkFormat f, const UINT c[4], uint8_t out[16])
 {
@@ -459,13 +500,19 @@ static inline UINT EpiVkTexelFromUint(VkFormat f, const UINT c[4], uint8_t out[1
 static inline UINT EpiVkTexelFromFloat(VkFormat f, const FLOAT c[4], uint8_t out[16])
 {
     const EpiVkTexelLayout l = EpiVkGetTexelLayout(f);
+    const EpiVkNumeric num = EpiVkNumericKind(f);
     UINT raw[4] = {};
     for (UINT i = 0; i < l.count; ++i) {
         switch (l.kind) {
         case EpiVkChannel::Unorm: raw[i] = EpiVkToUnorm(c[i], l.bits[i]); break;
         case EpiVkChannel::Snorm: raw[i] = EpiVkToSnorm(c[i], l.bits[i]); break;
         case EpiVkChannel::Float: raw[i] = l.bits[i] == 16u ? EpiVkToSmallFloat(c[i], 10, true) : EpiVkToSmallFloat(c[i], l.bits[i] - 5u, false); break;
-        default:                  memcpy(&raw[i], &c[i], 4); break;   // 32-bit floats; the runtime refuses integer formats
+        case EpiVkChannel::Raw:
+            if (num == EpiVkNumeric::Uint) raw[i] = EpiVkFloatToUint(c[i], l.bits[i]);
+            else if (num == EpiVkNumeric::Sint) raw[i] = (uint32_t)EpiVkFloatToSint(c[i], l.bits[i]);
+            else memcpy(&raw[i], &c[i], 4);
+            break;
+        default: break;
         }
     }
     return EpiVkTexelFromUint(f, raw, out);

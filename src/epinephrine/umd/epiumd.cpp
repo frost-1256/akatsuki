@@ -99,7 +99,8 @@ static void EpiLogVerbose(_In_z_ _Printf_format_string_ const char* Fmt, ...)
 //             (section 9.21.91, epiumd_dev20.inc)
 // Shader, Options, Threading and Pipeline apply to the probes only; with Versions=4 the caps are WARP's.
 //   VkApps    processes that draw with the GPU through epiumd_vk.dll, see epi_umd_cfg.hxx (default * = all)
-//   ForceWarp 1 = no process does, whatever VkApps says (default 0)
+//   D3d12Apps processes that route OpenAdapter12 to epiumd12_vk.dll, see epi_umd_cfg.hxx (default empty = none)
+//   ForceWarp 1 = no process does, whatever VkApps / D3d12Apps say (default 0)
 // v105 (9.21.88): the runtime calls CalcPrivateDeviceSize / CreateDevice only when Shader has bit 0x2
 // (D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X); W-1c-2 starts on the WDDM 1.3 DDI.
 struct EPI_UMD_CFG
@@ -118,8 +119,11 @@ static UINT EpiCfgValue(const WCHAR* Key, UINT Default)
     return (UINT)wcstoul(s, NULL, 0);
 }
 
+static const WCHAR c_CfgPath[] = EPI_UMD_DIR L"umd.cfg";
 static SRWLOCK g_CfgLock = SRWLOCK_INIT;
+static HMODULE g_SelfMod = NULL;
 static HMODULE g_VkMod = NULL;
+static HMODULE g_Vk12Mod = NULL;
 
 static void EpiCfgRead()
 {
@@ -534,6 +538,65 @@ extern "C" HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER* p)
     return S_OK;
 }
 
+static HMODULE EpiLoadSiblingDll(const WCHAR* DllName)
+{
+    if (g_SelfMod == NULL) { return NULL; }
+    WCHAR path[MAX_PATH] = {};
+    const DWORD n = GetModuleFileNameW(g_SelfMod, path, ARRAYSIZE(path));
+    if (n == 0 || n >= ARRAYSIZE(path)) { return NULL; }
+    WCHAR* slash = wcsrchr(path, L'\\');
+    if (slash == NULL) { slash = wcsrchr(path, L'/'); }
+    if (slash == NULL) { return NULL; }
+    slash[1] = L'\0';
+    if (FAILED(StringCchCatW(path, ARRAYSIZE(path), DllName))) { return NULL; }
+    return LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+}
+
+// D3D12 entry point: opt-in router to epiumd12_vk.dll via [umd] D3d12Apps= in umd.cfg.
+// Non-opted-in processes fail immediately without loading any DLL so d3d12core.dll cleanly uses WARP D3D12.
+extern "C" HRESULT APIENTRY OpenAdapter12(void* pOpenAdapter)
+{
+    if (!EpiPickD3d12Backend(c_CfgPath, EpiCachedExeName())) { return E_FAIL; }
+    if (pOpenAdapter == NULL) { return E_INVALIDARG; }
+
+    InterlockedExchange(&g_LogLevel, (LONG)EpiReadLogLevel(c_CfgPath));
+
+    typedef HRESULT(APIENTRY * OPEN_VK12)(void*);
+    HMODULE m = static_cast<HMODULE>(InterlockedCompareExchangePointer(reinterpret_cast<PVOID*>(&g_Vk12Mod), NULL, NULL));
+    if (m == NULL)
+    {
+        HMODULE loaded = LoadLibraryExW(L"epiumd12_vk.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (loaded == NULL) { loaded = EpiLoadSiblingDll(L"epiumd12_vk.dll"); }
+        if (loaded == NULL)
+        {
+            loaded = LoadLibraryExW(L"C:\\Windows\\System32\\epiumd12_vk.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        }
+        if (loaded != NULL)
+        {
+            HMODULE prev = static_cast<HMODULE>(
+                InterlockedCompareExchangePointer(reinterpret_cast<PVOID*>(&g_Vk12Mod), loaded, NULL));
+            if (prev != NULL) { FreeLibrary(loaded); m = prev; }
+            else { m = loaded; }
+        }
+    }
+
+    OPEN_VK12 fn = (m != NULL) ? reinterpret_cast<OPEN_VK12>(GetProcAddress(m, "OpenAdapter12")) : NULL;
+    if (fn == NULL)
+    {
+        EpiLog("OpenAdapter12 epiumd12_vk.dll load/export failed (mod=%p err=%lu)", m, GetLastError());
+        return E_FAIL;
+    }
+
+    const HRESULT hr = fn(pOpenAdapter);
+    if (FAILED(hr))
+    {
+        EpiLog("OpenAdapter12 epiumd12_vk.dll -> 0x%08X (failing closed to WARP)", (UINT)hr);
+        return E_FAIL;
+    }
+    EpiLogVerbose("OpenAdapter12 epiumd12_vk.dll -> 0x%08X", (UINT)hr);
+    return hr;
+}
+
 // D3D9 entry point (UserModeDriverName is also read by the D3D9 runtime): logged and refused.
 extern "C" HRESULT APIENTRY OpenAdapter(D3DDDIARG_OPENADAPTER* p)
 {
@@ -546,6 +609,7 @@ BOOL WINAPI DllMain(HINSTANCE hInst, DWORD Reason, LPVOID Reserved)
     UNREFERENCED_PARAMETER(Reserved);
     if (Reason == DLL_PROCESS_ATTACH)
     {
+        g_SelfMod = hInst;
         DisableThreadLibraryCalls(hInst);
     }
     return TRUE;

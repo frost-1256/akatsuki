@@ -190,15 +190,19 @@ static NTSTATUS GmuHfiTables(GMU_TEST* S, HANDLE Params, volatile ULONG* Cc, GMU
     }
     GmuHfiQueues(S,T,1);
     // 59 dwords: header/counts, sixteen {GX vote, ACD, kHz}, four {CX vote, kHz}.
-    // Verified SM7325 (kodiak.dtsi + live cmd-db gfx.lvl/mx.lvl, G0_GPU_SURVEY §9.4/9.11):
-    //   GX 1: 315 MHz LOW_SVS (64)  vote 0x00400201  (opp-supported-hw 0x17)
-    //   GX 2: 450 MHz SVS     (128) vote 0x00800302  (opp-supported-hw 0x17)
-    //   GX 3: 550 MHz SVS_L1  (192) vote 0x00C00403  (opp-supported-hw 0x01/0x16, SM7325-AE Adreno 642L max)
-    ULONG perf[59]={}; perf[1]=4; perf[2]=2;
+    // Sourced from EpiDefaultSocProfile()->Opps[] (SM7325 verified OPPs:
+    //   GX 1: 315 MHz LOW_SVS (64)  vote 0x00400201
+    //   GX 2: 450 MHz SVS     (128) vote 0x00800302
+    //   GX 3: 550 MHz SVS_L1  (192) vote 0x00C00403).
+    const EPI_SOC_PROFILE* soc=EpiDefaultSocProfile();
+    const ULONG oppCount=(soc->OppCount<=EPI_SOC_MAX_OPPS && soc->OppCount<=15UL) ? soc->OppCount : 0UL;
+    ULONG perf[59]={}; perf[1]=oppCount+1UL; perf[2]=2;
     for (ULONG i=0;i<16;++i) { perf[4+i*3]=0xFFFFFFFF; }
-    perf[6]=0x00400201; perf[8]=315000;
-    perf[9]=0x00800302; perf[11]=450000;
-    perf[12]=0x00C00403; perf[14]=550000;
+    for (ULONG i=0;i<oppCount;++i)
+    {
+        perf[6+i*3]=soc->Opps[i].GxVote;
+        perf[8+i*3]=soc->Opps[i].FreqHz/1000UL;
+    }
     perf[53]=0x00400202; perf[54]=200000;
     st=GmuHfiExchange(S,Params,perf,RTL_NUMBER_OF(perf),4,1,0x710,T,&T->Messages[0]);
     T->Messages[0].Status=st; GmuHfiQueues(S,T,2);
@@ -220,19 +224,26 @@ static NTSTATUS GmuHfiTables(GMU_TEST* S, HANDLE Params, volatile ULONG* Cc, GMU
     T->Messages[3].Status=st; GmuHfiQueues(S,T,5);
     if (!NT_SUCCESS(st) || !VoteGx) { return st; }
     st=GmuHfiExtra(S,Params,T,4); if (!NT_SUCCESS(st)) { return st; }
-    ULONG vote[4]={0,1,1,0}; // ack_type=1, GX level 1 (315 MHz) for bring-up, BW level 0
+    const ULONG initBwVote=(oppCount>=1UL) ? soc->Opps[0].BwVote : 0UL;
+    ULONG vote[4]={0,1,1,initBwVote}; // ack_type=1, GX level 1 (lowest active OPP) for bring-up
     st=GmuHfiExchange(S,Params,vote,RTL_NUMBER_OF(vote),30,5,0x760,T,&T->Messages[4]);
     T->Messages[4].Status=st; GmuHfiQueues(S,T,6);
     if (NT_SUCCESS(st)) { S->PerfLevel=1; S->HfiSeq=7; }
     return st;
 }
 
-static const ULONG GmuMaxGxPerfLevel = 3UL;
+static inline ULONG GmuMaxGxPerfLevelFn(VOID)
+{
+    const ULONG n=EpiDefaultSocProfile()->OppCount;
+    return (n>=1UL && n<=EPI_SOC_MAX_OPPS) ? n : 1UL;
+}
+#define GmuMaxGxPerfLevel (GmuMaxGxPerfLevelFn())
 
 // Lightweight runtime GX OPP switch (GX_BW_PERF_VOTE id=30) with no registry writes.
 // Caller must invoke only when the CP ring is idle. Non-fatal on failure: caller keeps current clock.
 static NTSTATUS GmuHfiSetGxLevel(GMU_TEST* S, ULONG Level)
 {
+    const EPI_SOC_PROFILE* soc=EpiDefaultSocProfile();
     if (S==NULL || Level<1 || Level>GmuMaxGxPerfLevel) { return STATUS_INVALID_PARAMETER; }
     if (S->PerfFailed) { return STATUS_DEVICE_NOT_READY; }
     if (S->PerfLevel==Level) { return STATUS_SUCCESS; }
@@ -246,7 +257,8 @@ static NTSTATUS GmuHfiSetGxLevel(GMU_TEST* S, ULONG Level)
     S->HfiSeq=nextSeq;
 
     const ULONG mask=0x3FF;
-    const ULONG words[4]={(seq<<20)|(4UL<<8)|30UL, 1UL, Level, 0UL};
+    const ULONG bwVote=(Level<=soc->OppCount) ? soc->Opps[Level-1UL].BwVote : 0UL;
+    const ULONG words[4]={(seq<<20)|(4UL<<8)|30UL, 1UL, Level, bwVote};
     volatile ULONG* cmd=GmuHfiHeader(S,0);
     const ULONG read=cmd[10], write=cmd[11];
     if (cmd[3]!=0x400 || read>mask || write>mask || ((read|write)&3)!=0 ||

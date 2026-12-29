@@ -414,7 +414,7 @@ static void APIENTRY VkSetScissorRects(D3D10DDI_HDEVICE h, UINT num, UINT /*clea
 
 static void APIENTRY VkSetRenderTargets(D3D10DDI_HDEVICE h, const D3D10DDI_HRENDERTARGETVIEW* pRtvs, UINT numRtvs, UINT /*clearSlots*/,
                                         D3D10DDI_HDEPTHSTENCILVIEW hDsv, const D3D11DDI_HUNORDEREDACCESSVIEW* pUavs, const UINT* pCounts,
-                                        UINT uavStart, UINT numUavs, UINT /*uavRangeStart*/, UINT /*uavRangeSize*/)
+                                        UINT uavStart, UINT numUavs, UINT uavRangeStart, UINT uavRangeSize)
 {
     EpiVkDevice* d = Dev(h);
     EpiVkView* rtv[8] = {};
@@ -428,10 +428,17 @@ static void APIENTRY VkSetRenderTargets(D3D10DDI_HDEVICE h, const D3D10DDI_HREND
         d->dsv = dsv;
         d->dirty |= EpiVkDirtyPipeline;
     }
-    for (UINT i = 0; i < EPI_VK_UAV_SLOTS; ++i) {
-        if (i < uavStart || i >= uavStart + numUavs) Set(d, d->omUav[i], (EpiVkView*)nullptr, EpiVkDirtyBindings);
+    // [uavRangeStart, uavRangeStart + uavRangeSize) is the full window of updated UAV slots (including NULLs);
+    // slots outside that window (e.g. D3D11_KEEP_UNORDERED_ACCESS_VIEWS where uavRangeSize == 0) stay bound.
+    for (UINT i = 0; i < count; ++i) Set(d, d->omUav[i], (EpiVkView*)nullptr, EpiVkDirtyBindings);
+    const UINT setStart = std::min(uavStart, EPI_VK_UAV_SLOTS);
+    const UINT setEnd = setStart + std::min(numUavs, EPI_VK_UAV_SLOTS - setStart);
+    const UINT rngStart = std::min(uavRangeStart, EPI_VK_UAV_SLOTS);
+    const UINT rngEnd = rngStart + std::min(uavRangeSize, EPI_VK_UAV_SLOTS - rngStart);
+    for (UINT i = rngStart; i < rngEnd; ++i) {
+        if (i < setStart || i >= setEnd) Set(d, d->omUav[i], (EpiVkView*)nullptr, EpiVkDirtyBindings);
     }
-    SetUavs(d, d->omUav, uavStart, numUavs, pUavs, pCounts, EpiVkDirtyBindings);
+    SetUavs(d, d->omUav, setStart, setEnd - setStart, pUavs, pCounts, EpiVkDirtyBindings);
 }
 
 static void APIENTRY VkSoSetTargets(D3D10DDI_HDEVICE h, UINT num, UINT /*clear*/, const D3D10DDI_HRESOURCE* pBufs, const UINT* pOffsets)
@@ -734,10 +741,21 @@ static void CreateGraphicsPipeline(EpiVkDevice* d, const EpiVkPipeKey& key, EpiV
     const uint64_t t0 = NowUs();
     const VkResult vr = d->vk.CreateGraphicsPipelines(d->dev, d->pipeStore.cache, 1, &pi, nullptr, &e.pipeline);
     CountPipeline(d, vr, NowUs() - t0, fb, n);
+    e.msrtssSamples = key.msrtssSamples;
     if (vr != VK_SUCCESS) {
         e.pipeline = VK_NULL_HANDLE;
-        EpiVkLog("vkCreateGraphicsPipelines -> %d (stages=%u rtv=%u dsv=%u samples=%u)", (int)vr, n, key.rtvCount, (UINT)key.dsvFmt, key.samples);
+        EpiVkLog("vkCreateGraphicsPipelines -> %d (stages=%u rtv=%u dsv=%u samples=%u msrtss=%u)", (int)vr, n, key.rtvCount, (UINT)key.dsvFmt, key.samples, key.msrtssSamples);
     }
+}
+
+// Largest supported power-of-2 sample count bit <= requested (at least 1).
+static uint8_t ClampSampleCount(UINT requested, VkSampleCountFlags supported)
+{
+    uint8_t best = 1u;
+    for (uint32_t s = 1u; s <= 16u && s <= requested; s <<= 1u) {
+        if (supported & s) best = (uint8_t)s;
+    }
+    return best;
 }
 
 // Pipeline for the current state, or nullptr when nothing can be drawn with it
@@ -759,11 +777,15 @@ static EpiVkPipeEntry* GetPipeline(EpiVkDevice* d)
     key.topology = (uint32_t)d->topology;
     key.rtvCount = (uint8_t)d->rtvCount;
     key.samples = 1;
+    bool hasRtv = false;
+    bool allRtvMsrtss = true;
     for (UINT i = 0; i < d->rtvCount; ++i) {
         const EpiVkView* v = d->rtv[i];
         if (!HasImage(v)) continue;
+        hasRtv = true;
         key.rtvFmt[i] = v->fmtInfo.vkFmt;
         key.samples = (uint8_t)v->res->samples;
+        if (v->res->samples != 1u || !v->res->msrtssCapable) allRtvMsrtss = false;
         if (v->fmtInfo.isA8) key.a8Mask |= (uint8_t)(1u << i);
         if (v->fmtInfo.isX8) key.x8Mask |= (uint8_t)(1u << i);
     }
@@ -771,8 +793,20 @@ static EpiVkPipeEntry* GetPipeline(EpiVkDevice* d)
         key.dsvFmt = d->dsv->fmtInfo.vkFmt;
         key.samples = (uint8_t)d->dsv->res->samples;
         key.readOnlyDs = (uint8_t)((d->dsv->readOnlyDepth ? 1u : 0u) | (d->dsv->readOnlyStencil ? 2u : 0u));
-    } else if (PassSize(BoundTargets(d)).width == 0 && d->rast && d->rast->desc.ForcedSampleCount) {
-        key.samples = (uint8_t)d->rast->desc.ForcedSampleCount;
+    } else if (!hasRtv && d->rast && d->rast->desc.ForcedSampleCount) {
+        // UAV-only rendering with ForcedSampleCount (clamped to supported no-attachment sample counts).
+        key.samples = ClampSampleCount(d->rast->desc.ForcedSampleCount, d->limits.framebufferNoAttachmentsSampleCounts);
+    } else if (hasRtv && allRtvMsrtss && d->rast && d->rast->desc.ForcedSampleCount > 1u && d->hasMsrtss) {
+        // Target-Independent Rasterization (TIR) onto 1x RTV(s) without DSV via MSRTSS.
+        VkSampleCountFlags supported = d->limits.framebufferColorSampleCounts;
+        for (UINT i = 0; i < d->rtvCount; ++i) {
+            if (HasImage(d->rtv[i])) supported &= SampleCounts(d, d->rtv[i]->format);
+        }
+        const uint8_t ms = ClampSampleCount(d->rast->desc.ForcedSampleCount, supported);
+        if (ms > 1u) {
+            key.samples = ms;
+            key.msrtssSamples = ms;
+        }
     }
     key.sampleMask = EpiVkSampleMask(d->sampleMask, key.samples);
     key.dualSource = d->blend && d->blend->usesDualSource && d->feats.dualSrcBlend;
@@ -1051,6 +1085,7 @@ static EpiVkPrepared TryPrepareDraw(EpiVkDevice* d, EpiVkResource* indirect, boo
     if (d->dirty & EpiVkDirtyPipeline) d->pipe = GetPipeline(d);
     EpiVkPipeEntry* const e = d->pipe;
     if (!e || !e->pipeline) return EpiVkPrepared::Nothing;
+    if (d->inRendering && d->passMsrtssSamples != e->msrtssSamples) EndRendering(d);
 
     // Inside a pass, only a new binding or a shader that writes memory can bring a dependency on earlier commands.
     const uint32_t binds = EpiVkDirtyPipeline | EpiVkDirtyVertex | EpiVkDirtyBindings;
@@ -1085,7 +1120,7 @@ static EpiVkPrepared TryPrepareDraw(EpiVkDevice* d, EpiVkResource* indirect, boo
         if (UsesNeedBarrier(d) || (!d->inRendering && TargetsNeedBarrier(d, BoundTargets(d)))) Barrier(d);
         MarkUses(d);
     }
-    if (!d->inRendering && !StartPass(d, BoundTargets(d), nullptr, ViewportArea(d))) return EpiVkPrepared::Nothing;
+    if (!d->inRendering && !StartPass(d, BoundTargets(d), nullptr, ViewportArea(d), e->msrtssSamples)) return EpiVkPrepared::Nothing;
 
     if (e != d->boundPipe) d->vk.CmdBindPipeline(d->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, e->pipeline);
     if (newSet) d->vk.CmdBindDescriptorSets(d->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, e->layout, 0, 1, &set, 0, nullptr);

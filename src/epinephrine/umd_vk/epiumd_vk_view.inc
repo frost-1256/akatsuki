@@ -292,7 +292,7 @@ static bool TargetsNeedBarrier(const EpiVkDevice* d, const EpiVkTargets& t)
 }
 
 // Begins a render pass. The images are ready and no barrier is missing. `area` is only used without targets.
-static bool StartPass(EpiVkDevice* d, const EpiVkTargets& t, const EpiVkClear* clear, VkExtent2D area)
+static bool StartPass(EpiVkDevice* d, const EpiVkTargets& t, const EpiVkClear* clear, VkExtent2D area, uint8_t msrtssSamples = 0)
 {
     if (!EnsureCmd(d)) return false;
     ++d->passId;
@@ -336,7 +336,14 @@ static bool StartPass(EpiVkDevice* d, const EpiVkTargets& t, const EpiVkClear* c
     d->passWidth = s.width ? s.width : area.width;
     d->passHeight = s.width ? s.height : area.height;
     d->passLayers = s.width ? s.layers : 1u;
+    d->passMsrtssSamples = msrtssSamples;
     VkRenderingInfo ri = { VK_STRUCTURE_TYPE_RENDERING_INFO };
+    VkMultisampledRenderToSingleSampledInfoEXT msrtss = { VK_STRUCTURE_TYPE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_INFO_EXT };
+    if (msrtssSamples > 1u) {
+        msrtss.multisampledRenderToSingleSampledEnable = VK_TRUE;
+        msrtss.rasterizationSamples = (VkSampleCountFlagBits)msrtssSamples;
+        ri.pNext = &msrtss;
+    }
     ri.renderArea.extent = { d->passWidth, d->passHeight };
     ri.layerCount = d->passLayers;
     ri.colorAttachmentCount = t.count;
@@ -384,6 +391,7 @@ static void ClearTarget(EpiVkDevice* d, EpiVkView* v, const EpiVkClear& c, const
     const EpiVkTargets targets = BoundTargets(d);
     const EpiVkPassSize s = PassSize(targets);
     if (bound && s.width == width && s.height == height && s.layers == v->layerCount) {
+        if (d->inRendering && d->passMsrtssSamples != 0) EndRendering(d);
         if (!d->inRendering) {
             const EpiVkClear* atStart = numRects ? nullptr : &c;
             ReserveQuerySlots(d);
@@ -424,27 +432,56 @@ static void APIENTRY VkClearDsv(D3D10DDI_HDEVICE hDev, D3D10DDI_HDEPTHSTENCILVIE
     if (flags & D3D10_DDI_CLEAR_DEPTH) c.aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
     if (flags & D3D10_DDI_CLEAR_STENCIL) c.aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
     c.aspects &= v->fmtInfo.aspect;
-    c.value.depthStencil = { std::min(1.0f, std::max(0.0f, depth)), stencil };
+    const float clampedDepth = (depth == depth) ? std::min(1.0f, std::max(0.0f, depth)) : 0.0f;
+    c.value.depthStencil = { clampedDepth, stencil };
     if (c.aspects) ClearTarget(d, v, c, nullptr, 0);
 }
 
-// Fills the part of a buffer that a view covers with one texel.
-static void ClearBufferView(EpiVkDevice* d, EpiVkView* v, const uint8_t* texel, UINT texelBytes)
+// Fills the part of a buffer that a view (and optional 1D rects) covers with one texel.
+static void ClearBufferView(EpiVkDevice* d, EpiVkView* v, const uint8_t* texel, UINT texelBytes,
+                            const D3D10_DDI_RECT* rects = nullptr, UINT numRects = 0)
 {
     const EpiVkByteRange r = ViewRange(v);
     EpiVkResBody& b = v->res->b;
-    const uint64_t bytes = r.bytes / texelBytes * texelBytes;
-    if (bytes == 0) return;
+    const uint64_t totalElems = r.bytes / texelBytes;
+    if (totalElems == 0) return;
+
+    struct Span { uint64_t byteOff, byteLen; };
+    std::vector<Span> spans;
+    uint64_t maxSpanBytes = 0;
+    if (numRects == 0 || !rects) {
+        const uint64_t bytes = totalElems * texelBytes;
+        spans.push_back({ 0, bytes });
+        maxSpanBytes = bytes;
+    } else {
+        for (UINT i = 0; i < numRects; ++i) {
+            if (rects[i].top > 0 || rects[i].bottom < 1) continue;
+            const int64_t l = std::max<int64_t>(0, rects[i].left);
+            const int64_t rr = std::min<int64_t>((int64_t)totalElems, rects[i].right);
+            if (rr <= l) continue;
+            const uint64_t byteOff = (uint64_t)l * texelBytes;
+            const uint64_t byteLen = (uint64_t)(rr - l) * texelBytes;
+            spans.push_back({ byteOff, byteLen });
+            maxSpanBytes = std::max(maxSpanBytes, byteLen);
+        }
+        if (spans.empty()) return;
+    }
+
     // A chunk with many texels, whose size is a multiple of all texel sizes
-    const uint64_t chunk = std::min<uint64_t>(bytes, 48u * 1024u);
+    const uint64_t chunk = std::min<uint64_t>(maxSpanBytes, 48u * 1024u);
     uint64_t off = 0;
     uint8_t* p = RingAlloc(d, chunk, 64u, &off);
     if (!p) return;
     for (uint64_t i = 0; i < chunk; ++i) p[i] = texel[i % texelBytes];
     if (!BeginTransfer(d, &b.use, nullptr)) return;
     Touch(d, b, true);
+    ++d->cntClears;
     std::vector<VkBufferCopy> c;
-    for (uint64_t at = 0; at < bytes; at += chunk) c.push_back({ off, b.store.offset + r.offset + at, std::min(chunk, bytes - at) });
+    for (const Span& sp : spans) {
+        for (uint64_t at = 0; at < sp.byteLen; at += chunk) {
+            c.push_back({ off, b.store.offset + r.offset + sp.byteOff + at, std::min(chunk, sp.byteLen - at) });
+        }
+    }
     d->vk.CmdCopyBuffer(d->cmd, d->ring.buf, b.store.buf, (uint32_t)c.size(), c.data());
 }
 
@@ -490,7 +527,7 @@ static void ClearUavFloat(EpiVkDevice* d, EpiVkView* v, const FLOAT value[4], co
     }
     uint8_t texel[16] = {};
     const UINT bytes = EpiVkTexelFromFloat(v->fmtInfo.vkFmt, value, texel);
-    if (bytes) ClearBufferView(d, v, texel, bytes);
+    if (bytes) ClearBufferView(d, v, texel, bytes, rects, numRects);
 }
 
 static void APIENTRY VkClearUavFloat(D3D10DDI_HDEVICE hDev, D3D11DDI_HUNORDEREDACCESSVIEW hUav, const FLOAT value[4])
@@ -512,6 +549,14 @@ static void APIENTRY VkClearView(D3D10DDI_HDEVICE hDev, D3D11DDI_HANDLETYPE view
         EpiVkClear c = { v, VK_IMAGE_ASPECT_COLOR_BIT, {} };
         c.value.color = EpiVkClearColor(v->fmtInfo, color);
         ClearTarget(d, v, c, pRects, numRects);
+    } else if (viewType == D3D10DDI_HT_DEPTHSTENCILVIEW) {
+        const VkImageAspectFlags aspect = v->fmtInfo.aspect & VK_IMAGE_ASPECT_DEPTH_BIT;
+        if (aspect) {
+            const float depth = (color[0] == color[0]) ? std::min(1.0f, std::max(0.0f, color[0])) : 0.0f;
+            EpiVkClear c = { v, aspect, {} };
+            c.value.depthStencil = { depth, 0 };
+            ClearTarget(d, v, c, pRects, numRects);
+        }
     } else if (viewType == D3D11DDI_HT_UNORDEREDACCESSVIEW) {
         ClearUavFloat(d, v, color, pRects, numRects);
     }

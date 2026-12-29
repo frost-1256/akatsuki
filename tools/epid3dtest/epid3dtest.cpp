@@ -1532,6 +1532,9 @@ static void TestCaps()
     if (SUCCEEDED(g_Dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &o, sizeof(o))))
         printf("    logicop %d uavonly %d discard %d cbpartial %d cboffset %d mapcb %d mapsrv %d fssample %d clearview %d\n", o.OutputMergerLogicOp, o.UAVOnlyRenderingForcedSampleCount, o.DiscardAPIsSeenByDriver,
                o.ConstantBufferPartialUpdate, o.ConstantBufferOffsetting, o.MapNoOverwriteOnDynamicConstantBuffer, o.MapNoOverwriteOnDynamicBufferSRV, o.MultisampleRTVWithForcedSampleCountOne, o.ClearView);
+    D3D11_FEATURE_DATA_D3D11_OPTIONS1 o1 = {};
+    if (SUCCEEDED(g_Dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS1, &o1, sizeof(o1))))
+        printf("    opts1: tiled %d minmax %d cleardepth %d mapdef %d\n", (int)o1.TiledResourcesTier, o1.MinMaxFiltering, o1.ClearViewAlsoSupportsDepthOnlyFormats, o1.MapOnDefaultBuffers);
 }
 
 static void TestManyObjects()
@@ -1728,6 +1731,468 @@ static void TestTearing()
     TearingRun("blt", DXGI_SWAP_EFFECT_DISCARD, 1, 3);
 }
 
+// ---- Tests: D3D11 Feature Level 11_1 ----
+
+static void TestFl111Caps()
+{
+    EXPECT(g_Level == D3D_FEATURE_LEVEL_11_1, "feature level is 0x%X, not 11_1 (0x%X)", (UINT)g_Level, (UINT)D3D_FEATURE_LEVEL_11_1);
+    D3D11_FEATURE_DATA_D3D11_OPTIONS o = {};
+    HR(g_Dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &o, sizeof(o)));
+    EXPECT(o.ConstantBufferOffsetting != FALSE, "ConstantBufferOffsetting is FALSE");
+    EXPECT(o.ConstantBufferPartialUpdate != FALSE, "ConstantBufferPartialUpdate is FALSE");
+    EXPECT(o.OutputMergerLogicOp != FALSE, "OutputMergerLogicOp is FALSE");
+    EXPECT(o.ClearView != FALSE, "ClearView is FALSE");
+    EXPECT(o.UAVOnlyRenderingForcedSampleCount != FALSE, "UAVOnlyRenderingForcedSampleCount is FALSE");
+    EXPECT(o.SAD4ShaderInstructions != FALSE, "SAD4ShaderInstructions is FALSE");
+
+    const struct { DXGI_FORMAT fmt; bool wantLogicOp; const char* name; } fmts[] = {
+        { DXGI_FORMAT_R8G8B8A8_UINT, true, "RGBA8_UINT" },
+        { DXGI_FORMAT_R16G16B16A16_FLOAT, false, "RGBA16_FLOAT" },
+        { DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, false, "RGBA8_SRGB" },
+    };
+    for (const auto& f : fmts) {
+        D3D11_FEATURE_DATA_FORMAT_SUPPORT2 s2 = { f.fmt, 0 };
+        HR(g_Dev->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &s2, sizeof(s2)));
+        const bool has = (s2.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP) != 0;
+        EXPECT(has == f.wantLogicOp, "%s LogicOp support is %d, expected %d", f.name, (int)has, (int)f.wantLogicOp);
+    }
+}
+
+static void TestFl111CbOffset()
+{
+    ComPtr<ID3D11DeviceContext1> c1;
+    HR(g_Ctx.As(&c1));
+
+    Shaders s;
+    if (!Load(s, "cbuffer VsCb : register(b0) { float4 rect; };\n"
+                 "cbuffer PsCb : register(b0) { float4 col0; float4 col1; };\n"
+                 "float4 vs(uint id : SV_VertexID) : SV_Position {\n"
+                 "  float2 q = float2(id & 1, id >> 1);\n"
+                 "  float2 p = lerp(rect.xy, rect.zw, q);\n"
+                 "  return float4(p.x * 2 - 1, 1 - p.y * 2, 0, 1);\n"
+                 "}\n"
+                 "float4 ps() : SV_Target { return col0 + col1; }")) return;
+
+    struct Slice { float v[16][4]; }; // 16 float4 constants = 256 bytes
+    static_assert(sizeof(Slice) == 256, "16 constants");
+    std::vector<Slice> init(6);
+    memset(init.data(), 0, init.size() * sizeof(Slice));
+    // Slice 0 (offset 0): rect [0, 0.25) x [0, 1]
+    init[0].v[0][0] = 0.0f; init[0].v[0][1] = 0.0f; init[0].v[0][2] = 0.25f; init[0].v[0][3] = 1.0f;
+    // Slice 1 (offset 16 constants): PS color for draw 0 = (1, 0, 0, 1)
+    init[1].v[0][0] = 1.0f; init[1].v[0][3] = 1.0f;
+    // Slice 2 (offset 32 constants): rect [0.25, 0.5) x [0, 1]
+    init[2].v[0][0] = 0.25f; init[2].v[0][1] = 0.0f; init[2].v[0][2] = 0.5f; init[2].v[0][3] = 1.0f;
+    // Slice 3 (offset 48 constants): PS color for draw 1 = (0, 0.5, 0.25, 1)
+    init[3].v[0][1] = 0.5f; init[3].v[1][2] = 0.25f; init[3].v[0][3] = 1.0f;
+    // Slice 5 (offset 80 constants): pre-populate col0 = (0, 0.5, 0, 1); col1 will be partially patched
+    init[5].v[0][1] = 0.5f; init[5].v[0][3] = 1.0f;
+
+    ComPtr<ID3D11Buffer> cb = Buffer(init, D3D11_BIND_CONSTANT_BUFFER);
+    Target t;
+    if (!MakeTarget(t, 16, 4)) return;
+    SetTarget(t);
+    Clear(t, 0, 0, 0, 0);
+    Bind(s, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+
+    ID3D11Buffer* b = cb.Get();
+    UINT vsFirst = 0, vsNum = 16, psFirst = 16, psNum = 16;
+    c1->VSSetConstantBuffers1(0, 1, &b, &vsFirst, &vsNum);
+    c1->PSSetConstantBuffers1(0, 1, &b, &psFirst, &psNum);
+    g_Ctx->Draw(4, 0); // x in [0, 4): red (255, 0, 0, 255)
+
+    // Non-zero offsets for both VS and PS
+    vsFirst = 32; psFirst = 48;
+    c1->VSSetConstantBuffers1(0, 1, &b, &vsFirst, &vsNum);
+    c1->PSSetConstantBuffers1(0, 1, &b, &psFirst, &psNum);
+    g_Ctx->Draw(4, 0); // x in [4, 8): (0, 128, 64, 255)
+
+    // Partial 16-byte UpdateSubresource1 (COPY_NO_OVERWRITE) into unused slices 4 & 5, preserving col0 in slice 5
+    const float newRect4[4] = { 0.5f, 0.0f, 0.75f, 1.0f };
+    const float newCol1[4] = { 0.25f, 0.0f, 0.75f, 0.0f };
+    const D3D11_BOX boxRect4 = { 1024, 0, 0, 1040, 1, 1 };
+    const D3D11_BOX boxCol1 = { 1280 + 16, 0, 0, 1280 + 32, 1, 1 };
+    c1->UpdateSubresource1(cb.Get(), 0, &boxRect4, newRect4, 0, 0, D3D11_COPY_NO_OVERWRITE);
+    c1->UpdateSubresource1(cb.Get(), 0, &boxCol1, newCol1, 0, 0, D3D11_COPY_NO_OVERWRITE);
+    vsFirst = 64; psFirst = 80;
+    c1->VSSetConstantBuffers1(0, 1, &b, &vsFirst, &vsNum);
+    c1->PSSetConstantBuffers1(0, 1, &b, &psFirst, &psNum);
+    g_Ctx->Draw(4, 0); // x in [8, 12): col0=(0,0.5,0,1) + col1=(0.25,0,0.75,0) = (64, 128, 191, 255)
+
+    // UpdateSubresource1 with COPY_DISCARD (slice 0) followed by COPY_NO_OVERWRITE (slice 1)
+    Slice s0 = {}, s1 = {};
+    s0.v[0][0] = 0.75f; s0.v[0][1] = 0.0f; s0.v[0][2] = 1.0f; s0.v[0][3] = 1.0f;
+    s1.v[0][0] = 0.0f; s1.v[0][1] = 0.25f; s1.v[0][2] = 1.0f; s1.v[0][3] = 1.0f;
+    const D3D11_BOX box0 = { 0, 0, 0, 256, 1, 1 };
+    const D3D11_BOX box1 = { 256, 0, 0, 512, 1, 1 };
+    c1->UpdateSubresource1(cb.Get(), 0, &box0, &s0, 0, 0, D3D11_COPY_DISCARD);
+    c1->UpdateSubresource1(cb.Get(), 0, &box1, &s1, 0, 0, D3D11_COPY_NO_OVERWRITE);
+    vsFirst = 0; psFirst = 16;
+    c1->VSSetConstantBuffers1(0, 1, &b, &vsFirst, &vsNum);
+    c1->PSSetConstantBuffers1(0, 1, &b, &psFirst, &psNum);
+    g_Ctx->Draw(4, 0); // x in [12, 16): (0, 64, 255, 255)
+
+    Image<UINT> img;
+    if (!Read(t.tex.Get(), 0, img)) return;
+    PIXEL(img, 1, 1, Rgba(255, 0, 0, 255));
+    PIXEL(img, 5, 1, Rgba(0, 128, 64, 255));
+    PIXEL(img, 9, 1, Rgba(64, 128, 191, 255));
+    PIXEL(img, 13, 1, Rgba(0, 64, 255, 255));
+
+    // Also verify sub-256-byte partial UpdateSubresource1 on a structured buffer
+    ComPtr<ID3D11Buffer> sb = Buffer(std::vector<UINT>({ 10, 20, 30, 40 }), D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4);
+    const UINT patch[2] = { 77, 88 };
+    const D3D11_BOX sbBox = { 4, 0, 0, 12, 1, 1 };
+    c1->UpdateSubresource1(sb.Get(), 0, &sbBox, patch, 0, 0, 0);
+    Image<UINT> iSb;
+    if (!Read(sb.Get(), 0, iSb)) return;
+    EXPECT(iSb.at(0, 0) == 10u && iSb.at(1, 0) == 77u && iSb.at(2, 0) == 88u && iSb.at(3, 0) == 40u,
+           "structured buffer partial UpdateSubresource1: got %u %u %u %u", iSb.at(0, 0), iSb.at(1, 0), iSb.at(2, 0), iSb.at(3, 0));
+}
+
+static void TestFl111LogicOp()
+{
+    ComPtr<ID3D11Device1> d1;
+    HR(g_Dev.As(&d1));
+
+    Shaders sUnorm, sUint;
+    const std::string srcUnorm = std::string(c_Fullscreen) +
+                                 "cbuffer C : register(b0) { float4 c; };\nfloat4 ps() : SV_Target { return c; }";
+    const std::string srcUint = std::string(c_Fullscreen) +
+                                "cbuffer C : register(b0) { uint4 c; };\nuint4 ps() : SV_Target { return c; }";
+    if (!Load(sUnorm, srcUnorm.c_str()) || !Load(sUint, srcUint.c_str())) return;
+
+    const struct { D3D11_LOGIC_OP op; const char* name; UINT (*fn)(UINT, UINT); } ops[] = {
+        { D3D11_LOGIC_OP_XOR, "XOR", [](UINT s, UINT d) { return s ^ d; } },
+        { D3D11_LOGIC_OP_AND, "AND", [](UINT s, UINT d) { return s & d; } },
+        { D3D11_LOGIC_OP_OR,  "OR",  [](UINT s, UINT d) { return s | d; } },
+    };
+
+    const UINT dstBytes[4] = { 0xAA, 0x55, 0xF0, 0x0F };
+    const UINT srcBytes[4] = { 0x33, 0xCC, 0x5A, 0xF0 };
+    const float dstF[4] = { dstBytes[0] / 255.0f, dstBytes[1] / 255.0f, dstBytes[2] / 255.0f, dstBytes[3] / 255.0f };
+    const float srcF[4] = { srcBytes[0] / 255.0f, srcBytes[1] / 255.0f, srcBytes[2] / 255.0f, srcBytes[3] / 255.0f };
+    ComPtr<ID3D11Buffer> cbF = Buffer(std::vector<float>(srcF, srcF + 4), D3D11_BIND_CONSTANT_BUFFER);
+    ComPtr<ID3D11Buffer> cbU = Buffer(std::vector<UINT>(srcBytes, srcBytes + 4), D3D11_BIND_CONSTANT_BUFFER);
+
+    for (const auto& o : ops) {
+        D3D11_BLEND_DESC1 bd = {};
+        bd.RenderTarget[0].BlendEnable = FALSE;
+        bd.RenderTarget[0].LogicOpEnable = TRUE;
+        bd.RenderTarget[0].LogicOp = o.op;
+        bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        ComPtr<ID3D11BlendState1> bs;
+        HR(d1->CreateBlendState1(&bd, &bs));
+
+        const UINT want = Rgba(o.fn(srcBytes[0], dstBytes[0]), o.fn(srcBytes[1], dstBytes[1]),
+                               o.fn(srcBytes[2], dstBytes[2]), o.fn(srcBytes[3], dstBytes[3]));
+
+        // R8G8B8A8_UNORM (hardware ROP supports UNORM logic ops; WARP leaves UNORM logic ops undefined/copy)
+        Target tUnorm;
+        if (!MakeTarget(tUnorm, 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM)) return;
+        SetTarget(tUnorm);
+        Clear(tUnorm, dstF[0], dstF[1], dstF[2], dstF[3]);
+        Bind(sUnorm);
+        g_Ctx->PSSetConstantBuffers(0, 1, cbF.GetAddressOf());
+        g_Ctx->OMSetBlendState(bs.Get(), nullptr, 0xFFFFFFFFu);
+        g_Ctx->Draw(3, 0);
+        Image<UINT> iUnorm;
+        if (!Read(tUnorm.tex.Get(), 0, iUnorm)) return;
+        if (!g_Warp) EXPECT(iUnorm.at(3, 3) == want, "UNORM %s: got %08X, want %08X", o.name, iUnorm.at(3, 3), want);
+
+        // R8G8B8A8_UINT
+        Target tUint;
+        if (!MakeTarget(tUint, 8, 8, DXGI_FORMAT_R8G8B8A8_UINT)) return;
+        SetTarget(tUint);
+        const float dstUintF[4] = { (float)dstBytes[0], (float)dstBytes[1], (float)dstBytes[2], (float)dstBytes[3] };
+        g_Ctx->ClearRenderTargetView(tUint.rtv.Get(), dstUintF);
+        Bind(sUint);
+        g_Ctx->PSSetConstantBuffers(0, 1, cbU.GetAddressOf());
+        g_Ctx->OMSetBlendState(bs.Get(), nullptr, 0xFFFFFFFFu);
+        g_Ctx->Draw(3, 0);
+        Image<UINT> iUint;
+        if (!Read(tUint.tex.Get(), 0, iUint)) return;
+        EXPECT(iUint.at(3, 3) == want, "UINT %s: got %08X, want %08X", o.name, iUint.at(3, 3), want);
+    }
+}
+
+static void TestFl111Uav64Keep()
+{
+    Shaders s;
+    if (!Load(s, "cbuffer C : register(b0) { uint passIdx; float3 color; };\n"
+                 "RWStructuredBuffer<uint> vsUav : register(u15);\n"
+                 "RWStructuredBuffer<uint> psUav : register(u16);\n"
+                 "float4 vs(uint id : SV_VertexID) : SV_Position {\n"
+                 "  vsUav[passIdx * 4 + id] = 0x1000u + passIdx * 0x100u + id;\n"
+                 "  return float4(id == 1 ? 3 : -1, id == 2 ? -3 : 1, 0, 1);\n"
+                 "}\n"
+                 "float4 ps(float4 p : SV_Position) : SV_Target {\n"
+                 "  if ((uint)p.x == 0 && (uint)p.y == 0) psUav[passIdx] = 0x2000u + passIdx * 0x10u;\n"
+                 "  return float4(color, 1);\n"
+                 "}")) return;
+
+    struct Params { UINT passIdx; float r, g, b; };
+    ComPtr<ID3D11Buffer> cb = Buffer(std::vector<Params>(1), D3D11_BIND_CONSTANT_BUFFER);
+    ComPtr<ID3D11Buffer> bufVs = Buffer(std::vector<UINT>(8, 0u), D3D11_BIND_UNORDERED_ACCESS, D3D11_USAGE_DEFAULT, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4);
+    ComPtr<ID3D11Buffer> bufPs = Buffer(std::vector<UINT>(4, 0u), D3D11_BIND_UNORDERED_ACCESS, D3D11_USAGE_DEFAULT, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4);
+    ComPtr<ID3D11UnorderedAccessView> uavVs, uavPs;
+    const CD3D11_UNORDERED_ACCESS_VIEW_DESC udVs(D3D11_UAV_DIMENSION_BUFFER, DXGI_FORMAT_UNKNOWN, 0, 8);
+    const CD3D11_UNORDERED_ACCESS_VIEW_DESC udPs(D3D11_UAV_DIMENSION_BUFFER, DXGI_FORMAT_UNKNOWN, 0, 4);
+    HR(g_Dev->CreateUnorderedAccessView(bufVs.Get(), &udVs, &uavVs));
+    HR(g_Dev->CreateUnorderedAccessView(bufPs.Get(), &udPs, &uavPs));
+
+    Target rtvA, rtvB;
+    if (!MakeTarget(rtvA, 8, 8) || !MakeTarget(rtvB, 8, 8)) return;
+    Clear(rtvA, 0, 0, 0, 0);
+    Clear(rtvB, 0, 0, 0, 0);
+
+    const D3D11_VIEWPORT vp = { 0, 0, 8, 8, 0, 1 };
+    g_Ctx->RSSetViewports(1, &vp);
+    Bind(s);
+    g_Ctx->VSSetConstantBuffers(0, 1, cb.GetAddressOf());
+    g_Ctx->PSSetConstantBuffers(0, 1, cb.GetAddressOf());
+
+    // Bind rtvA + UAVs at slots 15 and 16
+    ID3D11UnorderedAccessView* uavs[2] = { uavVs.Get(), uavPs.Get() };
+    g_Ctx->OMSetRenderTargetsAndUnorderedAccessViews(1, rtvA.rtv.GetAddressOf(), nullptr, 15, 2, uavs, nullptr);
+    const Params p0 = { 0, 1, 0, 0 };
+    g_Ctx->UpdateSubresource(cb.Get(), 0, nullptr, &p0, 0, 0);
+    g_Ctx->Draw(3, 0);
+
+    // Swap RTV to rtvB while preserving UAVs at slots 15 & 16 via D3D11_KEEP_UNORDERED_ACCESS_VIEWS
+    g_Ctx->OMSetRenderTargetsAndUnorderedAccessViews(1, rtvB.rtv.GetAddressOf(), nullptr, 0, D3D11_KEEP_UNORDERED_ACCESS_VIEWS, nullptr, nullptr);
+    const Params p1 = { 1, 0, 1, 0 };
+    g_Ctx->UpdateSubresource(cb.Get(), 0, nullptr, &p1, 0, 0);
+    g_Ctx->Draw(3, 0);
+
+    Image<UINT> iA, iB, iVs, iPs;
+    if (!Read(rtvA.tex.Get(), 0, iA) || !Read(rtvB.tex.Get(), 0, iB) ||
+        !Read(bufVs.Get(), 0, iVs) || !Read(bufPs.Get(), 0, iPs)) return;
+    PIXEL(iA, 2, 2, Rgba(255, 0, 0, 255));
+    PIXEL(iB, 2, 2, Rgba(0, 255, 0, 255));
+    for (UINT id = 0; id < 3; ++id) {
+        EXPECT(iVs.at(id, 0) == (0x1000u + id), "VS UAV pass 0 vert %u is 0x%X", id, iVs.at(id, 0));
+        EXPECT(iVs.at(4 + id, 0) == (0x1100u + id), "VS UAV pass 1 (after KEEP_UAVS) vert %u is 0x%X", id, iVs.at(4 + id, 0));
+    }
+    EXPECT(iPs.at(0, 0) == 0x2000u, "PS UAV pass 0 is 0x%X", iPs.at(0, 0));
+    EXPECT(iPs.at(1, 0) == 0x2010u, "PS UAV pass 1 (after KEEP_UAVS) is 0x%X", iPs.at(1, 0));
+}
+
+static void TestFl111ClearView()
+{
+    ComPtr<ID3D11DeviceContext1> c1;
+    HR(g_Ctx.As(&c1));
+
+    // 1. RTV partial rects + empty rect no-op
+    Target rtv;
+    if (!MakeTarget(rtv, 16, 16)) return;
+    const float red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 1 }, blue[4] = { 0, 0, 1, 1 };
+    c1->ClearView(rtv.rtv.Get(), red, nullptr, 0);
+    const D3D11_RECT rtvRects[2] = { { 2, 2, 6, 6 }, { 10, 10, 14, 14 } };
+    c1->ClearView(rtv.rtv.Get(), green, rtvRects, 2);
+    const D3D11_RECT emptyRect = { 4, 4, 4, 8 };
+    c1->ClearView(rtv.rtv.Get(), blue, &emptyRect, 1);
+    Image<UINT> iRtv;
+    if (!Read(rtv.tex.Get(), 0, iRtv)) return;
+    PIXEL(iRtv, 0, 0, Rgba(255, 0, 0, 255));
+    PIXEL(iRtv, 4, 4, Rgba(0, 255, 0, 255));
+    PIXEL(iRtv, 12, 12, Rgba(0, 255, 0, 255));
+    PIXEL(iRtv, 8, 8, Rgba(255, 0, 0, 255));
+
+    // 2. D32_FLOAT DSV ClearView with partial rect (optional D3D11.2 cap gated by ClearViewAlsoSupportsDepthOnlyFormats;
+    //    d3d11.dll only dispatches DSV ClearView to the UMD when TiledResourcesTier >= 1)
+    D3D11_FEATURE_DATA_D3D11_OPTIONS1 o1 = {};
+    if (SUCCEEDED(g_Dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS1, &o1, sizeof(o1))) &&
+        o1.ClearViewAlsoSupportsDepthOnlyFormats) {
+        const D3D11_TEXTURE2D_DESC dsvTd = { 8, 8, 1, 1, DXGI_FORMAT_D32_FLOAT, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_DEPTH_STENCIL, 0, 0 };
+        ComPtr<ID3D11Texture2D> dsvTex;
+        ComPtr<ID3D11DepthStencilView> dsv;
+        HR(g_Dev->CreateTexture2D(&dsvTd, nullptr, &dsvTex));
+        HR(g_Dev->CreateDepthStencilView(dsvTex.Get(), nullptr, &dsv));
+        const float dFull[4] = { 0.75f, 0, 0, 0 }, dPart[4] = { 0.25f, 0, 0, 0 };
+        c1->ClearView(dsv.Get(), dFull, nullptr, 0);
+        const D3D11_RECT dRect = { 2, 2, 6, 6 };
+        c1->ClearView(dsv.Get(), dPart, &dRect, 1);
+        Image<float> iDsv;
+        if (!Read(dsvTex.Get(), 0, iDsv)) return;
+        EXPECT(fabsf(iDsv.at(0, 0) - 0.75f) < 1e-4f, "DSV outside rect is %g, not 0.75", iDsv.at(0, 0));
+        EXPECT(fabsf(iDsv.at(4, 4) - 0.25f) < 1e-4f, "DSV inside rect is %g, not 0.25", iDsv.at(4, 4));
+    }
+
+    // 3. 2D Texture UAV ClearView (R8G8B8A8_UNORM + R32_UINT) full & partial rect
+    const D3D11_TEXTURE2D_DESC uavTd = { 16, 16, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, 0 };
+    ComPtr<ID3D11Texture2D> uavTex;
+    ComPtr<ID3D11UnorderedAccessView> uavTexView;
+    HR(g_Dev->CreateTexture2D(&uavTd, nullptr, &uavTex));
+    HR(g_Dev->CreateUnorderedAccessView(uavTex.Get(), nullptr, &uavTexView));
+    c1->ClearView(uavTexView.Get(), blue, nullptr, 0);
+    const D3D11_RECT texRect = { 4, 4, 12, 12 };
+    c1->ClearView(uavTexView.Get(), red, &texRect, 1);
+    Image<UINT> iUavTex;
+    if (!Read(uavTex.Get(), 0, iUavTex)) return;
+    PIXEL(iUavTex, 1, 1, Rgba(0, 0, 255, 255));
+    PIXEL(iUavTex, 8, 8, Rgba(255, 0, 0, 255));
+
+    // 4. Typed Buffer UAV ClearView (R32_UINT & R8G8B8A8_UNORM) with full, partial 1D rects & out-of-row no-op
+    ComPtr<ID3D11Buffer> bufU = Buffer(std::vector<UINT>(16, 0u), D3D11_BIND_UNORDERED_ACCESS);
+    ComPtr<ID3D11UnorderedAccessView> uavBufU;
+    const CD3D11_UNORDERED_ACCESS_VIEW_DESC bdU(D3D11_UAV_DIMENSION_BUFFER, DXGI_FORMAT_R32_UINT, 0, 16);
+    HR(g_Dev->CreateUnorderedAccessView(bufU.Get(), &bdU, &uavBufU));
+    const float uBase[4] = { 42.0f, 0, 0, 0 }, uPart[4] = { 1234.0f, 0, 0, 0 }, uNoop[4] = { 9999.0f, 0, 0, 0 };
+    c1->ClearView(uavBufU.Get(), uBase, nullptr, 0);
+    const D3D11_RECT bufRects[2] = { { 2, 0, 5, 1 }, { 10, 0, 14, 1 } };
+    c1->ClearView(uavBufU.Get(), uPart, bufRects, 2);
+    const D3D11_RECT emptyBufRect = { 6, 0, 6, 1 };
+    c1->ClearView(uavBufU.Get(), uNoop, &emptyBufRect, 1);
+    Image<UINT> iBufU;
+    if (!Read(bufU.Get(), 0, iBufU)) return;
+    for (UINT x = 0; x < 16; ++x) {
+        const UINT want = ((x >= 2 && x < 5) || (x >= 10 && x < 14)) ? 1234u : 42u;
+        EXPECT(iBufU.at(x, 0) == want, "R32_UINT buffer UAV[%u] is %u, not %u", x, iBufU.at(x, 0), want);
+    }
+
+    ComPtr<ID3D11Buffer> bufN = Buffer(std::vector<UINT>(16, 0u), D3D11_BIND_UNORDERED_ACCESS);
+    ComPtr<ID3D11UnorderedAccessView> uavBufN;
+    const CD3D11_UNORDERED_ACCESS_VIEW_DESC bdN(D3D11_UAV_DIMENSION_BUFFER, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 16);
+    HR(g_Dev->CreateUnorderedAccessView(bufN.Get(), &bdN, &uavBufN));
+    c1->ClearView(uavBufN.Get(), red, nullptr, 0);
+    const D3D11_RECT nRect = { 4, 0, 12, 1 };
+    c1->ClearView(uavBufN.Get(), green, &nRect, 1);
+    Image<UINT> iBufN;
+    if (!Read(bufN.Get(), 0, iBufN)) return;
+    PIXEL(iBufN, 0, 0, Rgba(255, 0, 0, 255));
+    PIXEL(iBufN, 6, 0, Rgba(0, 255, 0, 255));
+    PIXEL(iBufN, 15, 0, Rgba(255, 0, 0, 255));
+}
+
+static void TestFl111TirForcedSamples()
+{
+    ComPtr<ID3D11Device1> d1;
+    HR(g_Dev.As(&d1));
+
+    const auto makeRast = [&](UINT forcedSamples) -> ComPtr<ID3D11RasterizerState1> {
+        D3D11_RASTERIZER_DESC1 rd = {};
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = D3D11_CULL_NONE;
+        rd.DepthClipEnable = TRUE;
+        rd.ForcedSampleCount = forcedSamples;
+        ComPtr<ID3D11RasterizerState1> rs;
+        if (FAILED(d1->CreateRasterizerState1(&rd, &rs))) Fail("CreateRasterizerState1(ForcedSampleCount=%u)", forcedSamples);
+        return rs;
+    };
+
+    // Part 1 & 2: UAV-only rendering with ForcedSampleCount = 4 and ForcedSampleCount = 8 (clean clamp on 4x-max HW)
+    Shaders sUav;
+    if (!Load(sUav, "cbuffer C : register(b0) { float4 pxRect; };\n"
+                    "RWTexture2D<uint> outCov : register(u0);\n"
+                    "float4 vs(uint id : SV_VertexID) : SV_Position {\n"
+                    "  float2 q = float2(id & 1, id >> 1);\n"
+                    "  float2 p = lerp(pxRect.xy, pxRect.zw, q) / float2(16, 4);\n"
+                    "  return float4(p.x * 2 - 1, 1 - p.y * 2, 0, 1);\n"
+                    "}\n"
+                    "void ps(float4 pos : SV_Position, uint cov : SV_Coverage) {\n"
+                    "  outCov[uint2(pos.xy)] = countbits(cov);\n"
+                    "}")) return;
+
+    const D3D11_TEXTURE2D_DESC td = { 16, 4, 1, 1, DXGI_FORMAT_R32_UINT, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, 0 };
+    ComPtr<ID3D11Texture2D> covTex;
+    ComPtr<ID3D11UnorderedAccessView> covUav;
+    HR(g_Dev->CreateTexture2D(&td, nullptr, &covTex));
+    HR(g_Dev->CreateUnorderedAccessView(covTex.Get(), nullptr, &covUav));
+    ComPtr<ID3D11Buffer> cb = Buffer(std::vector<float>(4, 0.0f), D3D11_BIND_CONSTANT_BUFFER);
+
+    ComPtr<ID3D11RasterizerState1> rs0 = makeRast(0);
+    ComPtr<ID3D11RasterizerState1> rs4 = makeRast(4);
+    ComPtr<ID3D11RasterizerState1> rs8 = makeRast(8);
+    if (!rs0 || !rs4 || !rs8) return;
+
+    const D3D11_VIEWPORT vp = { 0, 0, 16, 4, 0, 1 };
+    g_Ctx->RSSetViewports(1, &vp);
+    Bind(sUav, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    g_Ctx->VSSetConstantBuffers(0, 1, cb.GetAddressOf());
+    g_Ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, 1, covUav.GetAddressOf(), nullptr);
+
+    const UINT zero4[4] = {};
+    g_Ctx->ClearUnorderedAccessViewUint(covUav.Get(), zero4);
+    g_Ctx->RSSetState(rs4.Get());
+    // Full quad over x=[0, 4) plus a sub-pixel strip x=[8.0, 8.45) that misses pixel center (8.5) but hits 2 of 4 samples
+    const float rFull[4] = { 0.0f, 0.0f, 4.0f, 4.0f };
+    const float rStrip[4] = { 8.0f, 0.0f, 8.45f, 4.0f };
+    g_Ctx->UpdateSubresource(cb.Get(), 0, nullptr, rFull, 0, 0);
+    g_Ctx->Draw(4, 0);
+    g_Ctx->UpdateSubresource(cb.Get(), 0, nullptr, rStrip, 0, 0);
+    g_Ctx->Draw(4, 0);
+
+    Image<UINT> iCov4;
+    if (!Read(covTex.Get(), 0, iCov4)) return;
+    EXPECT(iCov4.at(1, 1) == 4u, "UAV-only ForcedSampleCount=4 full pixel cov bits=%u, not 4", iCov4.at(1, 1));
+    EXPECT(iCov4.at(8, 1) >= 1u && iCov4.at(8, 1) < 4u, "UAV-only ForcedSampleCount=4 sub-pixel strip cov bits=%u, expected 1..3", iCov4.at(8, 1));
+    EXPECT(iCov4.at(12, 1) == 0u, "UAV-only ForcedSampleCount=4 uncovered pixel cov bits=%u, not 0", iCov4.at(12, 1));
+
+    // ForcedSampleCount = 8 (UAV-only): must succeed cleanly (8 on WARP, clamped to 4 on 4x-max Adreno 642L)
+    g_Ctx->ClearUnorderedAccessViewUint(covUav.Get(), zero4);
+    g_Ctx->RSSetState(rs8.Get());
+    g_Ctx->UpdateSubresource(cb.Get(), 0, nullptr, rFull, 0, 0);
+    g_Ctx->Draw(4, 0);
+    Image<UINT> iCov8;
+    if (!Read(covTex.Get(), 0, iCov8)) return;
+    EXPECT(iCov8.at(1, 1) == 4u || iCov8.at(1, 1) == 8u, "UAV-only ForcedSampleCount=8 full pixel cov bits=%u, expected 4 or 8", iCov8.at(1, 1));
+    EXPECT(iCov8.at(12, 1) == 0u, "UAV-only ForcedSampleCount=8 uncovered pixel cov bits=%u, not 0", iCov8.at(12, 1));
+
+    // Part 3: 1x RTV (no DSV) with ForcedSampleCount = 4 (Direct2D TIR pattern) + pass-split back to ForcedSampleCount = 0
+    Shaders sRtv;
+    if (!Load(sRtv, "cbuffer C : register(b0) { float4 pxRect; float4 col; };\n"
+                    "float4 vs(uint id : SV_VertexID) : SV_Position {\n"
+                    "  float2 q = float2(id & 1, id >> 1);\n"
+                    "  float2 p = lerp(pxRect.xy, pxRect.zw, q) / float2(16, 4);\n"
+                    "  return float4(p.x * 2 - 1, 1 - p.y * 2, 0, 1);\n"
+                    "}\n"
+                    "float4 ps(uint cov : SV_Coverage) : SV_Target {\n"
+                    "  return float4(col.r * (countbits(cov) / 4.0), col.g, col.b, 1);\n"
+                    "}")) return;
+    Shaders sRtv1x;
+    if (!Load(sRtv1x, "cbuffer C : register(b0) { float4 pxRect; float4 col; };\n"
+                      "float4 vs(uint id : SV_VertexID) : SV_Position {\n"
+                      "  float2 q = float2(id & 1, id >> 1);\n"
+                      "  float2 p = lerp(pxRect.xy, pxRect.zw, q) / float2(16, 4);\n"
+                      "  return float4(p.x * 2 - 1, 1 - p.y * 2, 0, 1);\n"
+                      "}\n"
+                      "float4 ps() : SV_Target { return col; }")) return;
+
+    struct RtvCb { float rect[4]; float col[4]; };
+    ComPtr<ID3D11Buffer> cbRtv = Buffer(std::vector<RtvCb>(1), D3D11_BIND_CONSTANT_BUFFER);
+    Target t;
+    if (!MakeTarget(t, 16, 4, DXGI_FORMAT_R8G8B8A8_UNORM)) return;
+    SetTarget(t, nullptr);
+    Clear(t, 0, 0, 0, 0);
+    Bind(sRtv, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    g_Ctx->VSSetConstantBuffers(0, 1, cbRtv.GetAddressOf());
+    g_Ctx->PSSetConstantBuffers(0, 1, cbRtv.GetAddressOf());
+    g_Ctx->RSSetState(rs4.Get());
+
+    const RtvCb drawFull = { { 0.0f, 0.0f, 4.0f, 4.0f }, { 1, 1, 0, 1 } };
+    g_Ctx->UpdateSubresource(cbRtv.Get(), 0, nullptr, &drawFull, 0, 0);
+    g_Ctx->Draw(4, 0);
+
+    const RtvCb drawStrip = { { 8.0f, 0.0f, 8.45f, 4.0f }, { 1, 0, 0, 1 } };
+    g_Ctx->UpdateSubresource(cbRtv.Get(), 0, nullptr, &drawStrip, 0, 0);
+    g_Ctx->Draw(4, 0);
+
+    // Switch back to ForcedSampleCount = 0 on the same 1x RTV (verifies MSRTSS -> normal pass split)
+    Bind(sRtv1x, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    g_Ctx->RSSetState(rs0.Get());
+    const RtvCb draw1x = { { 12.0f, 0.0f, 16.0f, 4.0f }, { 0, 0, 1, 1 } };
+    g_Ctx->UpdateSubresource(cbRtv.Get(), 0, nullptr, &draw1x, 0, 0);
+    g_Ctx->Draw(4, 0);
+
+    Image<UINT> iRtv;
+    if (!Read(t.tex.Get(), 0, iRtv)) return;
+    PIXEL(iRtv, 1, 1, Rgba(255, 255, 0, 255));
+    EXPECT((iRtv.at(8, 1) & 0xFFu) > 0u, "TIR 1x RTV ForcedSampleCount=4 sub-pixel strip not rasterized (pixel=%08X)", iRtv.at(8, 1));
+    PIXEL(iRtv, 5, 1, 0u);
+    PIXEL(iRtv, 13, 1, Rgba(0, 0, 255, 255));
+}
+
 // ---- Main ----
 
 static const struct { const char* name; void (*run)(); bool window = false; } c_Tests[] = {
@@ -1739,6 +2204,8 @@ static const struct { const char* name; void (*run)(); bool window = false; } c_
     { "render_to_texture", TestRenderToTexture }, { "geometry", TestGeometryShader }, { "tessellation", TestTessellation }, { "stream_output", TestStreamOutput }, { "compute", TestCompute },
     { "append_consume", TestAppendConsume }, { "pixel_uav", TestPixelUav }, { "clear_uav", TestClearUav }, { "indirect", TestIndirect }, { "queries", TestQueries },
     { "predication", TestPredication }, { "shared", TestShared }, { "many_objects", TestManyObjects },
+    { "fl11_1_caps", TestFl111Caps }, { "fl11_1_cb_offset", TestFl111CbOffset }, { "fl11_1_logic_op", TestFl111LogicOp },
+    { "fl11_1_uav_64_keep", TestFl111Uav64Keep }, { "fl11_1_clear_view", TestFl111ClearView }, { "fl11_1_tir_forced_samples", TestFl111TirForcedSamples },
     { "present", TestPresent, true }, { "tearing", TestTearing, true } };
 
 static HRESULT NewDevice(ComPtr<ID3D11Device>& dev, ComPtr<ID3D11DeviceContext>& ctx)

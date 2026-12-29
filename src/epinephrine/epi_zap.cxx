@@ -7,6 +7,7 @@
 #include "epi_hw.hxx"
 #endif
 #include "epi_zap.hxx"
+#include "epi_soc_profile.hxx"
 
 // Permanent after INIT succeeds (or a monitor session cannot be completed). No PAS shutdown/unload is attempted.
 static PVOID volatile ZapOwner=NULL;
@@ -123,7 +124,8 @@ NTSTATUS EpiZapQuery(HANDLE Params,HANDLE Diag,EPI_ZAP_QUERY_TRACE* T)
     RtlFillMemory(T,sizeof(*T),0xFF); T->Count=0; T->Status=STATUS_SUCCESS;
     const ULONGLONG functions[]={0x42000601,0xC2000601,0x42000601,0x42000601,0x42000601,0x42000601,
                                 0x42000207,0x42000207,0x42000207,0x42000207,0x42000207,0x42000207};
-    const ULONGLONG args[]={0x02000601,0x02000601,0x02000207,0x02000201,0x02000202,0x02000205,1,18,6,4,9,13};
+    const ULONGLONG pasId=EpiDefaultSocProfile()->ZapPasId;
+    const ULONGLONG args[]={0x02000601,0x02000601,0x02000207,0x02000201,0x02000202,0x02000205,1,18,6,4,9,pasId};
     for (ULONG i=0;i<12;++i)
     { T->Row[i].Function=functions[i]; T->Row[i].Arg=args[i]; T->Row[i].Calls=0; T->Row[i].Flags=0; }
     NTSTATUS st=ZapQuerySave(Diag,T);
@@ -187,12 +189,13 @@ NTSTATUS EpiZapQuery(HANDLE Params,HANDLE Diag,EPI_ZAP_QUERY_TRACE* T)
 static NTSTATUS ZapCall(HANDLE Diag,EPI_ZAP_TRACE* T,EPI_ZAP_CHECKPOINT Checkpoint,PVOID Context,
                         ULONG Index,ULONG Cmd,ULONG Info,ULONGLONG Arg1,ULONGLONG Arg2,ULONG Expected)
 {
+    const ULONGLONG pasId=EpiDefaultSocProfile()->ZapPasId;
     EPI_ZAP_CALL* C=&T->Call[Index];
-    C->Function=0x42000200ULL|Cmd; C->ArgInfo=Info; C->Args[0]=13; C->Args[1]=Arg1; C->Args[2]=Arg2;
+    C->Function=0x42000200ULL|Cmd; C->ArgInfo=Info; C->Args[0]=pasId; C->Args[1]=Arg1; C->Args[2]=Arg2;
     C->Calls=0; C->Interrupted=0; C->Busy=0; C->Completed=0;
     for (;;)
     {
-        EPI_SMC_REGS r={{C->Function,C->ArgInfo,13,Arg1,Arg2,0,0,0}};
+        EPI_SMC_REGS r={{C->Function,C->ArgInfo,pasId,Arg1,Arg2,0,0,0}};
         for (;;)
         {
             NTSTATUS st=ZapPoint(Diag,T,Checkpoint,Context,0x1420+Index*4);
@@ -206,7 +209,7 @@ static NTSTATUS ZapCall(HANDLE Diag,EPI_ZAP_TRACE* T,EPI_ZAP_CHECKPOINT Checkpoi
             ++C->Interrupted;
             if (C->Interrupted==1024) { return STATUS_IO_TIMEOUT; }
             // Keep args and the returned session ID, but resume with x0=1.
-            r.X[0]=1; r.X[1]=Info; r.X[2]=13; r.X[3]=Arg1; r.X[4]=Arg2; r.X[5]=0; r.X[7]=0;
+            r.X[0]=1; r.X[1]=Info; r.X[2]=pasId; r.X[3]=Arg1; r.X[4]=Arg2; r.X[5]=0; r.X[7]=0;
         }
         if (r.X[0]==static_cast<ULONGLONG>(-12LL))
         {

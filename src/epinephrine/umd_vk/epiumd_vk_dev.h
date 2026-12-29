@@ -144,6 +144,7 @@ struct EpiVkResource {
     UINT byteStride = 0;
     bool isBuffer = false;
     bool isStaging = false;       // staging texture: linear memory, no image
+    bool msrtssCapable = false;   // created with VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT
 
     D3D10_DDI_MAP mappedType = D3D10_DDI_MAP_WRITE;
     bool isMapped = false;
@@ -274,7 +275,7 @@ struct EpiVkPipeKey {
     VkFormat dsvFmt;
     uint8_t rtvCount, a8Mask, x8Mask, samples;
     uint8_t readOnlyDs;          // bit 0 depth, bit 1 stencil
-    uint8_t dualSource, pad[2];
+    uint8_t dualSource, msrtssSamples, pad;
     uint32_t vbStride[32];
 
     bool operator==(const EpiVkPipeKey& o) const { return memcmp(this, &o, sizeof(*this)) == 0; }
@@ -296,6 +297,7 @@ struct EpiVkPipeEntry {
     VkPipeline pipeline = VK_NULL_HANDLE;   // VK_NULL_HANDLE: creation failed, the draws are dropped
     std::vector<EpiVkShaderBinding> bindings;
     uint32_t viewports = 1;
+    uint8_t msrtssSamples = 0;
     bool hasXfb = false;
     bool writesUav = false;
 };
@@ -381,7 +383,7 @@ struct EpiVkDevice {
     VkPhysicalDeviceFeatures feats = {};
     VkPhysicalDeviceMemoryProperties memProps = {};
     EpiVkShaderCaps shaderCaps;
-    bool hasXfb = false, hasDivisor = false, hasCustomBorder = false;
+    bool hasXfb = false, hasDivisor = false, hasCustomBorder = false, hasMsrtss = false;
     uint32_t queueFamily = 0;
     VkDevice dev = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;
@@ -409,6 +411,7 @@ struct EpiVkDevice {
     uint64_t epoch = 1;         // starts again at every memory barrier
     uint64_t passId = 0;        // counts render passes
     UINT passWidth = 0, passHeight = 0, passLayers = 0;
+    uint8_t passMsrtssSamples = 0;
     EpiVkLatency latency;
     ULONGLONG latencyLogged = GetTickCount64();
 

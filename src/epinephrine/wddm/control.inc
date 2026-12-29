@@ -58,18 +58,75 @@ NTSTATUS APIENTRY EpiWddmRestartFromTimeout(IN_CONST_HANDLE hAdapter)
     return EpiRestartAdapter(W, TRUE);
 }
 
+static BOOLEAN EpiEscapeHasAdminPrivilege(VOID)
+{
+    return (ExGetPreviousMode() != UserMode ||
+            SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_LOAD_DRIVER_PRIVILEGE), UserMode))
+               ? TRUE
+               : FALSE;
+}
+
 NTSTATUS APIENTRY EpiWddmEscape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_ESCAPE p)
 {
     EPI_WDDM* W = EpiW(hAdapter);
     if (W == NULL) { return STATUS_DEVICE_NOT_READY; }
     EpiDdi(W, EpiDdiEscape);
+    if (p->pPrivateDriverData == NULL || p->PrivateDriverDataSize < 2u * sizeof(ULONG))
+    {
+        return STATUS_NOT_SUPPORTED;
+    }
+    const ULONG* hdr = static_cast<const ULONG*>(p->pPrivateDriverData);
+    if (hdr[0] != EPI_ESCAPE_MAGIC) { return STATUS_NOT_SUPPORTED; }
+    const ULONG op = hdr[1];
+
+    // Opportunistic C0 FOD HBM 10 s safety watchdog check on non-HBM escapes.
+    if (op != EPI_ESCAPE_PANEL_HBM && W->Bdd != NULL && W->Bdd->EpiDsiMut()->FodHbm.HbmActive != 0u)
+    {
+        (void)EpiDsiCheckFodHbmWatchdog(W->Bdd->EpiDsiMut());
+    }
+
+    if (op == EPI_ESCAPE_QUERY_GPU_INFO)
+    {
+        // Read-only hardware capabilities: accessible to any process including AppContainer/LPAC.
+        if (p->PrivateDriverDataSize < sizeof(EPI_ESCAPE_GPU_INFO))
+        {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        EPI_ESCAPE_GPU_INFO* info = static_cast<EPI_ESCAPE_GPU_INFO*>(p->pPrivateDriverData);
+        const EPI_SOC_PROFILE* soc = EpiDefaultSocProfile();
+        const EPI_PANEL_PROFILE* panel = EpiDefaultPanelProfile();
+        RtlZeroMemory(info, sizeof(*info));
+        info->Magic = EPI_ESCAPE_MAGIC;
+        info->Op = EPI_ESCAPE_QUERY_GPU_INFO;
+        info->StructVersion = EPI_ESCAPE_GPU_INFO_VERSION;
+        info->StructBytes = sizeof(EPI_ESCAPE_GPU_INFO);
+        info->ChipId = soc->ChipId;
+        info->GpuId = soc->GpuId;
+        info->GmemSizeBytes = soc->GmemSizeBytes;
+        info->CcuCount = soc->CcuCount;
+        info->GmemBase = soc->GmemBase;
+        info->VaBits = soc->VaBits;
+        info->MaxFreqHz = soc->MaxFreqHz;
+        info->Features = soc->Features;
+        info->SocId = soc->SocId;
+        info->PanelId = panel->PanelId;
+        if (soc->AdapterDesc != NULL)
+        {
+            SIZE_T i = 0;
+            for (; i + 1 < sizeof(info->AdapterName) && soc->AdapterDesc[i] != '\0'; ++i)
+            {
+                info->AdapterName[i] = soc->AdapterDesc[i];
+            }
+            info->AdapterName[i] = '\0';
+        }
+        return STATUS_SUCCESS;
+    }
+
     EPI_ESCAPE* e = static_cast<EPI_ESCAPE*>(p->pPrivateDriverData);
-    if (e == NULL || p->PrivateDriverDataSize != sizeof(*e)) { return STATUS_NOT_SUPPORTED; }
-    if (e->Magic != EPI_ESCAPE_MAGIC) { return STATUS_NOT_SUPPORTED; }
+    if (p->PrivateDriverDataSize != sizeof(*e)) { return STATUS_NOT_SUPPORTED; }
     if (e->Op == EPI_ESCAPE_WARM_RESTART)
     {
-        if (ExGetPreviousMode() == UserMode &&
-            !SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_LOAD_DRIVER_PRIVILEGE), UserMode))
+        if (!EpiEscapeHasAdminPrivilege())
         {
             return STATUS_ACCESS_DENIED;
         }
@@ -77,6 +134,20 @@ NTSTATUS APIENTRY EpiWddmEscape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_ESCA
         const NTSTATUS st = EpiWarmRestartLiveGpu(W, &warm);
         e->LastStatus = NT_SUCCESS(st) ? warm : st;
         e->Dropped = (NT_SUCCESS(st) && NT_SUCCESS(warm)) ? 1UL : 0UL;
+        return st;
+    }
+    if (e->Op == EPI_ESCAPE_PANEL_HBM)
+    {
+        if (!EpiEscapeHasAdminPrivilege())
+        {
+            return STATUS_ACCESS_DENIED;
+        }
+        if (W->Bdd == NULL) { return STATUS_DEVICE_NOT_READY; }
+        EPI_DSI* dsi = W->Bdd->EpiDsiMut();
+        const BOOLEAN enable = (e->Dropped != 0UL) ? TRUE : FALSE;
+        const NTSTATUS st = EpiDsiSetFodHbm(dsi, enable);
+        e->LastStatus = st;
+        e->Dropped = (dsi->FodHbm.HbmActive != 0u) ? 1UL : 0UL;
         return st;
     }
     if (e->Op != EPI_ESCAPE_CONTEXT_STATUS) { return STATUS_NOT_SUPPORTED; }

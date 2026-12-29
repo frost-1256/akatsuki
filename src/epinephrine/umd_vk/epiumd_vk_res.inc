@@ -401,7 +401,7 @@ static void APIENTRY VkResourceUpdateSubresourceUP(D3D10DDI_HDEVICE hDev, D3D10D
     if (!r || !pSysMem || PredicateSkips(d)) return;
     ++d->cntCopies;
     if (r->isBuffer) {
-        if (pBox && pBox->right <= pBox->left) return;
+        if (pBox && (pBox->left < 0 || pBox->right <= pBox->left || pBox->bottom <= pBox->top || pBox->back <= pBox->front)) return;
         const uint64_t off = pBox ? (uint64_t)pBox->left : 0u;
         UpdateBuffer(d, r, off, pBox ? (uint64_t)(pBox->right - pBox->left) : r->b.store.bytes, pSysMem, copyFlags);
     } else {
@@ -570,7 +570,7 @@ static void APIENTRY VkResourceCopyRegion(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOU
         CopySubresource(d, dst, dstSub, dstX, dstY, dstZ, src, srcSub, pSrcBox, false);
     } else if (!pSrcBox) {
         CopyBufferRange(d, dst, dstX, src, 0, src->b.store.bytes);
-    } else if (pSrcBox->right > pSrcBox->left) {
+    } else if (pSrcBox->left >= 0 && pSrcBox->right > pSrcBox->left && pSrcBox->bottom > pSrcBox->top && pSrcBox->back > pSrcBox->front) {
         CopyBufferRange(d, dst, dstX, src, (uint64_t)pSrcBox->left, (uint64_t)(pSrcBox->right - pSrcBox->left));
     }
 }

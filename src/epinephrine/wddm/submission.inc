@@ -291,6 +291,7 @@ NTSTATUS APIENTRY EpiWddmBuildPagingBuffer(IN_CONST_HANDLE hAdapter, IN_PDXGKARG
             EPI_COUNT(W, PtBad);
             break;
         }
+        if (u->NumPageTableEntries == 0) { break; }
         const ULONG n = u->Flags.Repeat ? 1 : u->NumPageTableEntries;
         const ULONG bytes = EPI_PREC_ALIGN((ULONG)(sizeof(EPI_PTE_REC) + n * sizeof(DXGK_PTE)));
         if (p->DmaSize < bytes) { return EpiPagingNoSpace(W); }
