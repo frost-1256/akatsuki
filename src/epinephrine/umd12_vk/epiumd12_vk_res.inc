@@ -15,13 +15,21 @@ static uint32_t FindMemType(const VkPhysicalDeviceMemoryProperties& mp, uint32_t
 
 static HRESULT WaitPagingFence(EpiVk12Device* d, HRESULT hr, UINT64 value)
 {
-    if (hr != E_PENDING || !d->hPagingFence || !d->kt->pfnWaitForSynchronizationObjectFromCpuCb) return hr;
+    const bool isPending = (hr == E_PENDING || hr == (HRESULT)0x00000103L);
+    if (!isPending && FAILED(hr)) return hr;
+    if (value == 0) return isPending ? S_OK : hr;
+    if (d->pagingFenceCpu && *d->pagingFenceCpu >= value) {
+        MemoryBarrier();
+        return S_OK;
+    }
+    if (!d->hPagingFence || !d->kt || !d->kt->pfnWaitForSynchronizationObjectFromCpuCb) return hr;
     D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU w = {};
     w.ObjectCount = 1;
     w.ObjectHandleArray = &d->hPagingFence;
     w.FenceValueArray = &value;
-    hr = d->kt->pfnWaitForSynchronizationObjectFromCpuCb(d->hRtDevice.handle, &w);
-    return SUCCEEDED(hr) ? S_OK : hr;
+    const HRESULT waitHr = d->kt->pfnWaitForSynchronizationObjectFromCpuCb(d->hRtDevice.handle, &w);
+    MemoryBarrier();
+    return SUCCEEDED(waitHr) ? S_OK : waitHr;
 }
 
 static HRESULT MakeKmdAllocResident(EpiVk12Device* d, D3DKMT_HANDLE hAlloc)
@@ -45,7 +53,8 @@ static HRESULT MapKmdGpuVa(EpiVk12Device* d, D3DKMT_HANDLE hAlloc, uint64_t byte
     m.hAllocation = hAlloc;
     m.SizeInPages = (bytes + 0xFFFu) / 0x1000u;
     m.Protection.Write = 1;
-    const HRESULT hr = WaitPagingFence(d, d->kt->pfnMapGpuVirtualAddressCb(d->hRtDevice.handle, &m), m.PagingFenceValue);
+    const HRESULT mapHr = d->kt->pfnMapGpuVirtualAddressCb(d->hRtDevice.handle, &m);
+    const HRESULT hr = WaitPagingFence(d, mapHr, m.PagingFenceValue);
     if (SUCCEEDED(hr)) *va = m.VirtualAddress;
     return hr;
 }

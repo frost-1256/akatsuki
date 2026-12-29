@@ -228,6 +228,17 @@ private:
     EPI_VSYNC m_Vsync;
     // Epinephrine: DSI0 DCS brightness (WP2b-5)
     EPI_DSI m_Dsi;
+    // Epinephrine (W-7b-2): Delayed Deep Standby (Device Parameters\EpiDeepStandbyDelaySec)
+    KSPIN_LOCK       m_DsDelayLock;
+    KTIMER           m_DsDelayTimer;
+    KDPC             m_DsDelayDpc;
+    KEVENT           m_DsDelayWorkIdle;
+    PIO_WORKITEM     m_DsDelayWorkItem;
+    ULONGLONG        m_DsDelayDeadline100Ns;
+    ULONG            m_DsDelayWorkGen;
+    BOOLEAN          m_DsDelayInitialized;
+    BOOLEAN          m_DsDelayMonitorD3;
+    BOOLEAN          m_DsDelayWorkQueued;
 public:
     NTSTATUS QueryInterface(_Inout_ PQUERY_INTERFACE pQueryInterface);
     NTSTATUS EpiBrightnessSet(UCHAR Percent);
@@ -236,6 +247,9 @@ public:
     NTSTATUS ControlInterrupt(DXGK_INTERRUPT_TYPE InterruptType, BOOLEAN EnableInterrupt);
     NTSTATUS GetScanLine(_Inout_ DXGKARG_GETSCANLINE* pGetScanLine);
     const EPI_VSYNC* GetVsync() const { return &m_Vsync; }
+    // Non-paged DPC/workitem bodies for delayed Deep Standby.
+    VOID EpiDsDelayTimerDpcRun(VOID);
+    VOID EpiDsDelayWorkItemRun(VOID);
     // W-1 full driver mode (epi_wddm.cxx). NULL in display-only mode and outside StartDevice..StopDevice.
     EPI_WDDM* m_Wddm;
     EPI_VSYNC* EpiVsyncMut() { return &m_Vsync; }
@@ -352,6 +366,12 @@ public:
 
 private:
     VOID CleanUp();
+
+    VOID EpiDsDelayInit(BOOLEAN AllocWorkItem);
+    BOOLEAN EpiDsDelayArm(VOID);
+    VOID EpiDsDelayCancel(BOOLEAN CountAsCancel);
+    VOID EpiDsDelayStop(VOID);
+    VOID EpiDsDelayExecuteCollapse(ULONG TokenGen);
 
     NTSTATUS CommonStart();
 

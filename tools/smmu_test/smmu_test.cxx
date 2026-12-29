@@ -9,6 +9,7 @@ static void Baseline() {
     mmio[0x28/4]=0x5511; mmio[0x3C/4]=0x24;
     cc[0x106C/4]=0x80000000; cc[0x100C/4]=1; gmu[0]=1; gmu[0x340/4]=0xC0;
     dropOffset=0xFFFFFFFF; dropAlways=false; syncTimeout=false; syncCb1Timeout=false; failAfter=-1;
+    fsrWritesCb0=0; fsrWritesCb1=0; gfsrWrites=0;
 }
 static ULONGLONG Walk(EPI_SMMU* c, ULONGLONG a) {
     // Independent descriptor walk using physical addresses, not implementation lookup.
@@ -264,6 +265,54 @@ int main() {
         assert(EpiSmmuEnable(c,cc,gmu)==0 && syncedAsids==0x12);
         syncedAsids=0;
         assert(EpiSmmuDisable(c)==0 && syncedAsids==0x12);
+        assert(EpiSmmuDestroy(c)==0 && allocations.size()==1);
+    }
+    // WDDM warm restart must clear stale W1C faults in CB0_FSR/CB1_FSR/sGFSR before enable completes,
+    // perform zero FSR/sGFSR writes on a clean cold boot (FORMAT=0x400 only), and preserve post-enable faults.
+    {
+        Baseline(); c=NewMapped(); assert(EpiSmmuConfigureWddm(c)==0);
+        mmio[0x10058/4]=0x400; mmio[0x11058/4]=0x400; mmio[0x48/4]=0;
+        assert(EpiSmmuEnable(c,cc,gmu)==0);
+        assert(fsrWritesCb0==0 && fsrWritesCb1==0 && gfsrWrites==0);
+        assert(mmio[0x10058/4]==0x400 && mmio[0x11058/4]==0x400 && mmio[0x48/4]==0);
+        assert(EpiSmmuVerifyWddmBoot(c)==0);
+        assert(EpiSmmuDisable(c)==0);
+
+        // Stale CB0_FSR only: clear CB0_FSR, leave CB1_FSR/sGFSR untouched (zero writes).
+        mmio[0x10058/4]=0x80000402; mmio[0x11058/4]=0x400; mmio[0x48/4]=0;
+        fsrWritesCb0=0; fsrWritesCb1=0; gfsrWrites=0;
+        assert(EpiSmmuEnable(c,cc,gmu)==0);
+        assert(fsrWritesCb0==1 && fsrWritesCb1==0 && gfsrWrites==0);
+        assert(mmio[0x10058/4]==0x400 && mmio[0x11058/4]==0x400 && mmio[0x48/4]==0);
+        assert(EpiSmmuQueryBankFault(c,0,&fsr,&far,&syn)==0 && fsr==0x400 && (fsr&EPI_SMMU_FSR_FAULT_MASK)==0);
+        assert(EpiSmmuQueryBankFault(c,1,&fsr,&far,&syn)==0 && fsr==0x400 && (fsr&EPI_SMMU_FSR_FAULT_MASK)==0);
+        assert(EpiSmmuVerifyWddmBoot(c)==0);
+        assert(EpiSmmuDisable(c)==0);
+
+        // Stale faults on CB0_FSR, CB1_FSR, and sGFSR: clear all before enable completes.
+        mmio[0x10058/4]=0x80000402; mmio[0x11058/4]=0x80000404; mmio[0x48/4]=0x80000002;
+        mmio[0x10060/4]=0x08ACF000; mmio[0x10064/4]=0; mmio[0x10068/4]=0x5678;
+        fsrWritesCb0=0; fsrWritesCb1=0; gfsrWrites=0;
+        assert(EpiSmmuEnable(c,cc,gmu)==0);
+        assert(fsrWritesCb0==1 && fsrWritesCb1==1 && gfsrWrites==1);
+        assert(mmio[0x10058/4]==0x400 && mmio[0x11058/4]==0x400 && mmio[0x48/4]==0);
+        assert(EpiSmmuQueryBankFault(c,0,&fsr,&far,&syn)==0 && fsr==0x400 && (fsr&EPI_SMMU_FSR_FAULT_MASK)==0);
+        assert(EpiSmmuQueryBankFault(c,1,&fsr,&far,&syn)==0 && fsr==0x400 && (fsr&EPI_SMMU_FSR_FAULT_MASK)==0);
+        ULONG gf[4]={0xFFFFFFFF,0xFFFFFFFF,0xFFFFFFFF,0xFFFFFFFF};
+        assert(EpiSmmuQueryGlobalFault(c,gf)==0 && gf[0]==0);
+        assert(EpiSmmuVerifyWddmBoot(c)==0);
+
+        // Faults injected AFTER EpiSmmuEnable must still be faithfully reported with zero query writes.
+        mmio[0x10058/4]=0x80000402; mmio[0x10060/4]=0x08ACF000; mmio[0x10064/4]=0; mmio[0x10068/4]=0x99;
+        mmio[0x11058/4]=0x402;      mmio[0x11060/4]=0x01020000; mmio[0x11064/4]=0; mmio[0x11068/4]=0xAA;
+        mmio[0x48/4]=0x2;
+        before=mmioWrites;
+        assert(EpiSmmuQueryFault(c,&fsr,&far,&syn)==0 && fsr==0x80000402 && far==0x08ACF000ULL && syn==0x99);
+        assert(EpiSmmuQueryBankFault(c,1,&fsr,&far,&syn)==0 && fsr==0x402 && far==0x01020000ULL && syn==0xAA);
+        assert(EpiSmmuQueryGlobalFault(c,gf)==0 && gf[0]==0x2);
+        assert(EpiSmmuVerifyWddmBoot(c)==STATUS_IO_DEVICE_ERROR);
+        assert(mmioWrites==before);
+        assert(EpiSmmuDisable(c)==0);
         assert(EpiSmmuDestroy(c)==0 && allocations.size()==1);
     }
     MmFreeNonCachedMemory(g_EpiPrrPage,Page);

@@ -70,12 +70,16 @@ inline ULONG READ_REGISTER_ULONG(volatile ULONG* p) {
     return *p;
 }
 static ULONG cb0Asids, syncedAsids;
+static ULONG fsrWritesCb0 = 0, fsrWritesCb1 = 0, gfsrWrites = 0;
 inline void WRITE_REGISTER_ULONG(volatile ULONG* p, ULONG v) {
     ++mmioWrites;
     if (dropOffset != 0xFFFFFFFF && p==mmio+dropOffset/4) {
         if (!dropAlways) dropOffset=0xFFFFFFFF;
         return;
     }
+    if (p==mmio+0x10058/4) { ++fsrWritesCb0; *p &= ~(v & 0xC00001FEUL); return; }
+    if (p==mmio+0x11058/4) { ++fsrWritesCb1; *p &= ~(v & 0xC00001FEUL); return; }
+    if (p==mmio+0x48/4)    { ++gfsrWrites;   *p &= ~v; return; }
     if (p==mmio+0x10610/4) cb0Asids=(cb0Asids<<4)|v;
     if (p==mmio+0x107F0/4) { syncedAsids=cb0Asids; cb0Asids=0; }
     *p=v;

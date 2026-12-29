@@ -37,6 +37,9 @@
 // refcounts explicitly and dxgkrnl never unexpectedly idles MDSS during VSync or static frames.
 #define EPI_POFX_COMP_TYPE_OTHER        5u
 
+// Maximum configurable delayed deep-standby timeout (seconds); 0 = immediate collapse.
+#define EPI_DEEP_STANDBY_DELAY_MAX_SEC  3600u
+
 // F-state latencies & residencies in 100 ns units (WDK DXGK_POWER_RUNTIME_STATE units)
 #define EPI_POFX_G0MD_F0_POWER_UW       500000u       // 500 mW nominal active display
 #define EPI_POFX_G0MD_F1_LATENCY_100NS  1500000ULL    // 150 ms cold re-init (R1..R6)
@@ -103,6 +106,14 @@ struct EPI_POFX_STATE
     volatile long Comp0ActiveRef;                    // Our single G0MD reference for this registration
     unsigned int ControlReqCount;                     // Diagnostic counter for PowerRuntimeControlRequest
     unsigned int TransitionCount[EPI_POFX_COMP_COUNT];// Total F-state transitions per component
+    // Delayed Deep Standby (Device Parameters\EpiDeepStandbyDelaySec, 0 = immediate collapse)
+    unsigned int DelaySec;                            // Clamped 0..3600 s
+    unsigned int DelayPending;                        // 1 while delayed-collapse timer is armed
+    unsigned int DelayStopping;                       // 1 during StopDevice / rundown (blocks arm & fire)
+    unsigned int DelayGeneration;                     // Monotonic generation guarding stale DPC/workitem
+    unsigned int DelayArmed;                          // Counter: delayed-collapse timer arms
+    unsigned int DelayFired;                          // Counter: delayed-collapse timer expiries that collapsed
+    unsigned int DelayCancelled;                      // Counter: armed timers cancelled before firing
 };
 
 struct EPI_POFX_FSTATE_DESC
@@ -274,6 +285,81 @@ inline bool EpiPofxShouldCollapseOnStandby(const EPI_POFX_STATE* State)
         return State->Strikes < EPI_DEEP_STANDBY_STRIKE_LIMIT;
     }
     return false;
+}
+
+// Clamps EpiDeepStandbyDelaySec registry value to [0, EPI_DEEP_STANDBY_DELAY_MAX_SEC].
+inline unsigned int EpiPofxClampDelaySec(unsigned int DelaySec)
+{
+    return (DelaySec > EPI_DEEP_STANDBY_DELAY_MAX_SEC) ? EPI_DEEP_STANDBY_DELAY_MAX_SEC : DelaySec;
+}
+
+inline void EpiPofxSetDelaySec(EPI_POFX_STATE* State, unsigned int DelaySec)
+{
+    if (State == nullptr) { return; }
+    State->DelaySec = EpiPofxClampDelaySec(DelaySec);
+}
+
+// True iff Monitor D3 should defer GDSC collapse behind the delayed-standby timer.
+inline bool EpiPofxShouldDelayOnStandby(const EPI_POFX_STATE* State)
+{
+    return State != nullptr &&
+           State->DelaySec > 0u &&
+           State->DelayStopping == 0u &&
+           EpiPofxShouldCollapseOnStandby(State);
+}
+
+// Arms the delayed-collapse state machine and outputs the new generation token in *OutGen.
+// Returns false when DelaySec == 0, stopping, or Mode/OneShot does not allow collapse.
+inline bool EpiPofxDelayArm(EPI_POFX_STATE* State, unsigned int* OutGen)
+{
+    if (!EpiPofxShouldDelayOnStandby(State)) { return false; }
+    State->DelayGeneration++;
+    if (State->DelayGeneration == 0u) { State->DelayGeneration = 1u; }
+    State->DelayPending = 1u;
+    State->DelayArmed++;
+    if (OutGen != nullptr) { *OutGen = State->DelayGeneration; }
+    return true;
+}
+
+// True iff a DPC or workitem carrying TokenGen is still eligible to queue/execute collapse.
+inline bool EpiPofxDelayCanFire(const EPI_POFX_STATE* State, unsigned int TokenGen, bool MonitorIsD3)
+{
+    if (State == nullptr || !MonitorIsD3) { return false; }
+    return State->DelayStopping == 0u &&
+           State->DelayPending != 0u &&
+           TokenGen != 0u &&
+           State->DelayGeneration == TokenGen &&
+           EpiPofxShouldCollapseOnStandby(State);
+}
+
+// Atomically consumes an armed delayed-collapse token. Returns true iff caller must run collapse.
+inline bool EpiPofxDelayTryBeginFire(EPI_POFX_STATE* State, unsigned int TokenGen, bool MonitorIsD3)
+{
+    if (!EpiPofxDelayCanFire(State, TokenGen, MonitorIsD3)) { return false; }
+    State->DelayPending = 0u;
+    State->DelayFired++;
+    return true;
+}
+
+// Cancels any armed delayed-collapse timer and bumps DelayGeneration so stale DPCs/workitems are ignored.
+// Increments DelayCancelled iff CountAsCancel is true and a timer was pending.
+inline bool EpiPofxDelayCancel(EPI_POFX_STATE* State, bool CountAsCancel = true)
+{
+    if (State == nullptr) { return false; }
+    const bool wasPending = (State->DelayPending != 0u);
+    State->DelayPending = 0u;
+    State->DelayGeneration++;
+    if (State->DelayGeneration == 0u) { State->DelayGeneration = 1u; }
+    if (wasPending && CountAsCancel) { State->DelayCancelled++; }
+    return wasPending;
+}
+
+// Marks stopping/rundown and cancels any pending timer without counting as a wake cancel.
+inline bool EpiPofxDelaySetStopping(EPI_POFX_STATE* State)
+{
+    if (State == nullptr) { return false; }
+    State->DelayStopping = 1u;
+    return EpiPofxDelayCancel(State, false);
 }
 
 // Populates pure host-testable PEP0-aligned component descriptor for ComponentIndex 0..5.

@@ -429,6 +429,7 @@ struct EpiVkDevice {
     HANDLE hContext = nullptr;
     D3DKMT_HANDLE hPagingQueue = 0;
     D3DKMT_HANDLE hPagingFence = 0;
+    volatile uint64_t* pagingFenceCpu = nullptr;
 
     // Vulkan device
     EpiVkFuncs vk;

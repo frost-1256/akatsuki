@@ -750,6 +750,7 @@ HRESULT EpiVk12CreateDeviceImpl(EpiVk12Adapter* a, const D3D12DDIARG_CREATEDEVIC
         if (SUCCEEDED(hrPq)) {
             d->hPagingQueue = pq.hPagingQueue;
             d->hPagingFence = pq.hSyncObject;
+            d->pagingFenceCpu = static_cast<volatile uint64_t*>(pq.FenceValueCPUVirtualAddress);
         } else {
             EpiVk12Log("CreateDevice: CreatePagingQueueCb -> 0x%08X", (UINT)hrPq);
         }

@@ -1567,6 +1567,149 @@ static void TestFullDeepStandbyCycle()
     }
 }
 
+static void TestDelayedDeepStandby()
+{
+    g_Suite = "DelayedDeepStandby";
+
+    // Clamp range 0..3600
+    CHECK(EpiPofxClampDelaySec(0u) == 0u);
+    CHECK(EpiPofxClampDelaySec(30u) == 30u);
+    CHECK(EpiPofxClampDelaySec(3600u) == 3600u);
+    CHECK(EpiPofxClampDelaySec(3601u) == 3600u);
+    CHECK(EpiPofxClampDelaySec(0xFFFFFFFFu) == 3600u);
+
+    // DelaySec == 0 -> immediate collapse (never arms delay)
+    {
+        EPI_POFX_STATE st;
+        EpiPofxInit(&st, EPI_DEEP_STANDBY_PERSISTENT, 0u, 0u);
+        EpiPofxSetDelaySec(&st, 0u);
+        CHECK(st.DelaySec == 0u);
+        CHECK(!EpiPofxShouldDelayOnStandby(&st));
+        unsigned int gen = 99u;
+        CHECK(!EpiPofxDelayArm(&st, &gen));
+        CHECK(st.DelayArmed == 0u && st.DelayPending == 0u && gen == 99u);
+    }
+
+    // Mode 0 / Mode 1 -> never arms delay even when DelaySec > 0
+    for (unsigned int mode : { EPI_DEEP_STANDBY_OFF, EPI_DEEP_STANDBY_POFX_PROBE })
+    {
+        EPI_POFX_STATE st;
+        EpiPofxInit(&st, mode, 0u, 0u);
+        EpiPofxSetDelaySec(&st, 60u);
+        CHECK(st.DelaySec == 60u);
+        CHECK(!EpiPofxShouldDelayOnStandby(&st));
+        unsigned int gen = 0u;
+        CHECK(!EpiPofxDelayArm(&st, &gen));
+        CHECK(st.DelayArmed == 0u && st.DelayPending == 0u);
+    }
+
+    // Mode 3 + DelaySec > 0: wake before expiry cancels (Cancelled++), no collapse
+    {
+        EPI_POFX_STATE st;
+        EpiPofxInit(&st, EPI_DEEP_STANDBY_PERSISTENT, 0u, 0u);
+        EpiPofxSetDelaySec(&st, 9999u);
+        CHECK(st.DelaySec == EPI_DEEP_STANDBY_DELAY_MAX_SEC);
+        CHECK(EpiPofxShouldDelayOnStandby(&st));
+        unsigned int gen = 0u;
+        CHECK(EpiPofxDelayArm(&st, &gen));
+        CHECK(gen != 0u && st.DelayPending == 1u && st.DelayArmed == 1u);
+        CHECK(EpiPofxDelayCanFire(&st, gen, true));
+        CHECK(!EpiPofxDelayCanFire(&st, gen, false));
+        // Monitor D0 cancels before expiry
+        CHECK(EpiPofxDelayCancel(&st, true));
+        CHECK(st.DelayPending == 0u && st.DelayCancelled == 1u && st.DelayFired == 0u);
+        // Second cancel is a no-op for Cancelled counter
+        CHECK(!EpiPofxDelayCancel(&st, true));
+        CHECK(st.DelayCancelled == 1u);
+        // Stale DPC/workitem carrying cancelled token is rejected
+        CHECK(!EpiPofxDelayCanFire(&st, gen, true));
+        CHECK(!EpiPofxDelayTryBeginFire(&st, gen, true));
+        CHECK(st.DelayFired == 0u);
+    }
+
+    // Mode 3 + DelaySec > 0: cancel + re-arm ignores stale token, fires only on new token
+    {
+        EPI_POFX_STATE st;
+        EpiPofxInit(&st, EPI_DEEP_STANDBY_PERSISTENT, 0u, 0u);
+        EpiPofxSetDelaySec(&st, 15u);
+        unsigned int gen1 = 0u, gen2 = 0u;
+        CHECK(EpiPofxDelayArm(&st, &gen1));
+        CHECK(EpiPofxDelayCancel(&st, true));
+        CHECK(EpiPofxDelayArm(&st, &gen2));
+        CHECK(gen2 != gen1 && st.DelayArmed == 2u && st.DelayCancelled == 1u);
+        CHECK(!EpiPofxDelayCanFire(&st, gen1, true));
+        CHECK(!EpiPofxDelayTryBeginFire(&st, gen1, true));
+        CHECK(st.DelayPending == 1u && st.DelayFired == 0u);
+        CHECK(EpiPofxDelayTryBeginFire(&st, gen2, true));
+        CHECK(st.DelayPending == 0u && st.DelayFired == 1u);
+        // Double fire with same token is blocked
+        CHECK(!EpiPofxDelayTryBeginFire(&st, gen2, true));
+        CHECK(st.DelayFired == 1u);
+    }
+
+    // Stop / rundown blocks firing & future arming without counting as wake-cancel
+    {
+        EPI_POFX_STATE st;
+        EpiPofxInit(&st, EPI_DEEP_STANDBY_PERSISTENT, 0u, 0u);
+        EpiPofxSetDelaySec(&st, 10u);
+        unsigned int gen = 0u;
+        CHECK(EpiPofxDelayArm(&st, &gen));
+        CHECK(EpiPofxDelaySetStopping(&st));
+        CHECK(st.DelayStopping == 1u && st.DelayPending == 0u);
+        CHECK(st.DelayArmed == 1u && st.DelayFired == 0u && st.DelayCancelled == 0u);
+        CHECK(!EpiPofxDelayCanFire(&st, gen, true));
+        CHECK(!EpiPofxDelayTryBeginFire(&st, gen, true));
+        CHECK(!EpiPofxShouldDelayOnStandby(&st));
+        CHECK(!EpiPofxDelayArm(&st, &gen));
+    }
+
+    // Mode 2 one-shot + DelaySec > 0:
+    //   - Cancel before expiry does NOT consume OneShot, so next D3 can re-arm.
+    //   - Expiry collapses and consumes OneShot, so subsequent D3 will NOT re-arm.
+    {
+        EPI_POFX_STATE st;
+        EpiPofxInit(&st, EPI_DEEP_STANDBY_ONESHOT, 0u, 0u);
+        EpiPofxSetDelaySec(&st, 30u);
+        unsigned int gen = 0u;
+        CHECK(EpiPofxDelayArm(&st, &gen));
+        CHECK(EpiPofxDelayCancel(&st, true));
+        CHECK(st.OneShotConsumed == 0u && st.Mode == EPI_DEEP_STANDBY_ONESHOT);
+        // Re-arm and expire
+        CHECK(EpiPofxDelayArm(&st, &gen));
+        CHECK(EpiPofxDelayTryBeginFire(&st, gen, true));
+        CHECK(EpiPofxArmCollapse(&st) == EPI_POFX_OK);
+        CHECK(st.OneShotConsumed == 1u && st.Mode == EPI_DEEP_STANDBY_OFF);
+        CHECK(st.DelayArmed == 2u && st.DelayCancelled == 1u && st.DelayFired == 1u);
+        // Subsequent D3 must NOT re-arm
+        CHECK(!EpiPofxShouldDelayOnStandby(&st));
+        CHECK(!EpiPofxDelayArm(&st, &gen));
+        CHECK(st.DelayArmed == 2u);
+    }
+
+    // Strike limit prevents arming delayed collapse
+    {
+        EPI_POFX_STATE st;
+        EpiPofxInit(&st, EPI_DEEP_STANDBY_PERSISTENT, EPI_DEEP_STANDBY_STRIKE_LIMIT, 0u);
+        EpiPofxSetDelaySec(&st, 30u);
+        unsigned int gen = 0u;
+        CHECK(!EpiPofxShouldDelayOnStandby(&st));
+        CHECK(!EpiPofxDelayArm(&st, &gen));
+    }
+
+    // Mode 3 + DelaySec > 0 full teardown/cold-wake integration with already-off panel (PanelOff == TRUE semantics)
+    {
+        EPI_POFX_STATE st;
+        EpiPofxInit(&st, EPI_DEEP_STANDBY_PERSISTENT, 0u, 0u);
+        EpiPofxSetDelaySec(&st, 45u);
+        unsigned int gen = 0u;
+        CHECK(EpiPofxDelayArm(&st, &gen));
+        CHECK(EpiPofxDelayTryBeginFire(&st, gen, true));
+        // If D0 arrived while collapse workitem was executing, wake cancel does NOT bump DelayCancelled.
+        CHECK(!EpiPofxDelayCancel(&st, true));
+        CHECK(st.DelayArmed == 1u && st.DelayFired == 1u && st.DelayCancelled == 0u);
+    }
+}
+
 int main(int argc, char** argv)
 {
     const char* xmlPath = (argc >= 2) ? argv[1] : nullptr;
@@ -1579,6 +1722,7 @@ int main(int argc, char** argv)
     TestPofxComponentTableAndModes();
     TestGpio44ResetTiming();
     TestFullDeepStandbyCycle();
+    TestDelayedDeepStandby();
 
     std::printf("mdss_cold_test: %d passed, %d failed\n", g_Pass, g_Fail);
     return (g_Fail == 0) ? 0 : 1;

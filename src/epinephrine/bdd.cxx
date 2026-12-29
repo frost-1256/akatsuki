@@ -33,6 +33,16 @@ BASIC_DISPLAY_DRIVER::BASIC_DISPLAY_DRIVER(_In_ DEVICE_OBJECT* pPhysicalDeviceOb
     m_EpiLog[0] = 0;
     RtlZeroMemory(&m_Vsync, sizeof(m_Vsync));
     RtlZeroMemory(&m_Dsi, sizeof(m_Dsi));
+    m_DsDelayLock = 0;
+    RtlZeroMemory(&m_DsDelayTimer, sizeof(m_DsDelayTimer));
+    RtlZeroMemory(&m_DsDelayDpc, sizeof(m_DsDelayDpc));
+    RtlZeroMemory(&m_DsDelayWorkIdle, sizeof(m_DsDelayWorkIdle));
+    m_DsDelayWorkItem = NULL;
+    m_DsDelayDeadline100Ns = 0ULL;
+    m_DsDelayWorkGen = 0u;
+    m_DsDelayInitialized = FALSE;
+    m_DsDelayMonitorD3 = FALSE;
+    m_DsDelayWorkQueued = FALSE;
     m_Wddm = NULL;
     m_EpiLogSeq = 0;
     m_EpiPresentCount = 0;
@@ -246,7 +256,9 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
             const ULONG dsMode = EpiQueryDword(hParams, L"EpiDeepStandby", EPI_DEEP_STANDBY_OFF);
             const ULONG dsStrikes = EpiQueryDword(hParams, L"EpiDeepStandbyStrikes", 0);
             const ULONG dsInProg = EpiQueryDword(hParams, L"EpiDeepStandbyInProgress", 0);
+            const ULONG dsDelaySec = EpiQueryDword(hParams, L"EpiDeepStandbyDelaySec", 0);
             EpiPofxInit(&pofxInit, dsMode, dsStrikes, dsInProg);
+            EpiPofxSetDelaySec(&pofxInit, dsDelaySec);
             if (EpiPofxCheckBootStrike(&pofxInit))
             {
                 const NTSTATUS modeWrite = EpiSetDword(hParams, L"EpiDeepStandby", pofxInit.Mode);
@@ -277,6 +289,10 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
             EpiSetDword(hDiag, L"DeepStandbyStrikes", pofxInit.Strikes);
             EpiSetDword(hDiag, L"DeepStandbyAutoDisabled", pofxInit.AutoDisabled);
             EpiSetDword(hDiag, L"DeepStandbyLastReason", pofxInit.LastReason);
+            EpiSetDword(hDiag, L"DeepStandbyDelaySec", pofxInit.DelaySec);
+            EpiSetDword(hDiag, L"DeepStandbyDelayArmed", pofxInit.DelayArmed);
+            EpiSetDword(hDiag, L"DeepStandbyDelayFired", pofxInit.DelayFired);
+            EpiSetDword(hDiag, L"DeepStandbyDelayCancelled", pofxInit.DelayCancelled);
             if (refresh == 2)
             {
                 // One shot: only when the reset is on disk, so that a bad mode cannot come back at the next boot.
@@ -303,8 +319,9 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
             m_Dsi.Pofx = pofxInit;
             m_Dsi.Enabled = (m_Dsi.Ready && (mode == 1 || mode == 2)) ? TRUE : FALSE;
             m_Dsi.PanelPowerEnabled = (m_Dsi.Ready && panelPwr != 0) ? TRUE : FALSE;
-            EpiTrace(L"DsiStart st%X ready%u bl%u pp%u ds%u", (ULONG)dst, (ULONG)m_Dsi.Ready,
-                     (ULONG)m_Dsi.Enabled, (ULONG)m_Dsi.PanelPowerEnabled, m_Dsi.Pofx.Mode);
+            EpiDsDelayInit((m_Dsi.Ready && pofxInit.Mode >= EPI_DEEP_STANDBY_ONESHOT && pofxInit.DelaySec > 0u) ? TRUE : FALSE);
+            EpiTrace(L"DsiStart st%X ready%u bl%u pp%u ds%u dly%u", (ULONG)dst, (ULONG)m_Dsi.Ready,
+                     (ULONG)m_Dsi.Enabled, (ULONG)m_Dsi.PanelPowerEnabled, m_Dsi.Pofx.Mode, m_Dsi.Pofx.DelaySec);
             if (NT_SUCCESS(dst))
             {
                 if (refresh != 0 && NT_SUCCESS(EpiOpenDiag(m_DeviceInfo.PhysicalDeviceObject, &hParams, &hDiag)))
@@ -391,6 +408,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
             EpiGpuWddmClearRestart();
             EpiGpuSessionStop(1);
             EpiWddmFreeVidMem(&preVidMem, &preVidMemSize);
+            EpiDsDelayStop();
             EpiVsyncStop(&m_Vsync);
             EpiDsiStop(&m_Dsi);
             CleanUp();
@@ -411,6 +429,8 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StopDevice(VOID)
 {
     PAGED_CODE();
 
+    // Stop any pending delayed Deep Standby timer/DPC/workitem before tearing down WDDM/VSync/DSI.
+    EpiDsDelayStop();
     // Stop the receiver first, while WDDM's borrowed root/data are still alive.
     // Clear saved warm-restart context first so no concurrent warm restart can start.
     // Detach completes/cancels any pending W-2b job before the worker is freed.
@@ -468,6 +488,14 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetPowerState(_In_  ULONG              HardwareUi
     if (HardwareUid == DISPLAY_ADAPTER_HW_ID)
     {
         const DEVICE_POWER_STATE prev = m_AdapterPowerState;
+        // Modern Standby sends Adapter D3 (PowerActionNone / PowerActionSleep) shortly after Monitor D3.
+        // Only cancel a pending delayed-collapse timer on shutdown/restart/hibernate transitions.
+        if (DevicePowerState != PowerDeviceD0 &&
+            ActionType != PowerActionNone &&
+            ActionType != PowerActionSleep)
+        {
+            EpiDsDelayCancel(FALSE);
+        }
         if (DevicePowerState != PowerDeviceD0) { EpiGpuSessionStop(2); } // P-1: no GPU session across D3
         if (DevicePowerState != PowerDeviceD0) { EpiVsyncPowerDown(&m_Vsync); }   // section 9.21.94
         if (DevicePowerState == PowerDeviceD0)
@@ -500,19 +528,32 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetPowerState(_In_  ULONG              HardwareUi
             if (DevicePowerState == PowerDeviceD3 && EpiPofxShouldCollapseOnStandby(&m_Dsi.Pofx) && m_Dsi.Pofx.RegisteredWithDxgk != 0u &&
                 m_Dsi.MdssSnap != NULL && m_Dsi.MdssSnap->Valid != 0u)
             {
-                m_Dsi.VsyncWasEnabled = (InterlockedCompareExchange(&m_Vsync.Enabled, 0, 0) != 0) ? TRUE : FALSE;
-                if (m_Dsi.VsyncWasEnabled) { (void)EpiVsyncControl(&m_Vsync, FALSE); }
-                else { EpiVsyncPowerDown(&m_Vsync); }
-                pst = EpiDsiEnterDeepStandby(&m_Dsi, &m_DxgkInterface, m_DeviceInfo.PhysicalDeviceObject);
-                if (DevicePowerState == PowerDeviceD3 && NT_SUCCESS(pst) &&
-                    m_DxgkInterface.DxgkCbSetPowerComponentIdle != NULL && EpiPofxChangeRef(&m_Dsi.Pofx, false))
+                if (m_Dsi.Pofx.DelaySec > 0u && m_DsDelayWorkItem != NULL)
                 {
-                    if (m_DxgkInterface.DxgkCbSetPowerComponentLatency != NULL)
+                    // W-7b-2 Delayed Deep Standby: immediate fast panel-off (0 nit), defer GDSC collapse.
+                    EpiDsDelayCancel(FALSE);
+                    if (m_Dsi.PanelPowerEnabled)
                     {
-                        m_DxgkInterface.DxgkCbSetPowerComponentLatency(
-                            m_DxgkInterface.DeviceHandle, EPI_POFX_COMP_G0MD, 10000000ULL);
+                        pst = EpiDsiSetPanelPower(&m_Dsi, FALSE);
                     }
-                    m_DxgkInterface.DxgkCbSetPowerComponentIdle(m_DxgkInterface.DeviceHandle, EPI_POFX_COMP_G0MD);
+                    (void)EpiDsDelayArm();
+                }
+                else
+                {
+                    m_Dsi.VsyncWasEnabled = (InterlockedCompareExchange(&m_Vsync.Enabled, 0, 0) != 0) ? TRUE : FALSE;
+                    if (m_Dsi.VsyncWasEnabled) { (void)EpiVsyncControl(&m_Vsync, FALSE); }
+                    else { EpiVsyncPowerDown(&m_Vsync); }
+                    pst = EpiDsiEnterDeepStandby(&m_Dsi, &m_DxgkInterface, m_DeviceInfo.PhysicalDeviceObject);
+                    if (DevicePowerState == PowerDeviceD3 && NT_SUCCESS(pst) &&
+                        m_DxgkInterface.DxgkCbSetPowerComponentIdle != NULL && EpiPofxChangeRef(&m_Dsi.Pofx, false))
+                    {
+                        if (m_DxgkInterface.DxgkCbSetPowerComponentLatency != NULL)
+                        {
+                            m_DxgkInterface.DxgkCbSetPowerComponentLatency(
+                                m_DxgkInterface.DeviceHandle, EPI_POFX_COMP_G0MD, 10000000ULL);
+                        }
+                        m_DxgkInterface.DxgkCbSetPowerComponentIdle(m_DxgkInterface.DeviceHandle, EPI_POFX_COMP_G0MD);
+                    }
                 }
             }
             else if (m_Dsi.PanelPowerEnabled)
@@ -522,6 +563,9 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetPowerState(_In_  ULONG              HardwareUi
         }
         else
         {
+            // Cancel any pending delayed-collapse timer and wait for an in-flight workitem
+            // at PASSIVE_LEVEL WITHOUT holding m_Dsi.Lock.
+            EpiDsDelayCancel(TRUE);
             // Active can synchronously finish F0. Preserve the need to restore vsync.
             const bool restoring = !EpiMdssGuardIsPowered(&g_EpiMdssGuard) ||
                 m_Dsi.Pofx.FState[EPI_POFX_COMP_G0MD] != 0u || m_Dsi.Pofx.TeardownPrepared != 0u;
@@ -557,10 +601,11 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetPowerState(_In_  ULONG              HardwareUi
                 pst = EpiDsiSetPanelPower(&m_Dsi, TRUE);
             }
         }
-        EpiTrace(L"PwrMon u%u D%u->D%u st%X ctrl%X off%u on%u ds%u reg%u f0%u",
+        EpiTrace(L"PwrMon u%u D%u->D%u st%X ctrl%X off%u on%u ds%u reg%u f0%u dly%u/%u/%u/%u",
                  HardwareUid, (ULONG)prev - 1, (ULONG)DevicePowerState - 1, (ULONG)pst,
                  m_Dsi.LastCtrlOnWake, m_Dsi.PowerOffs, m_Dsi.PowerOns,
-                 m_Dsi.Pofx.Mode, m_Dsi.Pofx.RegisteredWithDxgk, m_Dsi.Pofx.FState[EPI_POFX_COMP_G0MD]);
+                 m_Dsi.Pofx.Mode, m_Dsi.Pofx.RegisteredWithDxgk, m_Dsi.Pofx.FState[EPI_POFX_COMP_G0MD],
+                 m_Dsi.Pofx.DelaySec, m_Dsi.Pofx.DelayArmed, m_Dsi.Pofx.DelayFired, m_Dsi.Pofx.DelayCancelled);
         return STATUS_SUCCESS;
     }
 }
@@ -1136,6 +1181,210 @@ NTSTATUS BASIC_DISPLAY_DRIVER::RegisterHWInfo()
     }
 
     return Status;
+}
+
+//
+// Delayed Deep Standby (W-7b-2, Device Parameters\EpiDeepStandbyDelaySec)
+//
+#pragma code_seg(push)
+#pragma code_seg()
+static VOID EpiDsDelayTimerDpc(_In_ PKDPC Dpc,
+                               _In_opt_ PVOID DeferredContext,
+                               _In_opt_ PVOID SystemArgument1,
+                               _In_opt_ PVOID SystemArgument2)
+{
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+    BASIC_DISPLAY_DRIVER* self = static_cast<BASIC_DISPLAY_DRIVER*>(DeferredContext);
+    if (self == NULL) { return; }
+    self->EpiDsDelayTimerDpcRun();
+}
+
+static VOID EpiDsDelayWorkItemCb(_In_ PDEVICE_OBJECT DeviceObject, _In_opt_ PVOID Context)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+    BASIC_DISPLAY_DRIVER* self = static_cast<BASIC_DISPLAY_DRIVER*>(Context);
+    if (self == NULL) { return; }
+    self->EpiDsDelayWorkItemRun();
+}
+
+VOID BASIC_DISPLAY_DRIVER::EpiDsDelayTimerDpcRun(VOID)
+{
+    KeAcquireSpinLockAtDpcLevel(&m_DsDelayLock);
+    const ULONGLONG now = KeQueryInterruptTime();
+    const ULONG gen = m_Dsi.Pofx.DelayGeneration;
+    if (m_DsDelayWorkItem != NULL &&
+        (m_DsDelayDeadline100Ns == 0ULL || (LONGLONG)(m_DsDelayDeadline100Ns - now) <= 500000LL) &&
+        EpiPofxDelayCanFire(&m_Dsi.Pofx, gen, m_DsDelayMonitorD3 != FALSE))
+    {
+        m_DsDelayWorkGen = gen;
+        if (!m_DsDelayWorkQueued)
+        {
+            m_DsDelayWorkQueued = TRUE;
+            KeClearEvent(&m_DsDelayWorkIdle);
+            IoQueueWorkItem(m_DsDelayWorkItem, EpiDsDelayWorkItemCb, DelayedWorkQueue, this);
+        }
+    }
+    KeReleaseSpinLockFromDpcLevel(&m_DsDelayLock);
+}
+
+VOID BASIC_DISPLAY_DRIVER::EpiDsDelayWorkItemRun(VOID)
+{
+    for (;;)
+    {
+        KIRQL irql;
+        KeAcquireSpinLock(&m_DsDelayLock, &irql);
+        const ULONG gen = m_DsDelayWorkGen;
+        const BOOLEAN stopping = (m_Dsi.Pofx.DelayStopping != 0u) ? TRUE : FALSE;
+        m_DsDelayWorkGen = 0u;
+        KeReleaseSpinLock(&m_DsDelayLock, irql);
+
+        if (!stopping && gen != 0u)
+        {
+            EpiDsDelayExecuteCollapse(gen);
+        }
+
+        KeAcquireSpinLock(&m_DsDelayLock, &irql);
+        if (m_DsDelayWorkGen == 0u || m_Dsi.Pofx.DelayStopping != 0u)
+        {
+            m_DsDelayWorkQueued = FALSE;
+            m_DsDelayWorkGen = 0u;
+            KeSetEvent(&m_DsDelayWorkIdle, 0, FALSE);
+            KeReleaseSpinLock(&m_DsDelayLock, irql);
+            return;
+        }
+        KeReleaseSpinLock(&m_DsDelayLock, irql);
+    }
+}
+#pragma code_seg(pop)
+
+VOID BASIC_DISPLAY_DRIVER::EpiDsDelayInit(BOOLEAN AllocWorkItem)
+{
+    PAGED_CODE();
+    KeInitializeSpinLock(&m_DsDelayLock);
+    KeInitializeTimer(&m_DsDelayTimer);
+    KeInitializeDpc(&m_DsDelayDpc, EpiDsDelayTimerDpc, this);
+    KeInitializeEvent(&m_DsDelayWorkIdle, NotificationEvent, TRUE);
+    m_DsDelayDeadline100Ns = 0ULL;
+    m_DsDelayWorkGen = 0u;
+    m_DsDelayMonitorD3 = FALSE;
+    m_DsDelayWorkQueued = FALSE;
+    m_DsDelayWorkItem = (AllocWorkItem && m_DeviceInfo.PhysicalDeviceObject != NULL)
+        ? IoAllocateWorkItem(m_DeviceInfo.PhysicalDeviceObject)
+        : NULL;
+    m_DsDelayInitialized = TRUE;
+}
+
+BOOLEAN BASIC_DISPLAY_DRIVER::EpiDsDelayArm(VOID)
+{
+    PAGED_CODE();
+    if (!m_DsDelayInitialized || m_DsDelayWorkItem == NULL) { return FALSE; }
+    KIRQL irql;
+    KeAcquireSpinLock(&m_DsDelayLock, &irql);
+    m_DsDelayMonitorD3 = TRUE;
+    unsigned int gen = 0u;
+    const BOOLEAN armed = EpiPofxDelayArm(&m_Dsi.Pofx, &gen) ? TRUE : FALSE;
+    if (armed)
+    {
+        const LONGLONG delay100Ns = 10000000LL * static_cast<LONGLONG>(m_Dsi.Pofx.DelaySec);
+        m_DsDelayDeadline100Ns = KeQueryInterruptTime() + static_cast<ULONGLONG>(delay100Ns);
+        LARGE_INTEGER due;
+        due.QuadPart = -delay100Ns;
+        (void)KeSetTimer(&m_DsDelayTimer, due, &m_DsDelayDpc);
+    }
+    KeReleaseSpinLock(&m_DsDelayLock, irql);
+    return armed;
+}
+
+VOID BASIC_DISPLAY_DRIVER::EpiDsDelayCancel(BOOLEAN CountAsCancel)
+{
+    PAGED_CODE();
+    if (!m_DsDelayInitialized) { return; }
+    KIRQL irql;
+    KeAcquireSpinLock(&m_DsDelayLock, &irql);
+    m_DsDelayMonitorD3 = FALSE;
+    m_DsDelayDeadline100Ns = 0ULL;
+    (void)EpiPofxDelayCancel(&m_Dsi.Pofx, CountAsCancel != FALSE);
+    const BOOLEAN cancelled = KeCancelTimer(&m_DsDelayTimer);
+    KeReleaseSpinLock(&m_DsDelayLock, irql);
+    if (!cancelled)
+    {
+        KeFlushQueuedDpcs();
+    }
+    (void)KeWaitForSingleObject(&m_DsDelayWorkIdle, Executive, KernelMode, FALSE, NULL);
+}
+
+VOID BASIC_DISPLAY_DRIVER::EpiDsDelayStop(VOID)
+{
+    PAGED_CODE();
+    if (!m_DsDelayInitialized) { return; }
+    KIRQL irql;
+    KeAcquireSpinLock(&m_DsDelayLock, &irql);
+    m_DsDelayMonitorD3 = FALSE;
+    m_DsDelayDeadline100Ns = 0ULL;
+    (void)EpiPofxDelaySetStopping(&m_Dsi.Pofx);
+    (void)KeCancelTimer(&m_DsDelayTimer);
+    KeReleaseSpinLock(&m_DsDelayLock, irql);
+    KeFlushQueuedDpcs();
+    (void)KeWaitForSingleObject(&m_DsDelayWorkIdle, Executive, KernelMode, FALSE, NULL);
+    if (m_DsDelayWorkItem != NULL)
+    {
+        IoFreeWorkItem(m_DsDelayWorkItem);
+        m_DsDelayWorkItem = NULL;
+    }
+    m_DsDelayInitialized = FALSE;
+}
+
+VOID BASIC_DISPLAY_DRIVER::EpiDsDelayExecuteCollapse(ULONG TokenGen)
+{
+    PAGED_CODE();
+    if (TokenGen == 0u) { return; }
+
+    KIRQL irql;
+    KeAcquireSpinLock(&m_DsDelayLock, &irql);
+    const BOOLEAN fire = (EpiPofxDelayTryBeginFire(&m_Dsi.Pofx, TokenGen, m_DsDelayMonitorD3 != FALSE) &&
+                          m_Dsi.Pofx.RegisteredWithDxgk != 0u &&
+                          m_Dsi.MdssSnap != NULL && m_Dsi.MdssSnap->Valid != 0u) ? TRUE : FALSE;
+    KeReleaseSpinLock(&m_DsDelayLock, irql);
+    if (!fire) { return; }
+
+    m_Dsi.VsyncWasEnabled = (InterlockedCompareExchange(&m_Vsync.Enabled, 0, 0) != 0) ? TRUE : FALSE;
+    if (m_Dsi.VsyncWasEnabled) { (void)EpiVsyncControl(&m_Vsync, FALSE); }
+    else { EpiVsyncPowerDown(&m_Vsync); }
+    const NTSTATUS pst = EpiDsiEnterDeepStandby(&m_Dsi, &m_DxgkInterface, m_DeviceInfo.PhysicalDeviceObject);
+
+    KeAcquireSpinLock(&m_DsDelayLock, &irql);
+    const BOOLEAN stillD3 = (m_Dsi.Pofx.DelayStopping == 0u &&
+                             m_DsDelayMonitorD3 != FALSE &&
+                             m_Dsi.Pofx.DelayGeneration == TokenGen) ? TRUE : FALSE;
+    KeReleaseSpinLock(&m_DsDelayLock, irql);
+
+    if (stillD3 && NT_SUCCESS(pst) &&
+        m_DxgkInterface.DxgkCbSetPowerComponentIdle != NULL && EpiPofxChangeRef(&m_Dsi.Pofx, false))
+    {
+        if (m_DxgkInterface.DxgkCbSetPowerComponentLatency != NULL)
+        {
+            m_DxgkInterface.DxgkCbSetPowerComponentLatency(
+                m_DxgkInterface.DeviceHandle, EPI_POFX_COMP_G0MD, 10000000ULL);
+        }
+        m_DxgkInterface.DxgkCbSetPowerComponentIdle(m_DxgkInterface.DeviceHandle, EPI_POFX_COMP_G0MD);
+    }
+
+    HANDLE hParams = NULL, hDiag = NULL;
+    if (NT_SUCCESS(EpiOpenDiag(m_DeviceInfo.PhysicalDeviceObject, &hParams, &hDiag)))
+    {
+        EpiSetDword(hDiag, L"DeepStandbyDelaySec", m_Dsi.Pofx.DelaySec);
+        EpiSetDword(hDiag, L"DeepStandbyDelayArmed", m_Dsi.Pofx.DelayArmed);
+        EpiSetDword(hDiag, L"DeepStandbyDelayFired", m_Dsi.Pofx.DelayFired);
+        EpiSetDword(hDiag, L"DeepStandbyDelayCancelled", m_Dsi.Pofx.DelayCancelled);
+        ZwFlushKey(hDiag);
+        ZwClose(hDiag);
+        ZwClose(hParams);
+    }
+    EpiTrace(L"DsDelayFire gen%u st%X d3%u armed%u fired%u canc%u",
+             TokenGen, (ULONG)pst, (ULONG)stillD3,
+             m_Dsi.Pofx.DelayArmed, m_Dsi.Pofx.DelayFired, m_Dsi.Pofx.DelayCancelled);
 }
 
 //

@@ -810,6 +810,7 @@ HRESULT EpiVkCreateDeviceImpl(EpiVkAdapter* a, D3D10DDIARG_CREATEDEVICE* p)
     if (SUCCEEDED(hrPq)) {
         d->hPagingQueue = pq.hPagingQueue;
         d->hPagingFence = pq.hSyncObject;
+        d->pagingFenceCpu = static_cast<volatile uint64_t*>(pq.FenceValueCPUVirtualAddress);
     }
 
     // Skip the redundant GPU self-test only if the process probe is still live and matches this adapter's probeWord.

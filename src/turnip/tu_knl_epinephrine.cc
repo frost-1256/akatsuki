@@ -253,14 +253,20 @@ epi_wait_fence_val(struct epi_device *edev, uint64_t val, uint64_t abs_timeout_n
 static NTSTATUS
 epi_wait_paging_fence(struct epi_device *edev, uint64_t val)
 {
-   if (edev->paging_fence_cpu && *edev->paging_fence_cpu >= val)
+   if (val == 0)
       return 0;
+   if (edev->paging_fence_cpu && *edev->paging_fence_cpu >= val) {
+      epi_memory_barrier();
+      return 0;
+   }
    D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU w = {};
    w.hDevice = edev->hDevice;
    w.ObjectCount = 1;
    w.ObjectHandleArray = &edev->hPagingFence;
    w.FenceValueArray = &val;
-   return D3DKMTWaitForSynchronizationObjectFromCpu(&w);
+   NTSTATUS st = D3DKMTWaitForSynchronizationObjectFromCpu(&w);
+   epi_memory_barrier();
+   return st;
 }
 
 /* Caller must hold edev->submit_mutex.
@@ -700,7 +706,7 @@ epi_bo_init(struct tu_device *dev, struct vk_object_base *base,
    mr.AllocationList = &hAlloc;
    mr.Flags.MustSucceed = 1;
    st = D3DKMTMakeResident(&mr);
-   if (st == STATUS_PENDING)
+   if (st == STATUS_PENDING || (NT_SUCCESS(st) && mr.PagingFenceValue > 0))
       st = epi_wait_paging_fence(edev, mr.PagingFenceValue);
    if (!NT_SUCCESS(st)) {
       mesa_loge("epinephrine: MakeResident(%s) failed 0x%08x", name ? name : "", (unsigned)st);
@@ -724,7 +730,7 @@ epi_bo_init(struct tu_device *dev, struct vk_object_base *base,
    m.SizeInPages = alloc_size / 4096ull;
    m.Protection.Write = (flags & TU_BO_ALLOC_GPU_READ_ONLY) ? 0u : 1u;
    st = D3DKMTMapGpuVirtualAddress(&m);
-   if (st == STATUS_PENDING)
+   if (st == STATUS_PENDING || (NT_SUCCESS(st) && m.PagingFenceValue > 0))
       st = epi_wait_paging_fence(edev, m.PagingFenceValue);
    if (!NT_SUCCESS(st) || m.VirtualAddress == 0) {
       mesa_loge("epinephrine: MapGpuVirtualAddress(%s, base=0x%llx) failed 0x%08x",

@@ -912,6 +912,10 @@ BOOLEAN EpiDsiPersistDeepStandby(_In_opt_ PVOID Pdo, _In_ const EPI_POFX_STATE* 
     EpiSetDword(hDiag, L"DeepStandbyLastReason", pPofx->LastReason);
     EpiSetDword(hDiag, L"DeepStandbyAutoDisabled", pPofx->AutoDisabled);
     EpiSetDword(hDiag, L"DeepStandbyOneShotUsed", pPofx->OneShotConsumed);
+    EpiSetDword(hDiag, L"DeepStandbyDelaySec", pPofx->DelaySec);
+    EpiSetDword(hDiag, L"DeepStandbyDelayArmed", pPofx->DelayArmed);
+    EpiSetDword(hDiag, L"DeepStandbyDelayFired", pPofx->DelayFired);
+    EpiSetDword(hDiag, L"DeepStandbyDelayCancelled", pPofx->DelayCancelled);
     (void)ZwFlushKey(hDiag);
 
     ZwClose(hDiag);

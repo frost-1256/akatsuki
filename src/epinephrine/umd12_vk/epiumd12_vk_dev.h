@@ -478,6 +478,7 @@ struct EpiVk12Device {
     // WDDM 2.0 paging queue
     D3DKMT_HANDLE hPagingQueue = 0;
     D3DKMT_HANDLE hPagingFence = 0;
+    volatile uint64_t* pagingFenceCpu = nullptr;
 
     // Vulkan 1.3 state
     EpiVk12Funcs vk;

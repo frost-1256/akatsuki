@@ -511,7 +511,7 @@ NTSTATUS EpiSmmuEnable(EPI_SMMU* C, volatile ULONG* Cc, volatile ULONG* GmuA)
     { if (READ_REGISTER_ULONG(s+(0x800+i*4)/4) & 0x80000000UL) { ReleaseHardware(C); return STATUS_DEVICE_BUSY; } }
     for (ULONG i = 0; i < 7; ++i)
     { if (READ_REGISTER_ULONG(s+(Cb+i*0x1000)/4) & 0x61) { ReleaseHardware(C); return STATUS_DEVICE_BUSY; } }
-    // Preserve all registers before any write. Never write sCR0 or clear fault status.
+    // Preserve all registers before any write. Never write sCR0; WDDM clears stale W1C faults only after disabling CB0/CB1.
     C->Sctlr = READ_REGISTER_ULONG(s+Cb/4); C->Smr = READ_REGISTER_ULONG(s+0x800/4);
     if (C->Gpu.Configured)
     {
@@ -542,6 +542,22 @@ NTSTATUS EpiSmmuEnable(EPI_SMMU* C, volatile ULONG* Cc, volatile ULONG* GmuA)
     if (C->Wddm)
     {
         if (NT_SUCCESS(st)) { st=Write(C,0x11000,0,0x580); }
+        if (NT_SUCCESS(st))
+        {
+            // Clear stale W1C fault bits left by a prior stopped session before enabling CB1/CB0.
+            // Clean cold boots (no fault bits set) perform zero FSR/sGFSR writes.
+            BOOLEAN clearedFault=FALSE;
+            const ULONG cb0Fsr=READ_REGISTER_ULONG(s+0x10058/4);
+            if ((cb0Fsr&EPI_SMMU_FSR_FAULT_MASK)!=0)
+            { WRITE_REGISTER_ULONG(s+0x10058/4,cb0Fsr); clearedFault=TRUE; }
+            const ULONG cb1Fsr=READ_REGISTER_ULONG(s+0x11058/4);
+            if ((cb1Fsr&EPI_SMMU_FSR_FAULT_MASK)!=0)
+            { WRITE_REGISTER_ULONG(s+0x11058/4,cb1Fsr); clearedFault=TRUE; }
+            const ULONG gfsr=READ_REGISTER_ULONG(s+0x48/4);
+            if (gfsr!=0)
+            { WRITE_REGISTER_ULONG(s+0x48/4,gfsr); clearedFault=TRUE; }
+            if (clearedFault) { KeMemoryBarrier(); }
+        }
         const ULONG gmuValues[]={1,0x1F300,0x38011,0x802020,
             static_cast<ULONG>(C->Root.Pa),static_cast<ULONG>(C->Root.Pa>>32)|0x10000UL,
             0,0x10000,0x44,0};
