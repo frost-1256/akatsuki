@@ -7,6 +7,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <vector>
 
 // ---- Opt-in process filter ----
 
@@ -500,4 +501,626 @@ static inline bool EpiVk12ValidateQueryRange(uint32_t heapCount, uint32_t startE
     if (heapCount == 0u || elementCount == 0u) return false;
     if (startElement >= heapCount) return false;
     return elementCount <= (heapCount - startElement);
+}
+
+// ---- Feature Level 12_0 capability negotiation & graceful fallback (pure C++, host-testable) ----
+
+// Matches D3D12DDI_3DPIPELINELEVEL numeric values from d3d12umddi.h.
+static constexpr uint32_t EPI_VK12_3DPIPELINELEVEL_11_0 = 10u;
+static constexpr uint32_t EPI_VK12_3DPIPELINELEVEL_11_1 = 11u;
+static constexpr uint32_t EPI_VK12_3DPIPELINELEVEL_12_0 = 12u;
+
+// Matches D3D12DDI_RESOURCE_BINDING_TIER and D3D12DDI_TILED_RESOURCES_TIER numeric values.
+static constexpr uint32_t EPI_VK12_RESOURCE_BINDING_TIER_1 = 1u;
+static constexpr uint32_t EPI_VK12_RESOURCE_BINDING_TIER_2 = 2u;
+static constexpr uint32_t EPI_VK12_TILED_RESOURCES_TIER_NOT_SUPPORTED = 0u;
+static constexpr uint32_t EPI_VK12_TILED_RESOURCES_TIER_2 = 2u;
+
+// Tier 2 Resource Binding hardware thresholds per D3D12 specification.
+static constexpr uint32_t EPI_VK12_TIER2_MIN_CBVS_PER_STAGE     = 14u;
+static constexpr uint32_t EPI_VK12_TIER2_MIN_SRVS_PER_STAGE     = 128u;
+static constexpr uint32_t EPI_VK12_TIER2_MIN_UAVS_ALL_STAGES    = 64u;
+static constexpr uint32_t EPI_VK12_TIER2_MIN_SAMPLERS_PER_STAGE = 16u;
+
+struct EpiVk12VkProbeCaps {
+    bool gpuUsable = false;
+    bool hasLogicOp = false;
+    bool hasVertexPipelineStoresAndAtomics = false;
+    bool hasStorageImageReadWithoutFormat = false;
+    bool hasStorageImageWriteWithoutFormat = false;
+    bool hasDescriptorIndexing = false;
+    bool hasDescriptorPartiallyBound = false;
+    bool hasNullDescriptor = false;
+    bool hasRobustBufferAccess = false;
+    bool hasSamplerFilterMinmax = false;
+    bool hasShaderResourceResidency = false;
+    bool hasShaderResourceMinLod = false;
+    bool hasSparseBinding = false;
+    bool hasSparseResidencyBuffer = false;
+    bool hasSparseResidencyImage2DFeature = false; // Raw VkPhysicalDeviceFeatures.sparseResidencyImage2D
+    bool hasSparseResidencyImage2DProbed = false;  // Live 2D sparse image probe succeeded (e.g. Turnip A642L)
+    bool hasSparseResidencyAliased = false;
+    bool hasSparseQueue = false;
+    bool hasInt64 = false;
+    uint32_t maxPerStageUniformBuffers = 0u;
+    uint32_t maxPerStageSampledImages = 0u;
+    uint32_t maxPerStageStorageBuffers = 0u;
+    uint32_t maxPerStageStorageImages = 0u;
+    uint32_t maxPerStageSamplers = 0u;
+
+    bool HasSparseImage2D() const
+    {
+        return hasSparseResidencyImage2DFeature || hasSparseResidencyImage2DProbed;
+    }
+};
+
+struct EpiVk12D3d12Caps {
+    uint32_t pipelineLevel = EPI_VK12_3DPIPELINELEVEL_11_0;
+    uint32_t resourceBindingTier = EPI_VK12_RESOURCE_BINDING_TIER_1;
+    uint32_t tiledResourcesTier = EPI_VK12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
+    bool outputMergerLogicOp = false;
+    bool typedUavLoadAdditionalFormats = false;
+    bool int64Ops = false;
+};
+
+static inline EpiVk12D3d12Caps EpiVk12ComputeD3d12Caps(const EpiVk12VkProbeCaps& vk)
+{
+    EpiVk12D3d12Caps out = {};
+    if (!vk.gpuUsable) return out;
+
+    out.outputMergerLogicOp = vk.hasLogicOp;
+    out.typedUavLoadAdditionalFormats = vk.hasStorageImageReadWithoutFormat;
+    out.int64Ops = vk.hasInt64;
+
+    const bool bindingTier2Ok =
+        vk.maxPerStageUniformBuffers >= EPI_VK12_TIER2_MIN_CBVS_PER_STAGE &&
+        vk.maxPerStageSampledImages  >= EPI_VK12_TIER2_MIN_SRVS_PER_STAGE &&
+        vk.maxPerStageStorageBuffers >= EPI_VK12_TIER2_MIN_UAVS_ALL_STAGES &&
+        vk.maxPerStageStorageImages  >= EPI_VK12_TIER2_MIN_UAVS_ALL_STAGES &&
+        vk.maxPerStageSamplers       >= EPI_VK12_TIER2_MIN_SAMPLERS_PER_STAGE &&
+        (vk.hasDescriptorPartiallyBound || vk.hasNullDescriptor);
+    out.resourceBindingTier = bindingTier2Ok ? EPI_VK12_RESOURCE_BINDING_TIER_2 : EPI_VK12_RESOURCE_BINDING_TIER_1;
+
+    const bool tiledTier2Ok =
+        vk.hasSparseBinding &&
+        vk.hasSparseResidencyBuffer &&
+        vk.HasSparseImage2D() &&
+        vk.hasSparseResidencyAliased &&
+        vk.hasSparseQueue &&
+        vk.hasSamplerFilterMinmax &&
+        vk.hasShaderResourceResidency &&
+        vk.hasShaderResourceMinLod;
+    out.tiledResourcesTier = tiledTier2Ok ? EPI_VK12_TILED_RESOURCES_TIER_2 : EPI_VK12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
+
+    // D3D12 Feature Level 12_0 mandates: OutputMergerLogicOp, VertexPipelineStoresAndAtomics (64 UAVs),
+    // ResourceBindingTier >= 2, TiledResourcesTier >= 2, and TypedUAVLoadAdditionalFormats.
+    // If any prerequisite (e.g. Vulkan sparse support) is unavailable, degrade cleanly to FL 11_0.
+    const bool fl12_0Ok =
+        out.outputMergerLogicOp &&
+        vk.hasVertexPipelineStoresAndAtomics &&
+        out.resourceBindingTier >= EPI_VK12_RESOURCE_BINDING_TIER_2 &&
+        out.tiledResourcesTier  >= EPI_VK12_TILED_RESOURCES_TIER_2 &&
+        out.typedUavLoadAdditionalFormats;
+    out.pipelineLevel = fl12_0Ok ? EPI_VK12_3DPIPELINELEVEL_12_0 : EPI_VK12_3DPIPELINELEVEL_11_0;
+    return out;
+}
+
+static inline bool EpiVk12FormatSupportsTiled(uint32_t dxgiFmt)
+{
+    const EpiVk12FormatInfo fi = EpiVk12GetFormatInfo(dxgiFmt);
+    if (fi.vkFmt == 0u || fi.isTypeless) return false;
+    // Tiled resources require power-of-2 element/block byte sizes (1, 2, 4, 8, 16; excludes 96-bit R32G32B32_*).
+    if (fi.blockBytes != 1u && fi.blockBytes != 2u && fi.blockBytes != 4u &&
+        fi.blockBytes != 8u && fi.blockBytes != 16u) {
+        return false;
+    }
+    // Exclude 2-plane 64-bit depth/stencil and depth/stencil SRV alias views.
+    if (dxgiFmt == 20u || dxgiFmt == 21u || dxgiFmt == 22u || dxgiFmt == 46u || dxgiFmt == 47u) {
+        return false;
+    }
+    return true;
+}
+
+// ---- Tiled / Reserved Resources (64 KiB tiles) & vkQueueBindSparse translation (pure C++, host-testable) ----
+
+static constexpr uint64_t EPI_VK12_TILE_BYTES = 65536ULL; // 64 KiB standard D3D12 tile size
+
+struct EpiVk12TileShape {
+    uint32_t widthInTexels = 128u;
+    uint32_t heightInTexels = 128u;
+    uint32_t depthInTexels = 1u;
+};
+
+// Standard D3D12 64 KiB 2D tile shapes (matches Vulkan sparseResidencyStandard2DBlockShape & Turnip).
+static inline EpiVk12TileShape EpiVk12Standard2DTileShape(uint32_t dxgiFmt, uint32_t sampleCount = 1u)
+{
+    const EpiVk12FormatInfo fi = EpiVk12GetFormatInfo(dxgiFmt);
+    uint32_t w = 128u, h = 128u;
+    if (fi.blockW == 4u && fi.blockH == 4u) {
+        // BC1/BC4 = 8 bytes/block -> 128x64 blocks = 512x256 texels; BC2/BC3/BC5/BC6H/BC7 = 16 bytes/block -> 256x256 texels.
+        w = (fi.blockBytes <= 8u) ? 512u : 256u;
+        h = 256u;
+    } else {
+        switch (fi.blockBytes) {
+        case 1u:  w = 256u; h = 256u; break;
+        case 2u:  w = 256u; h = 128u; break;
+        case 4u:  w = 128u; h = 128u; break;
+        case 8u:  w = 128u; h = 64u;  break;
+        case 16u: w = 64u;  h = 64u;  break;
+        default:  w = 128u; h = 128u; break;
+        }
+        // MSAA reduces tile texel extents by sample count (2x -> /2 W, 4x -> /2 W /2 H, 8x -> /4 W /2 H).
+        if (sampleCount >= 8u)      { w /= 4u; h /= 2u; }
+        else if (sampleCount >= 4u) { w /= 2u; h /= 2u; }
+        else if (sampleCount >= 2u) { w /= 2u; }
+    }
+    return { w ? w : 1u, h ? h : 1u, 1u };
+}
+
+struct EpiVk12MipTileInfo {
+    uint32_t widthInTiles = 0u;
+    uint32_t heightInTiles = 0u;
+    uint32_t depthInTiles = 1u;
+    uint32_t startTileInSlice = 0u; // relative to array slice start
+    bool isPacked = false;
+};
+
+struct EpiVk12TiledResourceLayout {
+    bool isBuffer = false;
+    uint64_t totalBytes = 0u;       // aligned to 64 KiB
+    uint32_t width = 1u;
+    uint32_t height = 1u;
+    uint32_t depth = 1u;
+    uint32_t mipLevels = 1u;
+    uint32_t arraySize = 1u;
+    uint32_t aspectMask = EPI_VK12_ASPECT_COLOR;
+    EpiVk12TileShape tileShape = {};
+
+    // Packed mip tail metadata (from VkSparseImageMemoryRequirements or standard layout)
+    uint32_t numStandardMips = 1u;
+    uint32_t numPackedMips = 0u;
+    uint32_t numTilesForPackedMips = 0u;
+    uint64_t mipTailOffset = 0u;
+    uint64_t mipTailSize = 0u;
+    uint64_t mipTailStride = 0u;
+    bool mipTailSingle = false;
+
+    uint32_t tilesPerSliceStandard = 0u;
+    uint32_t tilesPerSliceTotal = 0u;
+    uint32_t totalTiles = 0u;
+    std::vector<EpiVk12MipTileInfo> mips; // size = mipLevels
+};
+
+static inline EpiVk12TiledResourceLayout EpiVk12BuildTiledBufferLayout(uint64_t byteWidth)
+{
+    EpiVk12TiledResourceLayout l = {};
+    l.isBuffer = true;
+    l.totalBytes = EpiVk12AlignUp(byteWidth ? byteWidth : 1ULL, EPI_VK12_TILE_BYTES);
+    l.width = (uint32_t)(l.totalBytes / EPI_VK12_TILE_BYTES);
+    l.height = 1u;
+    l.depth = 1u;
+    l.mipLevels = 1u;
+    l.arraySize = 1u;
+    l.tileShape = { (uint32_t)EPI_VK12_TILE_BYTES, 1u, 1u };
+    l.numStandardMips = 1u;
+    l.tilesPerSliceStandard = l.width;
+    l.tilesPerSliceTotal = l.width;
+    l.totalTiles = l.width;
+    l.mips.push_back({ l.width, 1u, 1u, 0u, false });
+    return l;
+}
+
+static inline EpiVk12TiledResourceLayout EpiVk12BuildTiledTexture2DLayout(
+    uint32_t width, uint32_t height, uint32_t mipLevels, uint32_t arraySize,
+    uint32_t dxgiFmt, uint32_t sampleCount,
+    const EpiVk12TileShape* vkGranularity = nullptr,
+    uint32_t vkMipTailFirstLod = 0xFFFFFFFFu,
+    uint64_t vkMipTailOffset = 0u,
+    uint64_t vkMipTailSize = 0u,
+    uint64_t vkMipTailStride = 0u,
+    bool vkMipTailSingle = false)
+{
+    EpiVk12TiledResourceLayout l = {};
+    const EpiVk12FormatInfo fi = EpiVk12GetFormatInfo(dxgiFmt);
+    l.isBuffer = false;
+    l.width = width ? width : 1u;
+    l.height = height ? height : 1u;
+    l.depth = 1u;
+    l.mipLevels = mipLevels ? mipLevels : 1u;
+    l.arraySize = arraySize ? arraySize : 1u;
+    l.aspectMask = fi.aspect ? fi.aspect : (uint32_t)EPI_VK12_ASPECT_COLOR;
+
+    if (vkGranularity && vkGranularity->widthInTexels > 0u && vkGranularity->heightInTexels > 0u) {
+        l.tileShape = *vkGranularity;
+    } else {
+        l.tileShape = EpiVk12Standard2DTileShape(dxgiFmt, sampleCount ? sampleCount : 1u);
+    }
+
+    uint32_t firstPacked = l.mipLevels;
+    if (vkMipTailFirstLod != 0xFFFFFFFFu) {
+        firstPacked = (vkMipTailFirstLod < l.mipLevels) ? vkMipTailFirstLod : l.mipLevels;
+    } else {
+        // Default D3D12 rule: first mip whose width or height is smaller than one tile starts the packed mip tail.
+        for (uint32_t m = 0; m < l.mipLevels; ++m) {
+            if (EpiVk12MipDim(l.width, m) < l.tileShape.widthInTexels ||
+                EpiVk12MipDim(l.height, m) < l.tileShape.heightInTexels) {
+                firstPacked = m;
+                break;
+            }
+        }
+    }
+
+    l.numStandardMips = firstPacked;
+    l.numPackedMips = l.mipLevels - firstPacked;
+    l.mipTailOffset = vkMipTailOffset;
+    l.mipTailStride = vkMipTailStride;
+    l.mipTailSingle = vkMipTailSingle;
+    if (l.numPackedMips > 0u) {
+        const uint64_t tailBytes = vkMipTailSize ? EpiVk12AlignUp(vkMipTailSize, EPI_VK12_TILE_BYTES) : EPI_VK12_TILE_BYTES;
+        l.mipTailSize = tailBytes;
+        l.numTilesForPackedMips = (uint32_t)(tailBytes / EPI_VK12_TILE_BYTES);
+    }
+
+    l.mips.resize(l.mipLevels);
+    uint32_t cursor = 0u;
+    for (uint32_t m = 0; m < l.mipLevels; ++m) {
+        auto& mi = l.mips[m];
+        mi.startTileInSlice = cursor;
+        if (m < l.numStandardMips) {
+            const uint32_t mw = EpiVk12MipDim(l.width, m);
+            const uint32_t mh = EpiVk12MipDim(l.height, m);
+            mi.widthInTiles = (mw + l.tileShape.widthInTexels - 1u) / l.tileShape.widthInTexels;
+            mi.heightInTiles = (mh + l.tileShape.heightInTexels - 1u) / l.tileShape.heightInTexels;
+            mi.depthInTiles = 1u;
+            mi.isPacked = false;
+            cursor += mi.widthInTiles * mi.heightInTiles;
+        } else {
+            mi.widthInTiles = l.numTilesForPackedMips;
+            mi.heightInTiles = 1u;
+            mi.depthInTiles = 1u;
+            mi.isPacked = true;
+            mi.startTileInSlice = cursor; // all packed mips share the mip tail tiles at cursor
+        }
+    }
+    l.tilesPerSliceStandard = cursor;
+    l.tilesPerSliceTotal = cursor + (l.mipTailSingle ? 0u : l.numTilesForPackedMips);
+    l.totalTiles = l.tilesPerSliceTotal * l.arraySize + (l.mipTailSingle ? l.numTilesForPackedMips : 0u);
+    l.totalBytes = (uint64_t)l.totalTiles * EPI_VK12_TILE_BYTES;
+    return l;
+}
+
+struct EpiVk12TileBinding {
+    uint64_t memHandle = 0u; // 0 == unmapped / NULL (PRR zero reads, dropped writes)
+    uint64_t memOffset = 0u; // byte offset in VkDeviceMemory (multiple of 64 KiB)
+};
+
+struct EpiVk12TileCoord {
+    uint32_t x = 0u;
+    uint32_t y = 0u;
+    uint32_t z = 0u;
+    uint32_t subresource = 0u;
+};
+
+struct EpiVk12TileRegion {
+    uint32_t numTiles = 0u;
+    bool useBox = false;
+    uint32_t width = 0u;
+    uint16_t height = 1u;
+    uint16_t depth = 1u;
+};
+
+enum EpiVk12TileRangeFlags : uint32_t {
+    EPI_VK12_TILE_RANGE_NONE              = 0x0u,
+    EPI_VK12_TILE_RANGE_NULL              = 0x1u,
+    EPI_VK12_TILE_RANGE_SKIP              = 0x2u,
+    EPI_VK12_TILE_RANGE_REUSE_SINGLE_TILE = 0x4u,
+};
+
+struct EpiVk12SparseBindOp {
+    bool isImageTile = false;      // false -> buffer or opaque image mip-tail bind; true -> 2D image tile bind
+    uint64_t resourceOffset = 0u;  // byte offset (for buffer or opaque mip tail)
+    uint64_t sizeBytes = 0u;       // byte size (for buffer or opaque mip tail)
+    uint32_t mipLevel = 0u;        // for image tile bind
+    uint32_t arrayLayer = 0u;      // for image tile bind
+    uint32_t texelX = 0u;          // for image tile bind
+    uint32_t texelY = 0u;          // for image tile bind
+    uint32_t texelW = 0u;          // for image tile bind
+    uint32_t texelH = 0u;          // for image tile bind
+    uint64_t memHandle = 0u;       // 0 -> VK_NULL_HANDLE (unbind -> PRR zero)
+    uint64_t memOffset = 0u;       // byte offset in VkDeviceMemory
+};
+
+namespace epi_tile_detail {
+
+struct TileLoc {
+    uint32_t linearIdx = 0u;
+    bool isImageTile = false;
+    uint64_t resourceOffset = 0u;
+    uint32_t mipLevel = 0u;
+    uint32_t arrayLayer = 0u;
+    uint32_t tileX = 0u;
+    uint32_t tileY = 0u;
+    bool valid = false;
+};
+
+static inline TileLoc ResolveTileCoord(const EpiVk12TiledResourceLayout& l,
+                                       uint32_t subresource, uint32_t x, uint32_t y, uint32_t z)
+{
+    TileLoc out = {};
+    if (l.isBuffer) {
+        if (x >= l.totalTiles) return out;
+        out.linearIdx = x;
+        out.isImageTile = false;
+        out.resourceOffset = (uint64_t)x * EPI_VK12_TILE_BYTES;
+        out.valid = true;
+        return out;
+    }
+    const uint32_t mip = subresource % l.mipLevels;
+    const uint32_t slice = (subresource / l.mipLevels) + z;
+    if (mip >= l.mipLevels || slice >= l.arraySize) return out;
+    const auto& mi = l.mips[mip];
+    if (mi.isPacked) {
+        if (x >= l.numTilesForPackedMips) return out;
+        const uint32_t base = l.mipTailSingle
+                                  ? (l.tilesPerSliceStandard * l.arraySize)
+                                  : (slice * l.tilesPerSliceTotal + l.tilesPerSliceStandard);
+        const uint64_t tailBase = l.mipTailOffset + (l.mipTailSingle ? 0ULL : (uint64_t)slice * l.mipTailStride);
+        out.linearIdx = base + x;
+        out.isImageTile = false;
+        out.resourceOffset = tailBase + (uint64_t)x * EPI_VK12_TILE_BYTES;
+        out.mipLevel = mip;
+        out.arrayLayer = slice;
+        out.valid = (out.linearIdx < l.totalTiles);
+        return out;
+    }
+    if (x >= mi.widthInTiles || y >= mi.heightInTiles) return out;
+    const uint32_t idxInMip = y * mi.widthInTiles + x;
+    out.linearIdx = slice * l.tilesPerSliceTotal + mi.startTileInSlice + idxInMip;
+    out.isImageTile = true;
+    out.mipLevel = mip;
+    out.arrayLayer = slice;
+    out.tileX = x;
+    out.tileY = y;
+    out.valid = (out.linearIdx < l.totalTiles);
+    return out;
+}
+
+static inline TileLoc ResolveLinearTileIndex(const EpiVk12TiledResourceLayout& l, uint32_t linearIdx)
+{
+    TileLoc out = {};
+    if (linearIdx >= l.totalTiles) return out;
+    if (l.isBuffer) {
+        out.linearIdx = linearIdx;
+        out.isImageTile = false;
+        out.resourceOffset = (uint64_t)linearIdx * EPI_VK12_TILE_BYTES;
+        out.valid = true;
+        return out;
+    }
+    if (l.mipTailSingle && linearIdx >= l.tilesPerSliceStandard * l.arraySize) {
+        const uint32_t tailIdx = linearIdx - l.tilesPerSliceStandard * l.arraySize;
+        out.linearIdx = linearIdx;
+        out.isImageTile = false;
+        out.resourceOffset = l.mipTailOffset + (uint64_t)tailIdx * EPI_VK12_TILE_BYTES;
+        out.mipLevel = l.numStandardMips;
+        out.arrayLayer = 0u;
+        out.valid = true;
+        return out;
+    }
+    const uint32_t slice = l.tilesPerSliceTotal ? (linearIdx / l.tilesPerSliceTotal) : 0u;
+    const uint32_t inSlice = l.tilesPerSliceTotal ? (linearIdx % l.tilesPerSliceTotal) : 0u;
+    if (slice >= l.arraySize) return out;
+    if (inSlice >= l.tilesPerSliceStandard) {
+        const uint32_t tailIdx = inSlice - l.tilesPerSliceStandard;
+        out.linearIdx = linearIdx;
+        out.isImageTile = false;
+        out.resourceOffset = l.mipTailOffset + (uint64_t)slice * l.mipTailStride + (uint64_t)tailIdx * EPI_VK12_TILE_BYTES;
+        out.mipLevel = l.numStandardMips;
+        out.arrayLayer = slice;
+        out.valid = true;
+        return out;
+    }
+    for (uint32_t m = 0; m < l.numStandardMips; ++m) {
+        const auto& mi = l.mips[m];
+        const uint32_t cnt = mi.widthInTiles * mi.heightInTiles;
+        if (inSlice >= mi.startTileInSlice && inSlice < mi.startTileInSlice + cnt) {
+            const uint32_t local = inSlice - mi.startTileInSlice;
+            out.linearIdx = linearIdx;
+            out.isImageTile = true;
+            out.mipLevel = m;
+            out.arrayLayer = slice;
+            out.tileX = local % mi.widthInTiles;
+            out.tileY = local / mi.widthInTiles;
+            out.valid = true;
+            return out;
+        }
+    }
+    return out;
+}
+
+static inline void ExpandRegionTiles(
+    const EpiVk12TiledResourceLayout& l,
+    const EpiVk12TileCoord& start,
+    const EpiVk12TileRegion* reg,
+    bool singleRegionDefaultWhole,
+    std::vector<TileLoc>& outTiles)
+{
+    if (!reg) {
+        if (singleRegionDefaultWhole) {
+            for (uint32_t i = 0; i < l.totalTiles; ++i) {
+                TileLoc tl = ResolveLinearTileIndex(l, i);
+                if (tl.valid) outTiles.push_back(tl);
+            }
+        } else {
+            TileLoc tl = ResolveTileCoord(l, start.subresource, start.x, start.y, start.z);
+            if (tl.valid) outTiles.push_back(tl);
+        }
+        return;
+    }
+
+    if (reg->useBox) {
+        const uint32_t bw = reg->width ? reg->width : 1u;
+        const uint32_t bh = reg->height ? reg->height : 1u;
+        const uint32_t bd = reg->depth ? reg->depth : 1u;
+        for (uint32_t dz = 0; dz < bd; ++dz) {
+            for (uint32_t dy = 0; dy < bh; ++dy) {
+                for (uint32_t dx = 0; dx < bw; ++dx) {
+                    TileLoc tl = ResolveTileCoord(l, start.subresource, start.x + dx, start.y + dy, start.z + dz);
+                    if (tl.valid) outTiles.push_back(tl);
+                }
+            }
+        }
+    } else {
+        const TileLoc first = ResolveTileCoord(l, start.subresource, start.x, start.y, start.z);
+        if (!first.valid) return;
+        const uint32_t count = reg->numTiles ? reg->numTiles : (l.totalTiles - first.linearIdx);
+        for (uint32_t i = 0; i < count && (first.linearIdx + i) < l.totalTiles; ++i) {
+            TileLoc tl = ResolveLinearTileIndex(l, first.linearIdx + i);
+            if (tl.valid) outTiles.push_back(tl);
+        }
+    }
+}
+
+static inline void EmitSparseBindOp(
+    const EpiVk12TiledResourceLayout& l,
+    const TileLoc& tl,
+    uint64_t memHandle,
+    uint64_t memOffset,
+    std::vector<EpiVk12SparseBindOp>& outOps)
+{
+    if (!tl.isImageTile) {
+        const uint64_t sz = EPI_VK12_TILE_BYTES;
+        // Coalesce contiguous buffer / opaque mip-tail binds on the same VkDeviceMemory (or both NULL).
+        if (!outOps.empty()) {
+            auto& prev = outOps.back();
+            if (!prev.isImageTile &&
+                prev.memHandle == memHandle &&
+                prev.resourceOffset + prev.sizeBytes == tl.resourceOffset &&
+                (memHandle == 0u || prev.memOffset + prev.sizeBytes == memOffset)) {
+                prev.sizeBytes += sz;
+                return;
+            }
+        }
+        EpiVk12SparseBindOp op = {};
+        op.isImageTile = false;
+        op.resourceOffset = tl.resourceOffset;
+        op.sizeBytes = sz;
+        op.memHandle = memHandle;
+        op.memOffset = memHandle ? memOffset : 0u;
+        outOps.push_back(op);
+    } else {
+        const uint32_t mw = EpiVk12MipDim(l.width, tl.mipLevel);
+        const uint32_t mh = EpiVk12MipDim(l.height, tl.mipLevel);
+        const uint32_t ox = tl.tileX * l.tileShape.widthInTexels;
+        const uint32_t oy = tl.tileY * l.tileShape.heightInTexels;
+        const uint32_t ex = (ox + l.tileShape.widthInTexels <= mw) ? l.tileShape.widthInTexels : (mw - ox);
+        const uint32_t ey = (oy + l.tileShape.heightInTexels <= mh) ? l.tileShape.heightInTexels : (mh - oy);
+        EpiVk12SparseBindOp op = {};
+        op.isImageTile = true;
+        op.mipLevel = tl.mipLevel;
+        op.arrayLayer = tl.arrayLayer;
+        op.texelX = ox;
+        op.texelY = oy;
+        op.texelW = ex ? ex : 1u;
+        op.texelH = ey ? ey : 1u;
+        op.memHandle = memHandle;
+        op.memOffset = memHandle ? memOffset : 0u;
+        outOps.push_back(op);
+    }
+}
+
+} // namespace epi_tile_detail
+
+static inline bool EpiVk12TranslateUpdateTileMappings(
+    const EpiVk12TiledResourceLayout& layout,
+    std::vector<EpiVk12TileBinding>& tileMappings,
+    uint32_t numRegions,
+    const EpiVk12TileCoord* regionCoords,
+    const EpiVk12TileRegion* regionSizes,
+    uint64_t heapMemHandle,
+    uint64_t heapSizeBytes,
+    uint32_t numRanges,
+    const uint32_t* rangeFlags,
+    const uint32_t* heapStartOffsets,
+    const uint32_t* rangeTileCounts,
+    std::vector<EpiVk12SparseBindOp>& outOps)
+{
+    outOps.clear();
+    if (layout.totalTiles == 0u || numRegions == 0u) return false;
+    if (tileMappings.size() < layout.totalTiles) tileMappings.resize(layout.totalTiles);
+
+    std::vector<epi_tile_detail::TileLoc> tiles;
+    const bool singleWhole = (numRegions == 1u);
+    for (uint32_t r = 0; r < numRegions; ++r) {
+        const EpiVk12TileCoord coord = regionCoords ? regionCoords[r] : EpiVk12TileCoord{};
+        const EpiVk12TileRegion* reg = regionSizes ? &regionSizes[r] : nullptr;
+        epi_tile_detail::ExpandRegionTiles(layout, coord, reg, singleWhole, tiles);
+    }
+    if (tiles.empty()) return true;
+
+    const uint32_t effRanges = numRanges ? numRanges : 1u;
+    const uint64_t maxHeapTiles = heapMemHandle ? (heapSizeBytes / EPI_VK12_TILE_BYTES) : 0ULL;
+    size_t tileCursor = 0;
+    uint64_t seqHeapTile = 0;
+
+    for (uint32_t ri = 0; ri < effRanges && tileCursor < tiles.size(); ++ri) {
+        const uint32_t fl = rangeFlags ? rangeFlags[ri] : (uint32_t)EPI_VK12_TILE_RANGE_NONE;
+        const uint32_t count = rangeTileCounts ? rangeTileCounts[ri] : (uint32_t)(tiles.size() - tileCursor);
+        const uint64_t baseHeapTile = heapStartOffsets ? (uint64_t)heapStartOffsets[ri] : seqHeapTile;
+
+        if (fl & EPI_VK12_TILE_RANGE_SKIP) {
+            tileCursor += (count < tiles.size() - tileCursor) ? count : (tiles.size() - tileCursor);
+            continue;
+        }
+
+        const bool isNull = (fl & EPI_VK12_TILE_RANGE_NULL) != 0 || heapMemHandle == 0u;
+        const bool isReuse = (fl & EPI_VK12_TILE_RANGE_REUSE_SINGLE_TILE) != 0;
+
+        for (uint32_t k = 0; k < count && tileCursor < tiles.size(); ++k, ++tileCursor) {
+            const auto& tl = tiles[tileCursor];
+            uint64_t memH = 0u;
+            uint64_t memOff = 0u;
+            if (!isNull) {
+                const uint64_t heapTile = isReuse ? baseHeapTile : (baseHeapTile + (uint64_t)k);
+                if (heapTile >= maxHeapTiles) return false; // OOB heap tile offset rejected safely
+                memH = heapMemHandle;
+                memOff = heapTile * EPI_VK12_TILE_BYTES;
+            }
+            tileMappings[tl.linearIdx] = { memH, memOff };
+            epi_tile_detail::EmitSparseBindOp(layout, tl, memH, memOff, outOps);
+        }
+        if (!isNull && !heapStartOffsets) {
+            seqHeapTile = isReuse ? (baseHeapTile + 1u) : (baseHeapTile + count);
+        }
+    }
+    return true;
+}
+
+static inline bool EpiVk12TranslateCopyTileMappings(
+    const EpiVk12TiledResourceLayout& dstLayout,
+    std::vector<EpiVk12TileBinding>& dstMappings,
+    const EpiVk12TileCoord& dstStart,
+    const EpiVk12TiledResourceLayout& srcLayout,
+    const std::vector<EpiVk12TileBinding>& srcMappings,
+    const EpiVk12TileCoord& srcStart,
+    const EpiVk12TileRegion& regionSize,
+    std::vector<EpiVk12SparseBindOp>& outOps)
+{
+    outOps.clear();
+    if (dstLayout.totalTiles == 0u || srcLayout.totalTiles == 0u) return false;
+    if (dstMappings.size() < dstLayout.totalTiles) dstMappings.resize(dstLayout.totalTiles);
+
+    std::vector<epi_tile_detail::TileLoc> dstTiles;
+    std::vector<epi_tile_detail::TileLoc> srcTiles;
+    epi_tile_detail::ExpandRegionTiles(dstLayout, dstStart, &regionSize, false, dstTiles);
+    epi_tile_detail::ExpandRegionTiles(srcLayout, srcStart, &regionSize, false, srcTiles);
+
+    const size_t n = dstTiles.size() < srcTiles.size() ? dstTiles.size() : srcTiles.size();
+    for (size_t i = 0; i < n; ++i) {
+        const auto& dt = dstTiles[i];
+        const auto& st = srcTiles[i];
+        const EpiVk12TileBinding b = (st.linearIdx < srcMappings.size()) ? srcMappings[st.linearIdx] : EpiVk12TileBinding{};
+        dstMappings[dt.linearIdx] = b;
+        epi_tile_detail::EmitSparseBindOp(dstLayout, dt, b.memHandle, b.memOffset, outOps);
+    }
+    return true;
 }

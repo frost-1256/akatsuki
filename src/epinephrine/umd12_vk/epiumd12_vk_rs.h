@@ -63,8 +63,19 @@ enum EpiVk12VkDescType : uint32_t {
 
 static constexpr uint32_t EPI_VK12_RS_OFFSET_APPEND   = 0xFFFFFFFFu;
 static constexpr uint32_t EPI_VK12_RS_UNBOUNDED_COUNT = 0xFFFFFFFFu;
-static constexpr uint32_t EPI_VK12_RS_MAX_SCALAR_SLOTS = 16u;
-static constexpr uint32_t EPI_VK12_RS_MAX_ARRAY_SLOTS  = 64u;
+// Tier 2 Resource Binding caps:
+// - CBV: up to 14/stage (16 scalar + 16 array)
+// - Sampler: full-heap (16 scalar + 256 array)
+// - UAV: 64 across all stages (64 scalar + 64 array)
+// - SRV: full-heap (128 scalar + 256 array)
+static constexpr uint32_t EPI_VK12_RS_MAX_SCALAR_SLOTS         = 16u;
+static constexpr uint32_t EPI_VK12_RS_MAX_SCALAR_SLOTS_CBV     = 16u;
+static constexpr uint32_t EPI_VK12_RS_MAX_SCALAR_SLOTS_SAMPLER = 16u;
+static constexpr uint32_t EPI_VK12_RS_MAX_SCALAR_SLOTS_UAV     = 64u;
+static constexpr uint32_t EPI_VK12_RS_MAX_SCALAR_SLOTS_SRV     = 128u;
+static constexpr uint32_t EPI_VK12_RS_MAX_ARRAY_SLOTS          = 256u;
+static constexpr uint32_t EPI_VK12_RS_MAX_ARRAY_SLOTS_CBV      = 16u;
+static constexpr uint32_t EPI_VK12_RS_MAX_ARRAY_SLOTS_UAV      = 64u;
 
 struct EpiVk12RsRange {
     EpiVk12RsRangeType type = EpiVk12RsRangeType::Srv;
@@ -582,7 +593,37 @@ struct EpiVk12RsPlan {
         }
         return false;
     }
+    // Count total descriptors required per VkDescriptorType (indexed 0..7) so transient pools size safely.
+    void CalcDescriptorTypeCounts(uint32_t outCounts[8]) const
+    {
+        for (uint32_t i = 0; i < 8u; ++i) outCounts[i] = 0u;
+        for (const auto& b : set0Bindings) {
+            if (b.vkDescType < 8u) outCounts[b.vkDescType] += b.descriptorCount;
+        }
+    }
 };
+
+static inline uint32_t EpiVk12MaxScalarSlotsForRange(EpiVk12RsRangeType t)
+{
+    switch (t) {
+    case EpiVk12RsRangeType::Cbv:     return EPI_VK12_RS_MAX_SCALAR_SLOTS_CBV;
+    case EpiVk12RsRangeType::Sampler: return EPI_VK12_RS_MAX_SCALAR_SLOTS_SAMPLER;
+    case EpiVk12RsRangeType::Uav:     return EPI_VK12_RS_MAX_SCALAR_SLOTS_UAV;
+    case EpiVk12RsRangeType::Srv:     return EPI_VK12_RS_MAX_SCALAR_SLOTS_SRV;
+    default:                          return EPI_VK12_RS_MAX_SCALAR_SLOTS;
+    }
+}
+
+static inline uint32_t EpiVk12MaxArraySlotsForRange(EpiVk12RsRangeType t)
+{
+    switch (t) {
+    case EpiVk12RsRangeType::Cbv:     return EPI_VK12_RS_MAX_ARRAY_SLOTS_CBV;
+    case EpiVk12RsRangeType::Uav:     return EPI_VK12_RS_MAX_ARRAY_SLOTS_UAV;
+    case EpiVk12RsRangeType::Sampler: return EPI_VK12_RS_MAX_ARRAY_SLOTS;
+    case EpiVk12RsRangeType::Srv:     return EPI_VK12_RS_MAX_ARRAY_SLOTS;
+    default:                          return EPI_VK12_RS_MAX_ARRAY_SLOTS;
+    }
+}
 
 static inline void EpiVk12BuildRootSigPlan(const EpiVk12RsDesc& desc, EpiVk12RsPlan& plan)
 {
@@ -626,10 +667,12 @@ static inline void EpiVk12BuildRootSigPlan(const EpiVk12RsDesc& desc, EpiVk12RsP
                 rp.registerSpace = r.registerSpace;
                 rp.numDescriptors = r.numDescriptors;
                 rp.tableOffset = r.resolvedOffsetInTable;
+                const uint32_t maxArray = EpiVk12MaxArraySlotsForRange(r.type);
+                const uint32_t maxScalar = EpiVk12MaxScalarSlotsForRange(r.type);
                 rp.arrayCount = (r.numDescriptors == EPI_VK12_RS_UNBOUNDED_COUNT)
-                                    ? EPI_VK12_RS_MAX_ARRAY_SLOTS
-                                    : (std::min)(r.numDescriptors, EPI_VK12_RS_MAX_ARRAY_SLOTS);
-                rp.scalarSlots = (std::min)(rp.arrayCount, EPI_VK12_RS_MAX_SCALAR_SLOTS);
+                                    ? maxArray
+                                    : (std::min)(r.numDescriptors, maxArray);
+                rp.scalarSlots = (std::min)(rp.arrayCount, maxScalar);
                 rp.hasSeparateArray = (rp.arrayCount > 1u);
 
                 if (r.type == EpiVk12RsRangeType::Cbv || r.type == EpiVk12RsRangeType::Sampler) {

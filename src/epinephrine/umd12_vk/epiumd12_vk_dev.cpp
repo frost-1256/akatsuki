@@ -32,6 +32,7 @@ static void FillTable(Table* t, Fn stub)
 static HMODULE g_IcdMod = nullptr;
 static SRWLOCK g_ProbeLock = SRWLOCK_INIT;
 static volatile LONG g_ProbeState = 0; // 0 = unknown, 1 = usable, 2 = failed
+static EpiVk12VkProbeCaps g_ProbeCaps = {};
 
 static bool LoadVulkan13Funcs(EpiVk12Funcs& f)
 {
@@ -97,12 +98,43 @@ static bool InitVulkan13Device(EpiVk12Device* d)
     d->vk.GetPhysicalDeviceQueueFamilyProperties(d->physDev, &count, qf);
     while (d->queueFamily + 1u < count && !(qf[d->queueFamily].queueFlags & VK_QUEUE_GRAPHICS_BIT)) ++d->queueFamily;
 
-    // Query Vulkan 1.2 + 1.3 features
+    bool hasSparseQueue = false;
+    d->sparseQueueFamily = d->queueFamily;
+    if (d->queueFamily < count && (qf[d->queueFamily].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT)) {
+        hasSparseQueue = true;
+    } else {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (qf[i].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) {
+                d->sparseQueueFamily = i;
+                hasSparseQueue = true;
+                break;
+            }
+        }
+    }
+
+    // Check optional device extensions (VK_EXT_robustness2 for Tier 2 nullDescriptor).
+    bool hasExtRobustness2 = false;
+    uint32_t extCount = 0;
+    if (d->vk.EnumerateDeviceExtensionProperties(d->physDev, nullptr, &extCount, nullptr) == VK_SUCCESS && extCount > 0) {
+        std::vector<VkExtensionProperties> exts(extCount);
+        if (d->vk.EnumerateDeviceExtensionProperties(d->physDev, nullptr, &extCount, exts.data()) == VK_SUCCESS) {
+            for (const auto& e : exts) {
+                if (strcmp(e.extensionName, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME) == 0) {
+                    hasExtRobustness2 = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Query Vulkan 1.2 + 1.3 + robustness2 features
+    VkPhysicalDeviceRobustness2FeaturesEXT hasRob2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT };
     VkPhysicalDeviceVulkan13Features has13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
     VkPhysicalDeviceVulkan12Features has12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
     VkPhysicalDeviceFeatures2 has2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
     has2.pNext = &has12;
     has12.pNext = &has13;
+    if (hasExtRobustness2) has13.pNext = &hasRob2;
     d->vk.GetPhysicalDeviceFeatures2(d->physDev, &has2);
 
     if (!has13.dynamicRendering || !has13.synchronization2) {
@@ -111,7 +143,13 @@ static bool InitVulkan13Device(EpiVk12Device* d)
         return false;
     }
 
+    VkPhysicalDeviceRobustness2FeaturesEXT enRob2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT };
+    enRob2.robustBufferAccess2 = hasRob2.robustBufferAccess2;
+    enRob2.robustImageAccess2 = hasRob2.robustImageAccess2;
+    enRob2.nullDescriptor = hasRob2.nullDescriptor;
+
     VkPhysicalDeviceVulkan13Features en13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+    if (hasExtRobustness2) en13.pNext = &enRob2;
     en13.dynamicRendering = VK_TRUE;
     en13.synchronization2 = VK_TRUE;
     en13.maintenance4 = has13.maintenance4;
@@ -123,6 +161,7 @@ static bool InitVulkan13Device(EpiVk12Device* d)
     en12.bufferDeviceAddress = has12.bufferDeviceAddress;
     en12.hostQueryReset = has12.hostQueryReset;
     en12.drawIndirectCount = has12.drawIndirectCount;
+    en12.samplerFilterMinmax = has12.samplerFilterMinmax;
     en12.scalarBlockLayout = has12.scalarBlockLayout;
     en12.uniformBufferStandardLayout = has12.uniformBufferStandardLayout;
     en12.descriptorIndexing = has12.descriptorIndexing;
@@ -154,17 +193,43 @@ static bool InitVulkan13Device(EpiVk12Device* d)
     en2.features.shaderStorageImageReadWithoutFormat = has2.features.shaderStorageImageReadWithoutFormat;
     en2.features.shaderStorageImageWriteWithoutFormat = has2.features.shaderStorageImageWriteWithoutFormat;
     en2.features.robustBufferAccess = has2.features.robustBufferAccess;
+    en2.features.shaderInt64 = has2.features.shaderInt64;
+    en2.features.shaderSampledImageArrayDynamicIndexing = has2.features.shaderSampledImageArrayDynamicIndexing;
+    en2.features.shaderStorageBufferArrayDynamicIndexing = has2.features.shaderStorageBufferArrayDynamicIndexing;
+    en2.features.shaderStorageImageArrayDynamicIndexing = has2.features.shaderStorageImageArrayDynamicIndexing;
+    en2.features.shaderUniformBufferArrayDynamicIndexing = has2.features.shaderUniformBufferArrayDynamicIndexing;
+    en2.features.sparseBinding = has2.features.sparseBinding;
+    en2.features.sparseResidencyBuffer = has2.features.sparseResidencyBuffer;
+    en2.features.sparseResidencyImage2D = has2.features.sparseResidencyImage2D;
+    en2.features.sparseResidencyAliased = has2.features.sparseResidencyAliased;
+    en2.features.shaderResourceResidency = has2.features.shaderResourceResidency;
+    en2.features.shaderResourceMinLod = has2.features.shaderResourceMinLod;
 
     const float prio = 1.0f;
-    VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
-    qci.queueFamilyIndex = d->queueFamily;
-    qci.queueCount = 1;
-    qci.pQueuePriorities = &prio;
+    VkDeviceQueueCreateInfo qcis[2] = {};
+    uint32_t qciCount = 1u;
+    qcis[0].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qcis[0].queueFamilyIndex = d->queueFamily;
+    qcis[0].queueCount = 1;
+    qcis[0].pQueuePriorities = &prio;
+    if (hasSparseQueue && d->sparseQueueFamily != d->queueFamily) {
+        qcis[1].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qcis[1].queueFamilyIndex = d->sparseQueueFamily;
+        qcis[1].queueCount = 1;
+        qcis[1].pQueuePriorities = &prio;
+        qciCount = 2u;
+    }
+
+    const char* enabledExts[1] = {};
+    uint32_t enabledExtCount = 0u;
+    if (hasExtRobustness2) enabledExts[enabledExtCount++] = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
 
     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     dci.pNext = &en2;
-    dci.queueCreateInfoCount = 1;
-    dci.pQueueCreateInfos = &qci;
+    dci.queueCreateInfoCount = qciCount;
+    dci.pQueueCreateInfos = qcis;
+    dci.enabledExtensionCount = enabledExtCount;
+    dci.ppEnabledExtensionNames = enabledExtCount ? enabledExts : nullptr;
 
     vr = d->vk.CreateDevice(d->physDev, &dci, nullptr, &d->dev);
     if (vr != VK_SUCCESS) {
@@ -180,6 +245,10 @@ static bool InitVulkan13Device(EpiVk12Device* d)
         d->vk.GetDeviceProcAddr(d->dev, "vkCmdDrawIndirectCount"));
     d->vk.CmdDrawIndexedIndirectCount = reinterpret_cast<PFN_vkCmdDrawIndexedIndirectCount>(
         d->vk.GetDeviceProcAddr(d->dev, "vkCmdDrawIndexedIndirectCount"));
+    d->vk.GetImageSparseMemoryRequirements = reinterpret_cast<PFN_vkGetImageSparseMemoryRequirements>(
+        d->vk.GetDeviceProcAddr(d->dev, "vkGetImageSparseMemoryRequirements"));
+    d->vk.QueueBindSparse = reinterpret_cast<PFN_vkQueueBindSparse>(
+        d->vk.GetDeviceProcAddr(d->dev, "vkQueueBindSparse"));
 
     d->pipeCache.dev = d->dev;
     d->pipeCache.log = EpiVk12LogVerbose;
@@ -208,6 +277,10 @@ static bool InitVulkan13Device(EpiVk12Device* d)
     }
 
     d->vk.GetDeviceQueue(d->dev, d->queueFamily, 0, &d->queue);
+    if (hasSparseQueue) {
+        if (d->sparseQueueFamily == d->queueFamily) d->sparseQueue = d->queue;
+        else d->vk.GetDeviceQueue(d->dev, d->sparseQueueFamily, 0, &d->sparseQueue);
+    }
     d->feats = en2.features;
     d->hasDynRender = true;
     d->hasSync2 = true;
@@ -220,14 +293,97 @@ static bool InitVulkan13Device(EpiVk12Device* d)
     d->hasOcclusionQueryPrecise = (en2.features.occlusionQueryPrecise != VK_FALSE);
     d->hasPipelineStatisticsQuery = (en2.features.pipelineStatisticsQuery != VK_FALSE);
     d->hasDescriptorPartiallyBound = (en12.descriptorBindingPartiallyBound != VK_FALSE);
+    d->hasNullDescriptor = (hasExtRobustness2 && enRob2.nullDescriptor != VK_FALSE);
+    d->hasSamplerFilterMinmax = (en12.samplerFilterMinmax != VK_FALSE);
+    d->hasSparseBinding = (en2.features.sparseBinding != VK_FALSE);
+    d->hasSparseResidencyBuffer = (en2.features.sparseResidencyBuffer != VK_FALSE);
+    d->hasSparseResidencyAliased = (en2.features.sparseResidencyAliased != VK_FALSE);
     d->hasScalarBlockLayout = (en12.scalarBlockLayout != VK_FALSE);
     d->hasDemoteToHelper = (en13.shaderDemoteToHelperInvocation != VK_FALSE);
     d->hasStorageImageReadWithoutFormat = (en2.features.shaderStorageImageReadWithoutFormat != VK_FALSE);
 
-    EpiVk12LogVerbose("Vulkan 1.3 ready: %s dynRender=%d sync2=%d timeline=%d bda=%d indirectCnt=%d hostQReset=%d occPrec=%d maxPush=%u",
-                      p2.properties.deviceName, (int)d->hasDynRender, (int)d->hasSync2,
-                      (int)d->hasTimeline, (int)d->hasBda, (int)d->hasDrawIndirectCount,
-                      (int)d->hasHostQueryReset, (int)d->hasOcclusionQueryPrecise, d->limits.maxPushConstantsSize);
+    // Live-probe 2D sparse residency image creation when PRR sparse buffer/aliasing + sparse queue are present
+    // but the Vulkan driver conservatively left sparseResidencyImage2D=0 (e.g. Turnip a6xx UBWC mutable gate).
+    bool sparseImg2DProbed = false;
+    if (d->hasSparseBinding && d->hasSparseResidencyBuffer && d->hasSparseResidencyAliased &&
+        hasSparseQueue && d->vk.QueueBindSparse && d->vk.GetImageSparseMemoryRequirements &&
+        !en2.features.sparseResidencyImage2D) {
+        VkImage testImg = VK_NULL_HANDLE;
+        VkImageCreateInfo tci = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+        tci.flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                    VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                    VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+        tci.imageType = VK_IMAGE_TYPE_2D;
+        tci.format = VK_FORMAT_R8G8B8A8_UNORM;
+        tci.extent = { 256u, 256u, 1u };
+        tci.mipLevels = 1u;
+        tci.arrayLayers = 1u;
+        tci.samples = VK_SAMPLE_COUNT_1_BIT;
+        tci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        tci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        tci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        tci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (d->vk.CreateImage(d->dev, &tci, nullptr, &testImg) == VK_SUCCESS && testImg) {
+            uint32_t rc = 0;
+            d->vk.GetImageSparseMemoryRequirements(d->dev, testImg, &rc, nullptr);
+            if (rc > 0u) {
+                VkSparseImageMemoryRequirements sreq = {};
+                uint32_t one = 1u;
+                d->vk.GetImageSparseMemoryRequirements(d->dev, testImg, &one, &sreq);
+                if (sreq.formatProperties.imageGranularity.width > 0u &&
+                    sreq.formatProperties.imageGranularity.height > 0u) {
+                    sparseImg2DProbed = true;
+                }
+            }
+            d->vk.DestroyImage(d->dev, testImg, nullptr);
+        }
+    }
+    d->hasSparseResidencyImage2D = (en2.features.sparseResidencyImage2D != VK_FALSE) || sparseImg2DProbed;
+
+    d->vkCaps = {};
+    d->vkCaps.gpuUsable = true;
+    d->vkCaps.hasLogicOp = (en2.features.logicOp != VK_FALSE);
+    d->vkCaps.hasVertexPipelineStoresAndAtomics = (en2.features.vertexPipelineStoresAndAtomics != VK_FALSE);
+    d->vkCaps.hasStorageImageReadWithoutFormat = d->hasStorageImageReadWithoutFormat;
+    d->vkCaps.hasStorageImageWriteWithoutFormat = (en2.features.shaderStorageImageWriteWithoutFormat != VK_FALSE);
+    d->vkCaps.hasDescriptorIndexing = (en12.descriptorIndexing != VK_FALSE);
+    d->vkCaps.hasDescriptorPartiallyBound = d->hasDescriptorPartiallyBound;
+    d->vkCaps.hasNullDescriptor = d->hasNullDescriptor;
+    d->vkCaps.hasRobustBufferAccess = (en2.features.robustBufferAccess != VK_FALSE);
+    d->vkCaps.hasSamplerFilterMinmax = d->hasSamplerFilterMinmax;
+    d->vkCaps.hasShaderResourceResidency = (en2.features.shaderResourceResidency != VK_FALSE);
+    d->vkCaps.hasShaderResourceMinLod = (en2.features.shaderResourceMinLod != VK_FALSE);
+    d->vkCaps.hasSparseBinding = d->hasSparseBinding;
+    d->vkCaps.hasSparseResidencyBuffer = d->hasSparseResidencyBuffer;
+    d->vkCaps.hasSparseResidencyImage2DFeature = (en2.features.sparseResidencyImage2D != VK_FALSE);
+    d->vkCaps.hasSparseResidencyImage2DProbed = sparseImg2DProbed;
+    d->vkCaps.hasSparseResidencyAliased = d->hasSparseResidencyAliased;
+    d->vkCaps.hasSparseQueue = hasSparseQueue && (d->vk.QueueBindSparse != nullptr);
+    d->vkCaps.hasInt64 = (en2.features.shaderInt64 != VK_FALSE);
+    d->vkCaps.maxPerStageUniformBuffers = d->limits.maxPerStageDescriptorUniformBuffers;
+    d->vkCaps.maxPerStageSampledImages = d->limits.maxPerStageDescriptorSampledImages;
+    d->vkCaps.maxPerStageStorageBuffers = d->limits.maxPerStageDescriptorStorageBuffers;
+    d->vkCaps.maxPerStageStorageImages = d->limits.maxPerStageDescriptorStorageImages;
+    d->vkCaps.maxPerStageSamplers = d->limits.maxPerStageDescriptorSamplers;
+
+    d->d3dCaps = EpiVk12ComputeD3d12Caps(d->vkCaps);
+    d->hasTiledResourcesTier2 = (d->d3dCaps.tiledResourcesTier >= EPI_VK12_TILED_RESOURCES_TIER_2);
+    d->hasResourceBindingTier2 = (d->d3dCaps.resourceBindingTier >= EPI_VK12_RESOURCE_BINDING_TIER_2);
+
+    if (!d->hasNullDescriptor || !d->hasDescriptorPartiallyBound) {
+        InitFallbackDummyResources(d);
+    }
+
+    EpiVk12LogVerbose("Vulkan 1.3 ready: %s FL=%s bindT=%u tiledT=%u sparse=(b:%d,buf:%d,img2d:%d[f:%d,p:%d],alias:%d,q:%d) nullDesc=%d minmax=%d uavRd=%d maxPush=%u",
+                      p2.properties.deviceName,
+                      d->d3dCaps.pipelineLevel >= EPI_VK12_3DPIPELINELEVEL_12_0 ? "12_0" : "11_0",
+                      d->d3dCaps.resourceBindingTier, d->d3dCaps.tiledResourcesTier,
+                      (int)d->hasSparseBinding, (int)d->hasSparseResidencyBuffer,
+                      (int)d->hasSparseResidencyImage2D, (int)d->vkCaps.hasSparseResidencyImage2DFeature,
+                      (int)d->vkCaps.hasSparseResidencyImage2DProbed, (int)d->hasSparseResidencyAliased,
+                      (int)d->vkCaps.hasSparseQueue, (int)d->hasNullDescriptor,
+                      (int)d->hasSamplerFilterMinmax, (int)d->hasStorageImageReadWithoutFormat,
+                      d->limits.maxPushConstantsSize);
     return true;
 }
 
@@ -294,6 +450,7 @@ static void DestroyVulkan13Device(EpiVk12Device* d)
 {
     if (d->dev) {
         if (!d->deviceLost && d->vk.DeviceWaitIdle) (void)d->vk.DeviceWaitIdle(d->dev);
+        DestroyFallbackDummyResources(d);
         if (d->deviceLost) d->pipeCache.OnDeviceLost();
         else d->pipeCache.SaveAndDestroy();
         if (d->vk.DestroyDevice) d->vk.DestroyDevice(d->dev, nullptr);
@@ -395,8 +552,13 @@ static void APIENTRY Vk12CheckFormatSupport(D3D12DDI_HDEVICE hDev, DXGI_FORMAT f
     UINT s = 0;
 
     if (pureDsv) {
-        if ((img & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) && (depthMsaa & VK_SAMPLE_COUNT_4_BIT)) {
-            s |= D3D12DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
+        if (img & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+            if (depthMsaa & VK_SAMPLE_COUNT_4_BIT) {
+                s |= D3D12DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
+            }
+            if (d->hasTiledResourcesTier2 && EpiVk12FormatSupportsTiled((uint32_t)fmt)) {
+                s |= D3D12DDI_FORMAT_SUPPORT_TILED;
+            }
         }
     } else {
         if (img & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) {
@@ -411,6 +573,10 @@ static void APIENTRY Vk12CheckFormatSupport(D3D12DDI_HDEVICE hDev, DXGI_FORMAT f
                 s |= D3D12DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
             }
         } else if (!fi.isDepth && !fi.isStencil) {
+            if ((img & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) && d->hasTiledResourcesTier2 &&
+                EpiVk12FormatSupportsTiled((uint32_t)fmt)) {
+                s |= D3D12DDI_FORMAT_SUPPORT_TILED;
+            }
             if ((img & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) && (colorMsaa & VK_SAMPLE_COUNT_4_BIT) && fi.blockW == 1u) {
                 s |= D3D12DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
             }
@@ -433,6 +599,10 @@ static void APIENTRY Vk12CheckFormatSupport(D3D12DDI_HDEVICE hDev, DXGI_FORMAT f
             if (buf & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT) s |= D3D12DDI_FORMAT_SUPPORT_BUFFER;
             if ((img & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) || (buf & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT)) {
                 s |= D3D12DDI_FORMAT_SUPPORT_UAV_WRITES;
+                if (d->hasStorageImageReadWithoutFormat ||
+                    fmt == DXGI_FORMAT_R32_FLOAT || fmt == DXGI_FORMAT_R32_UINT || fmt == DXGI_FORMAT_R32_SINT) {
+                    s |= D3D12DDI_FORMAT_SUPPORT_UAV_READS;
+                }
             }
         }
     }
@@ -461,8 +631,14 @@ static void APIENTRY Vk12CheckMultisampleQualityLevels(
     }
 }
 
-static void APIENTRY Vk12GetMipPacking(D3D12DDI_HDEVICE, D3D12DDI_HRESOURCE, UINT* pPacked, UINT* pTiles)
+static void APIENTRY Vk12GetMipPacking(D3D12DDI_HDEVICE, D3D12DDI_HRESOURCE hRes, UINT* pPacked, UINT* pTiles)
 {
+    auto* r = static_cast<EpiVk12Resource*>(hRes.pDrvPrivate);
+    if (r && r->isReserved && !r->isBuffer) {
+        if (pPacked) *pPacked = r->tiledLayout.numPackedMips;
+        if (pTiles) *pTiles = r->tiledLayout.numTilesForPackedMips;
+        return;
+    }
     if (pPacked) *pPacked = 0;
     if (pTiles) *pTiles = 0;
 }
@@ -658,6 +834,7 @@ static HRESULT FillCommandList3D0022(void* pTable, SIZE_T tableSize)
     f->pfnClearDepthStencilView = Vk12ClearDepthStencilView;
     f->pfnCopyTextureRegion = Vk12CopyTextureRegion;
     f->pfnResourceCopy = Vk12ResourceCopy;
+    f->pfnCopyTiles = Vk12CopyTiles;
     f->pfnCopyBufferRegion = Vk12CopyBufferRegion;
     f->pfnAtomicCopyBufferRegion = Vk12CopyBufferRegion;
     f->pfnExecuteIndirect = Vk12ExecuteIndirect;
@@ -704,6 +881,8 @@ static HRESULT FillCommandQueueCore0001(void* pTable, SIZE_T tableSize)
     f->pfnExecuteCommandLists = Vk12ExecuteCommandLists;
     f->pfnUnused = nullptr;
     f->pfnUnused2 = nullptr;
+    f->pfnUpdateTileMappings = Vk12UpdateTileMappings;
+    f->pfnCopyTileMappings = Vk12CopyTileMappings;
     f->pfnSignalFence = Vk12SignalFence;
     f->pfnWaitForFence = Vk12WaitForFence;
     return S_OK;
@@ -711,23 +890,30 @@ static HRESULT FillCommandQueueCore0001(void* pTable, SIZE_T tableSize)
 
 } // namespace
 
-bool EpiVk12GpuUsable()
+bool EpiVk12ProbeGpu(EpiVk12VkProbeCaps* outCaps)
 {
     AcquireSRWLockExclusive(&g_ProbeLock);
     LONG state = InterlockedCompareExchange(&g_ProbeState, 0, 0);
     if (state == 0) {
         bool ok = false;
+        EpiVk12VkProbeCaps probed = {};
         if (void* mem = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(EpiVk12Device))) {
             auto* d = new (mem) EpiVk12Device();
-            if (InitVulkan13Device(d)) ok = RunGpuFillBufferProbe(d);
+            if (InitVulkan13Device(d)) {
+                ok = RunGpuFillBufferProbe(d);
+                if (ok) probed = d->vkCaps;
+            }
             DestroyVulkan13Device(d);
             d->~EpiVk12Device();
             HeapFree(GetProcessHeap(), 0, mem);
         }
+        probed.gpuUsable = ok;
+        g_ProbeCaps = probed;
         state = ok ? 1 : 2;
         InterlockedExchange(&g_ProbeState, state);
         EpiVk12LogVerbose("GPU probe: %s", ok ? "OK" : "FAILED");
     }
+    if (outCaps) *outCaps = g_ProbeCaps;
     ReleaseSRWLockExclusive(&g_ProbeLock);
     return state == 1;
 }
@@ -776,10 +962,10 @@ void EpiVk12DestroyDeviceImpl(D3D12DDI_HDEVICE hDev)
     EpiVk12Device* d = Dev(hDev);
     if (!d) return;
     if (d->ready) {
-        EpiVk12LogVerbose("DestroyDevice exec=%ld clears=%ld copies=%ld barriers=%ld presents=%ld draws=%ld disp=%ld ind=%ld qry=%ld psos=%ld rs=%ld lost=%d",
+        EpiVk12LogVerbose("DestroyDevice exec=%ld clears=%ld copies=%ld barriers=%ld presents=%ld draws=%ld disp=%ld ind=%ld qry=%ld psos=%ld rs=%ld tileUpd=%ld tileCp=%ld lost=%d",
                           d->cntExecutes, d->cntClears, d->cntCopies, d->cntBarriers,
                           d->cntPresents, d->cntDraws, d->cntDispatches, d->cntIndirect, d->cntQueries,
-                          d->cntPsos, d->cntRootSigs, (int)d->deviceLost);
+                          d->cntPsos, d->cntRootSigs, d->cntTileUpdates, d->cntTileCopies, (int)d->deviceLost);
     }
     DestroyVulkan13Device(d);
     if (d->hPagingQueue && d->kt && d->kt->pfnDestroyPagingQueueCb) {

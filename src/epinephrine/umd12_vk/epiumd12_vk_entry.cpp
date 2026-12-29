@@ -128,9 +128,11 @@ static HRESULT APIENTRY EpiVk12FillDDITable(
     return EpiVk12FillDDITableImpl(static_cast<EpiVk12Adapter*>(hAdapter.pDrvPrivate), tableType, pTable, tableSize, ddiVersion, hRTTable);
 }
 
-static HRESULT APIENTRY EpiVk12GetCaps(D3D12DDI_HADAPTER, const D3D12DDIARG_GETCAPS* p)
+static HRESULT APIENTRY EpiVk12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS* p)
 {
     if (!p) return E_INVALIDARG;
+    const auto* a = static_cast<const EpiVk12Adapter*>(hAdapter.pDrvPrivate);
+    const EpiVk12D3d12Caps caps = a ? a->caps : EpiVk12D3d12Caps{};
     EpiVk12LogVerbose("GetCaps type=%u pInfo=%p pData=%p size=%u", (UINT)p->Type, p->pInfo, p->pData, p->DataSize);
     switch (p->Type) {
     case D3D12DDICAPS_TYPE_MEMORY_ARCHITECTURE: {
@@ -186,13 +188,13 @@ static HRESULT APIENTRY EpiVk12GetCaps(D3D12DDI_HADAPTER, const D3D12DDIARG_GETC
             s->MinPrecision = D3D12DDI_SHADER_MIN_PRECISION_NONE;
             s->DoubleOps = FALSE;
             s->ShaderSpecifiedStencilRef = FALSE;
-            s->TypedUAVLoadAdditionalFormats = FALSE;
+            s->TypedUAVLoadAdditionalFormats = caps.typedUavLoadAdditionalFormats ? TRUE : FALSE;
             s->ROVs = FALSE;
             s->WaveOps = TRUE;
             s->WaveLaneCountMin = 64;
             s->WaveLaneCountMax = 128;
             s->TotalLaneCount = 512;
-            s->Int64Ops = TRUE;
+            s->Int64Ops = caps.int64Ops ? TRUE : FALSE;
             return S_OK;
         }
         if (p->DataSize >= sizeof(D3D12DDI_SHADER_CAPS_0012)) {
@@ -200,7 +202,7 @@ static HRESULT APIENTRY EpiVk12GetCaps(D3D12DDI_HADAPTER, const D3D12DDIARG_GETC
             s->MinPrecision = D3D12DDI_SHADER_MIN_PRECISION_NONE;
             s->Doubles = FALSE;
             s->ShaderSpecifiedStencilRef = FALSE;
-            s->TypedUAVLoadAdditionalFormats = FALSE;
+            s->TypedUAVLoadAdditionalFormats = caps.typedUavLoadAdditionalFormats ? TRUE : FALSE;
             s->ROVs = FALSE;
             s->WaveOps = FALSE;
             s->WaveLaneCountMin = 0;
@@ -244,26 +246,28 @@ static HRESULT APIENTRY EpiVk12GetCaps(D3D12DDI_HADAPTER, const D3D12DDIARG_GETC
         if (!p->pData || p->DataSize < sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0003)) return E_INVALIDARG;
         auto* o = static_cast<D3D12DDI_D3D12_OPTIONS_DATA_0003*>(p->pData);
         memset(p->pData, 0, p->DataSize);
-        o->ResourceBindingTier = D3D12DDI_RESOURCE_BINDING_TIER_1;
+        o->ResourceBindingTier = static_cast<D3D12DDI_RESOURCE_BINDING_TIER>(caps.resourceBindingTier);
         o->ConservativeRasterizationTier = D3D12DDI_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
-        o->TiledResourcesTier = D3D12DDI_TILED_RESOURCES_TIER_NOT_SUPPORTED;
+        o->TiledResourcesTier = static_cast<D3D12DDI_TILED_RESOURCES_TIER>(caps.tiledResourcesTier);
         o->CrossNodeSharingTier = D3D12DDI_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
         o->VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation = FALSE;
-        o->OutputMergerLogicOp = TRUE;
+        o->OutputMergerLogicOp = caps.outputMergerLogicOp ? TRUE : FALSE;
         o->ResourceHeapTier = D3D12DDI_RESOURCE_HEAP_TIER_2;
         return S_OK;
     }
     case D3D12DDICAPS_TYPE_3DPIPELINESUPPORT: {
         if (!p->pData || p->DataSize < sizeof(D3D12DDI_3DPIPELINELEVEL)) return E_INVALIDARG;
-        // Feature Level 11_0 matches ResourceBindingTier=1 and TiledResourcesTier=NOT_SUPPORTED per D3D12 spec.
-        // Will promote to D3D12DDI_3DPIPELINELEVEL_12_0 once binding tier 2 & tiled resources land in M5.2+.
-        *static_cast<D3D12DDI_3DPIPELINELEVEL*>(p->pData) = D3D12DDI_3DPIPELINELEVEL_11_0;
+        *static_cast<D3D12DDI_3DPIPELINELEVEL*>(p->pData) = static_cast<D3D12DDI_3DPIPELINELEVEL>(caps.pipelineLevel);
         return S_OK;
     }
     case D3D12DDICAPS_TYPE_0081_3DPIPELINESUPPORT1: {
         if (!p->pData || p->DataSize < sizeof(D3D12DDI_3DPIPELINESUPPORT1_DATA_0081)) return E_INVALIDARG;
         auto* ps = static_cast<D3D12DDI_3DPIPELINESUPPORT1_DATA_0081*>(p->pData);
-        ps->MaximumDriverSupportedFeatureLevel = D3D12DDI_3DPIPELINELEVEL_11_0;
+        D3D12DDI_3DPIPELINELEVEL level = static_cast<D3D12DDI_3DPIPELINELEVEL>(caps.pipelineLevel);
+        if (ps->HighestRuntimeSupportedFeatureLevel != 0 && level > ps->HighestRuntimeSupportedFeatureLevel) {
+            level = ps->HighestRuntimeSupportedFeatureLevel;
+        }
+        ps->MaximumDriverSupportedFeatureLevel = level;
         return S_OK;
     }
     case D3D12DDICAPS_TYPE_GPUVA_CAPS: {
@@ -316,11 +320,12 @@ extern "C" HRESULT APIENTRY OpenAdapter12(D3D12DDIARG_OPENADAPTER* p)
         return E_FAIL;
     }
 
-    if (!EpiVk12GpuUsable()) {
+    if (!EpiVk12ProbeGpu(&a->vkCaps)) {
         EpiVk12Log("OpenAdapter12 refused: Vulkan GPU self-test failed");
         HeapFree(GetProcessHeap(), 0, a);
         return E_FAIL;
     }
+    a->caps = EpiVk12ComputeD3d12Caps(a->vkCaps);
     a->probeOk = 1;
 
     D3D12DDI_ADAPTERFUNCS f = {};
@@ -334,7 +339,15 @@ extern "C" HRESULT APIENTRY OpenAdapter12(D3D12DDIARG_OPENADAPTER* p)
     f.pfnDestroyDevice         = EpiVk12DestroyDevice;
     *p->pAdapterFuncs = f;
     p->hAdapter.pDrvPrivate = a;
-    EpiVk12LogVerbose("OpenAdapter12 S_OK (DDI 0022, FL 11_0, SM 6.0)");
+    EpiVk12LogVerbose("OpenAdapter12 S_OK (DDI 0022, FL %s, BindTier=%u, TiledTier=%u, TypedUavLoad=%d, sparseBuf=%d, sparseImg2D=%d[feat=%d,probe=%d], nullDesc=%d, SM 6.0)",
+                      a->caps.pipelineLevel >= EPI_VK12_3DPIPELINELEVEL_12_0 ? "12_0" : "11_0",
+                      a->caps.resourceBindingTier, a->caps.tiledResourcesTier,
+                      (int)a->caps.typedUavLoadAdditionalFormats,
+                      (int)a->vkCaps.hasSparseResidencyBuffer,
+                      (int)a->vkCaps.HasSparseImage2D(),
+                      (int)a->vkCaps.hasSparseResidencyImage2DFeature,
+                      (int)a->vkCaps.hasSparseResidencyImage2DProbed,
+                      (int)a->vkCaps.hasNullDescriptor);
     return S_OK;
 }
 

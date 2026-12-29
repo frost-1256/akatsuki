@@ -2,23 +2,20 @@
 // Epinephrine Vulkan-backed D3D11 UMD - D3D11.2 Tiled Resources Tier 1 (sparse buffers, textures, tile pools).
 // Part of epiumd_vk_dev.cpp.
 
-static VkExtent3D DefaultTileExtent2D(const EpiVkFormatInfo& f)
-{
-    if (f.blockW > 1u || f.blockH > 1u) {
-        // BC1/BC4 (8B per 4x4 block): 512x256 texels; BC2/3/5/6H/7 (16B per 4x4 block): 256x256 texels.
-        return f.blockBytes <= 8u ? VkExtent3D{ 512u, 256u, 1u } : VkExtent3D{ 256u, 256u, 1u };
-    }
-    switch (f.blockBytes) {
-    case 1u:  return { 256u, 256u, 1u };
-    case 2u:  return { 256u, 128u, 1u };
-    case 4u:  return { 128u, 128u, 1u };
-    case 8u:  return { 128u,  64u, 1u };
-    case 16u: return {  64u,  64u, 1u };
-    default:  return { 128u, 128u, 1u };
-    }
-}
-
 // ---- Tile Pool ----
+
+static std::shared_ptr<EpiVkPoolMem> MakePoolMem(EpiVkDevice* d, VkDeviceMemory mem, uint64_t bytes)
+{
+    return std::shared_ptr<EpiVkPoolMem>(
+        new EpiVkPoolMem{ mem, bytes },
+        [d](EpiVkPoolMem* pm) {
+            if (!pm) return;
+            if (d && pm->mem != VK_NULL_HANDLE) {
+                Discard(d, VK_OBJECT_TYPE_DEVICE_MEMORY, pm->mem, pm->bytes);
+            }
+            delete pm;
+        });
+}
 
 static bool GrowTilePool(EpiVkDevice* d, EpiVkResource* r, uint32_t newTiles)
 {
@@ -40,10 +37,11 @@ static bool GrowTilePool(EpiVkDevice* d, EpiVkResource* r, uint32_t newTiles)
         return false;
     }
 
-    ts.poolChunks.push_back({ mem, addBytes, curTiles, addTiles });
+    std::shared_ptr<EpiVkPoolMem> owner = MakePoolMem(d, mem, addBytes);
+    ts.poolChunks.push_back({ owner, curTiles, addTiles });
     ts.poolTiles.reserve(newTiles);
     for (uint32_t i = 0; i < addTiles; ++i) {
-        ts.poolTiles.push_back({ mem, (uint64_t)i * EPI_VK_TILE_BYTES });
+        ts.poolTiles.push_back({ owner, (uint64_t)i * EPI_VK_TILE_BYTES });
     }
     r->b.store.bytes = (uint64_t)newTiles * EPI_VK_TILE_BYTES;
     r->width = (UINT)std::min<uint64_t>(r->b.store.bytes, 0xFFFFFFFFULL);
@@ -130,7 +128,7 @@ static bool InitTiledImageLayout(EpiVkDevice* d, EpiVkResource* r)
         }
     }
 
-    const VkExtent3D defTile = DefaultTileExtent2D(r->fmtInfo);
+    const VkExtent3D defTile = EpiVkDefaultTileExtent2D(r->fmtInfo, r->samples);
     if (found && chosen.formatProperties.imageGranularity.width > 0 && chosen.formatProperties.imageGranularity.height > 0) {
         ts.tileGranularity = chosen.formatProperties.imageGranularity;
         if (ts.tileGranularity.depth == 0) ts.tileGranularity.depth = 1u;
@@ -161,10 +159,10 @@ static bool InitTiledImageLayout(EpiVkDevice* d, EpiVkResource* r)
         for (uint32_t mip = 0u; mip < ts.mipTailFirstLod; ++mip) {
             const uint32_t sub = layer * r->mipLevels + mip;
             ts.subresourceFirstTile[sub] = cursor;
-            const uint32_t tw = (EpiVkMipDim(r->width, mip) + ts.tileGranularity.width - 1u) / ts.tileGranularity.width;
-            const uint32_t th = (EpiVkMipDim(r->height, mip) + ts.tileGranularity.height - 1u) / ts.tileGranularity.height;
-            const uint32_t td = (MipDepth(r, mip) + ts.tileGranularity.depth - 1u) / ts.tileGranularity.depth;
-            cursor += tw * th * td;
+            const EpiVkTileDims3D td = EpiVkCalcMipTileDims(
+                r->width, r->height, r->dim == D3D10DDIRESOURCE_TEXTURE3D ? r->depth : 1u, mip,
+                ts.tileGranularity.width, ts.tileGranularity.height, ts.tileGranularity.depth);
+            cursor += td.x * td.y * td.z;
         }
         if (ts.packedTilesPerSlice > 0u) {
             if (ts.singleMipTail && layer > 0u) {
@@ -187,17 +185,13 @@ static bool InitTiledImageLayout(EpiVkDevice* d, EpiVkResource* r)
 static void ReleaseTiledResource(EpiVkDevice* d, EpiVkResource* r)
 {
     if (!r) return;
-    if (r->isTilePool && r->tiled) {
-        for (EpiVkPoolChunk& c : r->tiled->poolChunks) {
-            Discard(d, VK_OBJECT_TYPE_DEVICE_MEMORY, c.mem, c.bytes);
-        }
-        r->tiled->poolChunks.clear();
-        r->tiled->poolTiles.clear();
-    }
     if (r->isTiled && r->isBuffer && r->b.store.buf != VK_NULL_HANDLE) {
         Discard(d, VK_OBJECT_TYPE_BUFFER, r->b.store.buf);
         r->b.store = EpiVkStore();
     }
+    // Dropping poolChunks/poolTiles/tileMap releases shared_ptr<EpiVkPoolMem> references.
+    // Any chunk still mapped by another tiled resource remains alive until unmapped or destroyed;
+    // unreferenced chunks are deferred through Discard() in MakePoolMem's deleter.
     r->tiled.reset();
 }
 
@@ -229,9 +223,12 @@ static void SubresourceTileDims(const EpiVkResource* r, uint32_t mip, uint32_t& 
         tz = 1u;
         return;
     }
-    tx = (EpiVkMipDim(r->width, mip) + ts.tileGranularity.width - 1u) / ts.tileGranularity.width;
-    ty = (EpiVkMipDim(r->height, mip) + ts.tileGranularity.height - 1u) / ts.tileGranularity.height;
-    tz = (MipDepth(r, mip) + ts.tileGranularity.depth - 1u) / ts.tileGranularity.depth;
+    const EpiVkTileDims3D td = EpiVkCalcMipTileDims(
+        r->width, r->height, r->dim == D3D10DDIRESOURCE_TEXTURE3D ? r->depth : 1u, mip,
+        ts.tileGranularity.width, ts.tileGranularity.height, ts.tileGranularity.depth);
+    tx = td.x;
+    ty = td.y;
+    tz = td.z;
 }
 
 static bool MakeTileCoord(const EpiVkResource* r, uint32_t sub, uint32_t x, uint32_t y, uint32_t z, EpiVkTileCoord& out)
@@ -372,10 +369,10 @@ static void SubmitTileBindings(EpiVkDevice* d, EpiVkResource* r,
 {
     if (!d || !r || !r->tiled || coords.empty() || d->deviceLost || !d->hasSparseBinding) return;
 
-    // Maintain strict D3D11 immediate-context ordering with prior GPU commands.
-    if (d->cmdRecording) {
-        if (!SubmitAsync(d, "pre-sparse-bind")) return;
-    }
+    // Drain prior recorded and in-flight GPU work before mutating sparse page tables so no
+    // in-flight draw/copy races with vkQueueBindSparse (which is not ordered with vkQueueSubmit).
+    SubmitAndWait(d, "pre-sparse-bind");
+    if (d->deviceLost) return;
 
     const EpiVkTiledState& ts = *r->tiled;
     std::vector<VkSparseMemoryBind> bufBinds;
@@ -386,15 +383,15 @@ static void SubmitTileBindings(EpiVkDevice* d, EpiVkResource* r,
         bufBinds.reserve(coords.size());
         for (size_t i = 0; i < coords.size(); ++i) {
             const uint64_t resOff = (uint64_t)coords[i].x * EPI_VK_TILE_BYTES;
-            const VkDeviceMemory mem = bindings[i].mem;
+            const VkDeviceMemory mem = bindings[i].Mem();
             const uint64_t memOff = mem != VK_NULL_HANDLE ? bindings[i].offset : 0ULL;
             // Coalesce contiguous tiles with matching memory (or contiguous NULL unmaps).
             if (!bufBinds.empty()) {
                 VkSparseMemoryBind& prev = bufBinds.back();
-                const bool sameNull = (prev.memory == VK_NULL_HANDLE && mem == VK_NULL_HANDLE);
-                const bool sameContig = (prev.memory != VK_NULL_HANDLE && prev.memory == mem &&
-                                         prev.memoryOffset + prev.size == memOff);
-                if (prev.resourceOffset + prev.size == resOff && (sameNull || sameContig)) {
+                const EpiVkSparseBufSpan prevSpan = {
+                    prev.resourceOffset, prev.size, reinterpret_cast<uint64_t>(prev.memory), prev.memoryOffset
+                };
+                if (EpiVkCanCoalesceBufSpan(prevSpan, resOff, reinterpret_cast<uint64_t>(mem), memOff)) {
                     prev.size += EPI_VK_TILE_BYTES;
                     continue;
                 }
@@ -410,7 +407,7 @@ static void SubmitTileBindings(EpiVkDevice* d, EpiVkResource* r,
         const VkImageAspectFlags aspect = BufferAspect(r->fmtInfo);
         for (size_t i = 0; i < coords.size(); ++i) {
             const EpiVkTileCoord& c = coords[i];
-            const VkDeviceMemory mem = bindings[i].mem;
+            const VkDeviceMemory mem = bindings[i].Mem();
             const uint64_t memOff = mem != VK_NULL_HANDLE ? bindings[i].offset : 0ULL;
             if (c.isPacked) {
                 VkSparseMemoryBind ob = {};
@@ -472,14 +469,32 @@ static void SubmitTileBindings(EpiVkDevice* d, EpiVkResource* r,
 
     if (bsi.bufferBindCount == 0 && bsi.imageBindCount == 0 && bsi.imageOpaqueBindCount == 0) return;
 
+    if (d->sparseFence == VK_NULL_HANDLE) {
+        const VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        if (d->vk.CreateFence(d->dev, &fci, nullptr, &d->sparseFence) != VK_SUCCESS) {
+            d->sparseFence = VK_NULL_HANDLE;
+        }
+    }
+
     const uint64_t t0 = NowUs();
-    const VkResult vr = d->vk.QueueBindSparse(d->queue, 1, &bsi, VK_NULL_HANDLE);
+    const VkResult vr = d->vk.QueueBindSparse(d->queue, 1, &bsi, d->sparseFence);
     if (vr != VK_SUCCESS) {
         LoseDevice(d, "vkQueueBindSparse", vr, NowUs() - t0, true);
+        return;
+    }
+    if (d->sparseFence != VK_NULL_HANDLE) {
+        const VkResult wvr = d->vk.WaitForFences(d->dev, 1, &d->sparseFence, VK_TRUE, EPI_VK_WAIT_NS);
+        if (wvr != VK_SUCCESS) {
+            LoseDevice(d, "vkQueueBindSparse wait", wvr, NowUs() - t0, true);
+            return;
+        }
+        (void)d->vk.ResetFences(d->dev, 1, &d->sparseFence);
+    } else if (d->vk.DeviceWaitIdle) {
+        (void)d->vk.DeviceWaitIdle(d->dev);
     }
 }
 
-// ---- D3D11.2 Tiled Resources DDI Callbacks ----
+// ---- D3D11.2 / FL 12_0 Tiled Resources Tier 2 DDI Callbacks ----
 
 static void APIENTRY VkUpdateTileMappings(
     D3D10DDI_HDEVICE hDev,
@@ -500,13 +515,14 @@ static void APIENTRY VkUpdateTileMappings(
     if (!d || !r || !r->isTiled || !r->tiled || d->deviceLost) return;
 
     std::vector<EpiVkTileCoord> allCoords;
-    if (numRegions == 0u) {
+    if (numRegions == 0u || (!pStartCoords && !pRegionSizes)) {
         ExpandTileRegion(r, nullptr, nullptr, allCoords);
     } else {
+        const D3DWDDM1_3DDI_TILE_REGION_SIZE singleTile = { 1u, FALSE, 1u, 1u, 1u };
         for (UINT i = 0u; i < numRegions; ++i) {
             ExpandTileRegion(r,
                              pStartCoords ? &pStartCoords[i] : nullptr,
-                             pRegionSizes ? &pRegionSizes[i] : nullptr,
+                             pRegionSizes ? &pRegionSizes[i] : &singleTile,
                              allCoords);
         }
     }
@@ -516,6 +532,8 @@ static void APIENTRY VkUpdateTileMappings(
     const uint32_t effectiveRanges = numRanges ? numRanges : 1u;
     std::vector<EpiVkTileCoord> applyCoords;
     std::vector<EpiVkTileBinding> applyBinds;
+    // Retain replaced pool chunk refs until after fenced vkQueueBindSparse unbinds them.
+    std::vector<std::shared_ptr<EpiVkPoolMem>> replacedRefs;
     applyCoords.reserve(allCoords.size());
     applyBinds.reserve(allCoords.size());
 
@@ -534,12 +552,15 @@ static void APIENTRY VkUpdateTileMappings(
             if (!isNull) {
                 const uint32_t tileIdx = isReuse ? poolStart : (poolStart + k);
                 if (tileIdx < pool->tiled->poolTiles.size()) {
-                    bind.mem = pool->tiled->poolTiles[tileIdx].mem;
+                    bind.owner = pool->tiled->poolTiles[tileIdx].owner;
                     bind.offset = pool->tiled->poolTiles[tileIdx].offset;
                 }
             }
             const EpiVkTileCoord& c = allCoords[dstCursor];
             if (c.linearIdx < r->tiled->tileMap.size()) {
+                if (r->tiled->tileMap[c.linearIdx].owner) {
+                    replacedRefs.push_back(std::move(r->tiled->tileMap[c.linearIdx].owner));
+                }
                 r->tiled->tileMap[c.linearIdx] = bind;
             }
             applyCoords.push_back(c);
@@ -572,6 +593,7 @@ static void APIENTRY VkCopyTileMappings(
 
     std::vector<EpiVkTileCoord> applyCoords;
     std::vector<EpiVkTileBinding> applyBinds;
+    std::vector<std::shared_ptr<EpiVkPoolMem>> replacedRefs;
     applyCoords.reserve(n);
     applyBinds.reserve(n);
     for (size_t i = 0; i < n; ++i) {
@@ -579,7 +601,12 @@ static void APIENTRY VkCopyTileMappings(
         const EpiVkTileCoord& dc = dstCoords[i];
         EpiVkTileBinding bind = {};
         if (sc.linearIdx < src->tiled->tileMap.size()) bind = src->tiled->tileMap[sc.linearIdx];
-        if (dc.linearIdx < dst->tiled->tileMap.size()) dst->tiled->tileMap[dc.linearIdx] = bind;
+        if (dc.linearIdx < dst->tiled->tileMap.size()) {
+            if (dst->tiled->tileMap[dc.linearIdx].owner) {
+                replacedRefs.push_back(std::move(dst->tiled->tileMap[dc.linearIdx].owner));
+            }
+            dst->tiled->tileMap[dc.linearIdx] = bind;
+        }
         applyCoords.push_back(dc);
         applyBinds.push_back(bind);
     }
@@ -852,8 +879,8 @@ static void APIENTRY VkResizeTilePool(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE 
     if (newTiles < curTiles) {
         ts.poolTiles.resize(newTiles);
         while (!ts.poolChunks.empty() && ts.poolChunks.back().firstTile >= newTiles) {
-            EpiVkPoolChunk& c = ts.poolChunks.back();
-            Discard(d, VK_OBJECT_TYPE_DEVICE_MEMORY, c.mem, c.bytes);
+            // Releasing chunk.owner drops the pool's reference; any tiled resource still bound to this
+            // chunk keeps it alive until unmapped/destroyed, otherwise MakePoolMem's deleter defers free.
             ts.poolChunks.pop_back();
         }
         r->b.store.bytes = (uint64_t)newTiles * EPI_VK_TILE_BYTES;

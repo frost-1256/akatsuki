@@ -684,6 +684,318 @@ static void TestM54IndirectQueryAndCache()
     printf("  M5.4 command-signature / query-heap / pipeline-cache12 tests OK\n");
 }
 
+static EpiVk12VkProbeCaps MakeAdreno642LVkCaps()
+{
+    EpiVk12VkProbeCaps vk = {};
+    vk.gpuUsable = true;
+    vk.hasLogicOp = true;
+    vk.hasVertexPipelineStoresAndAtomics = true;
+    vk.hasStorageImageReadWithoutFormat = true;
+    vk.hasStorageImageWriteWithoutFormat = true;
+    vk.hasDescriptorIndexing = true;
+    vk.hasDescriptorPartiallyBound = true;
+    vk.hasNullDescriptor = true;
+    vk.hasRobustBufferAccess = true;
+    vk.hasSamplerFilterMinmax = true;
+    vk.hasShaderResourceResidency = true;
+    vk.hasShaderResourceMinLod = true;
+    vk.hasSparseBinding = true;
+    vk.hasSparseResidencyBuffer = true;
+    vk.hasSparseResidencyImage2DFeature = false; // Turnip a6xx gates raw flag on ubwc_all_formats_compatible
+    vk.hasSparseResidencyImage2DProbed = true;   // Live 256x256 sparse 2D image probe passes on A642L + PRR
+    vk.hasSparseResidencyAliased = true;
+    vk.hasSparseQueue = true;
+    vk.hasInt64 = true;
+    vk.maxPerStageUniformBuffers = 262144u;
+    vk.maxPerStageSampledImages  = 262144u;
+    vk.maxPerStageStorageBuffers = 262144u;
+    vk.maxPerStageStorageImages  = 262144u;
+    vk.maxPerStageSamplers       = 262144u;
+    return vk;
+}
+
+static void TestFl12CapsAndFallback()
+{
+    // 1. Adreno 642L (KMD PRR=1 + live-probed 2D sparse image) -> genuine FL 12_0 + Tier 2 Binding + Tier 2 Tiled
+    {
+        const auto vk = MakeAdreno642LVkCaps();
+        const auto c = EpiVk12ComputeD3d12Caps(vk);
+        EXPECT_EQ(c.pipelineLevel, EPI_VK12_3DPIPELINELEVEL_12_0);
+        EXPECT_EQ(c.resourceBindingTier, EPI_VK12_RESOURCE_BINDING_TIER_2);
+        EXPECT_EQ(c.tiledResourcesTier, EPI_VK12_TILED_RESOURCES_TIER_2);
+        EXPECT_TRUE(c.outputMergerLogicOp);
+        EXPECT_TRUE(c.typedUavLoadAdditionalFormats);
+        EXPECT_TRUE(c.int64Ops);
+    }
+
+    // 2. Native Vulkan sparseResidencyImage2D feature flag (e.g. a7xx or desktop) -> FL 12_0
+    {
+        auto vk = MakeAdreno642LVkCaps();
+        vk.hasSparseResidencyImage2DFeature = true;
+        vk.hasSparseResidencyImage2DProbed = false;
+        const auto c = EpiVk12ComputeD3d12Caps(vk);
+        EXPECT_EQ(c.pipelineLevel, EPI_VK12_3DPIPELINELEVEL_12_0);
+        EXPECT_EQ(c.tiledResourcesTier, EPI_VK12_TILED_RESOURCES_TIER_2);
+    }
+
+    // 3. Graceful fallback when ANY Vulkan sparse prerequisite is missing -> TiledTier=NOT_SUPPORTED + FL 11_0
+    auto checkSparseFallback = [](auto mutator) {
+        auto vk = MakeAdreno642LVkCaps();
+        mutator(vk);
+        const auto c = EpiVk12ComputeD3d12Caps(vk);
+        EXPECT_EQ(c.tiledResourcesTier, EPI_VK12_TILED_RESOURCES_TIER_NOT_SUPPORTED);
+        EXPECT_EQ(c.pipelineLevel, EPI_VK12_3DPIPELINELEVEL_11_0);
+    };
+    checkSparseFallback([](EpiVk12VkProbeCaps& v) { v.hasSparseBinding = false; });
+    checkSparseFallback([](EpiVk12VkProbeCaps& v) { v.hasSparseResidencyBuffer = false; });
+    checkSparseFallback([](EpiVk12VkProbeCaps& v) { v.hasSparseResidencyImage2DFeature = false; v.hasSparseResidencyImage2DProbed = false; });
+    checkSparseFallback([](EpiVk12VkProbeCaps& v) { v.hasSparseResidencyAliased = false; });
+    checkSparseFallback([](EpiVk12VkProbeCaps& v) { v.hasSparseQueue = false; });
+    checkSparseFallback([](EpiVk12VkProbeCaps& v) { v.hasSamplerFilterMinmax = false; });
+    checkSparseFallback([](EpiVk12VkProbeCaps& v) { v.hasShaderResourceResidency = false; });
+    checkSparseFallback([](EpiVk12VkProbeCaps& v) { v.hasShaderResourceMinLod = false; });
+
+    // 4. Missing TypedUAVLoadAdditionalFormats -> FL 11_0
+    {
+        auto vk = MakeAdreno642LVkCaps();
+        vk.hasStorageImageReadWithoutFormat = false;
+        const auto c = EpiVk12ComputeD3d12Caps(vk);
+        EXPECT_TRUE(!c.typedUavLoadAdditionalFormats);
+        EXPECT_EQ(c.pipelineLevel, EPI_VK12_3DPIPELINELEVEL_11_0);
+    }
+
+    // 5. Missing LogicOp or insufficient per-stage descriptor limits -> Tier 1 / FL 11_0
+    {
+        auto vk = MakeAdreno642LVkCaps();
+        vk.hasLogicOp = false;
+        EXPECT_EQ(EpiVk12ComputeD3d12Caps(vk).pipelineLevel, EPI_VK12_3DPIPELINELEVEL_11_0);
+
+        vk = MakeAdreno642LVkCaps();
+        vk.maxPerStageStorageBuffers = 32u; // < 64 UAVs required for Tier 2
+        const auto c = EpiVk12ComputeD3d12Caps(vk);
+        EXPECT_EQ(c.resourceBindingTier, EPI_VK12_RESOURCE_BINDING_TIER_1);
+        EXPECT_EQ(c.pipelineLevel, EPI_VK12_3DPIPELINELEVEL_11_0);
+    }
+
+    // 6. Tiled format eligibility (power-of-2 blockBytes, no 96-bit RGB32, no 2-plane D32S8, no typeless)
+    EXPECT_TRUE(EpiVk12FormatSupportsTiled(28u));  // R8G8B8A8_UNORM (4B)
+    EXPECT_TRUE(EpiVk12FormatSupportsTiled(87u));  // B8G8R8A8_UNORM (4B)
+    EXPECT_TRUE(EpiVk12FormatSupportsTiled(10u));  // R16G16B16A16_FLOAT (8B)
+    EXPECT_TRUE(EpiVk12FormatSupportsTiled(2u));   // R32G32B32A32_FLOAT (16B)
+    EXPECT_TRUE(EpiVk12FormatSupportsTiled(61u));  // R8_UNORM (1B)
+    EXPECT_TRUE(EpiVk12FormatSupportsTiled(71u));  // BC1_UNORM (8B block)
+    EXPECT_TRUE(EpiVk12FormatSupportsTiled(98u));  // BC7_UNORM (16B block)
+    EXPECT_TRUE(EpiVk12FormatSupportsTiled(40u));  // D32_FLOAT (4B)
+    EXPECT_TRUE(EpiVk12FormatSupportsTiled(45u));  // D24_UNORM_S8_UINT (4B)
+    EXPECT_TRUE(!EpiVk12FormatSupportsTiled(6u));  // R32G32B32_FLOAT (12B - not power of 2)
+    EXPECT_TRUE(!EpiVk12FormatSupportsTiled(20u)); // D32_FLOAT_S8X24_UINT (2-plane)
+    EXPECT_TRUE(!EpiVk12FormatSupportsTiled(27u)); // R8G8B8A8_TYPELESS
+    EXPECT_TRUE(!EpiVk12FormatSupportsTiled(0u));  // UNKNOWN
+    printf("  FL 12_0 caps negotiation & fallback tests OK\n");
+}
+
+static void TestTier2ResourceBindingLimits()
+{
+    // Build a Tier 2 root signature exercising:
+    // - 14 CBVs (b0..b13)
+    // - 128 SRVs (t0..t127)
+    // - 64 UAVs (u0..u63)
+    // - 16 Samplers (s0..s15)
+    // - Unbounded SRV array (t0..unbounded in space 1)
+    EpiVk12RsDesc rs;
+    rs.version = 2u;
+
+    EpiVk12RsParam pCbvSrvUav;
+    pCbvSrvUav.type = EpiVk12RsParamType::Table;
+    pCbvSrvUav.visibility = EpiVk12RsVisibility::All;
+    pCbvSrvUav.ranges.push_back({ EpiVk12RsRangeType::Cbv, 14u, 0u, 0u, 0u, 0u, 0u });
+    pCbvSrvUav.ranges.push_back({ EpiVk12RsRangeType::Srv, 128u, 0u, 0u, 0u, EPI_VK12_RS_OFFSET_APPEND, 0u });
+    pCbvSrvUav.ranges.push_back({ EpiVk12RsRangeType::Uav, 64u, 0u, 0u, 0u, EPI_VK12_RS_OFFSET_APPEND, 0u });
+    pCbvSrvUav.ranges.push_back({ EpiVk12RsRangeType::Srv, EPI_VK12_RS_UNBOUNDED_COUNT, 0u, 1u, 0u, EPI_VK12_RS_OFFSET_APPEND, 0u });
+    rs.params.push_back(pCbvSrvUav);
+
+    EpiVk12RsParam pSamp;
+    pSamp.type = EpiVk12RsParamType::Table;
+    pSamp.visibility = EpiVk12RsVisibility::Pixel;
+    pSamp.ranges.push_back({ EpiVk12RsRangeType::Sampler, 16u, 0u, 0u, 0u, 0u, 0u });
+    rs.params.push_back(pSamp);
+
+    EXPECT_TRUE(EpiVk12ResolveTableOffsets(rs));
+    EXPECT_EQ(rs.params[0].ranges[0].resolvedOffsetInTable, 0u);
+    EXPECT_EQ(rs.params[0].ranges[1].resolvedOffsetInTable, 14u);
+    EXPECT_EQ(rs.params[0].ranges[2].resolvedOffsetInTable, 142u);
+    EXPECT_EQ(rs.params[0].ranges[3].resolvedOffsetInTable, 206u);
+
+    EpiVk12RsPlan plan;
+    EpiVk12BuildRootSigPlan(rs, plan);
+
+    // Every Tier 2 scalar register must resolve cleanly (b13, t127, u63, s15)
+    bool isPush = false;
+    uint32_t pushOff = 0, set = 99, bind = 99;
+    EXPECT_TRUE(plan.FindCbv(EpiVk12ShaderStage::Pixel, 0, 13, 1, isPush, pushOff, set, bind));
+    EXPECT_TRUE(!isPush && set == 0u);
+    EXPECT_TRUE(plan.FindSrvOrUav(false, EpiVk12ShaderStage::Pixel, 0, 127, 1, 0, set, bind));
+    EXPECT_EQ(set, 0u);
+    EXPECT_TRUE(plan.FindSrvOrUav(true, EpiVk12ShaderStage::Compute, 0, 63, 1, 1, set, bind));
+    EXPECT_EQ(set, 0u);
+    EXPECT_TRUE(plan.FindSampler(EpiVk12ShaderStage::Pixel, 0, 15, 1, set, bind));
+    EXPECT_EQ(set, 0u);
+    // Unbounded SRV array in space 1
+    EXPECT_TRUE(plan.FindSrvOrUav(false, EpiVk12ShaderStage::Pixel, 1, 0, 256, 0, set, bind));
+    EXPECT_EQ(set, 0u);
+
+    // Descriptor type counts for dynamic pool sizing must exceed Tier 2 minimums
+    uint32_t counts[8] = {};
+    plan.CalcDescriptorTypeCounts(counts);
+    EXPECT_TRUE(counts[EPI_VK12_VK_DESC_UNIFORM_BUFFER] >= 28u);
+    EXPECT_TRUE(counts[EPI_VK12_VK_DESC_SAMPLED_IMAGE] >= 384u);
+    EXPECT_TRUE(counts[EPI_VK12_VK_DESC_STORAGE_IMAGE] >= 128u);
+    EXPECT_TRUE(counts[EPI_VK12_VK_DESC_SAMPLER] >= 32u);
+
+    // Full Tier 2 1,000,000-descriptor heap GPU handle encoding/decoding without overflow
+    const uint32_t bigHeapId = 42u;
+    const uint32_t testIndices[] = { 0u, 1u, 65535u, 500000u, 999999u };
+    for (uint32_t idx : testIndices) {
+        const uint64_t gh = EpiVk12EncodeGpuHandle(bigHeapId, idx);
+        uint32_t outH = 0, outI = 0;
+        EXPECT_TRUE(EpiVk12DecodeGpuHandle(gh, &outH, &outI));
+        EXPECT_EQ(outH, bigHeapId);
+        EXPECT_EQ(outI, idx);
+    }
+    printf("  Tier 2 resource binding limits & 1M-heap handle tests OK\n");
+}
+
+static void TestTiledResourcesAndSparseTranslation()
+{
+    const uint64_t kHeapMem = 0xCAFE0000ULL;
+    const uint64_t kHeapBytes = 8ULL * EPI_VK12_TILE_BYTES; // 512 KiB = 8 tiles
+
+    // 1. Reserved 4-tile (256 KiB) buffer: map, NULL unmap, SKIP, REUSE_SINGLE_TILE, CopyTileMappings
+    {
+        const auto bufLayout = EpiVk12BuildTiledBufferLayout(256u * 1024u);
+        EXPECT_TRUE(bufLayout.isBuffer);
+        EXPECT_EQ(bufLayout.totalTiles, 4u);
+        EXPECT_EQ(bufLayout.totalBytes, 256u * 1024u);
+
+        std::vector<EpiVk12TileBinding> mapA(bufLayout.totalTiles);
+        std::vector<EpiVk12SparseBindOp> ops;
+
+        // Map all 4 tiles linearly to heap tiles 2..5 -> coalesces into 1 contiguous bind!
+        const EpiVk12TileCoord c0 = { 0, 0, 0, 0 };
+        const EpiVk12TileRegion rAll = { 4, false, 4, 1, 1 };
+        const uint32_t flNone = EPI_VK12_TILE_RANGE_NONE;
+        const uint32_t hOff2 = 2u;
+        const uint32_t cnt4 = 4u;
+        EXPECT_TRUE(EpiVk12TranslateUpdateTileMappings(
+            bufLayout, mapA, 1, &c0, &rAll, kHeapMem, kHeapBytes, 1, &flNone, &hOff2, &cnt4, ops));
+        EXPECT_EQ(ops.size(), 1u);
+        EXPECT_TRUE(!ops[0].isImageTile);
+        EXPECT_EQ(ops[0].resourceOffset, 0u);
+        EXPECT_EQ(ops[0].sizeBytes, 4ULL * EPI_VK12_TILE_BYTES);
+        EXPECT_EQ(ops[0].memHandle, kHeapMem);
+        EXPECT_EQ(ops[0].memOffset, 2ULL * EPI_VK12_TILE_BYTES);
+
+        // Update with 3 ranges: SKIP tile 0, NULL tiles 1..2 (PRR zero), REUSE_SINGLE_TILE heap[7] on tile 3
+        const uint32_t flags3[3] = {
+            EPI_VK12_TILE_RANGE_SKIP,
+            EPI_VK12_TILE_RANGE_NULL,
+            EPI_VK12_TILE_RANGE_REUSE_SINGLE_TILE
+        };
+        const uint32_t offs3[3] = { 0u, 0u, 7u };
+        const uint32_t cnts3[3] = { 1u, 2u, 1u };
+        EXPECT_TRUE(EpiVk12TranslateUpdateTileMappings(
+            bufLayout, mapA, 1, &c0, &rAll, kHeapMem, kHeapBytes, 3, flags3, offs3, cnts3, ops));
+        EXPECT_EQ(ops.size(), 2u);
+        // Op 0: tiles 1..2 coalesced NULL unbind
+        EXPECT_EQ(ops[0].resourceOffset, 1ULL * EPI_VK12_TILE_BYTES);
+        EXPECT_EQ(ops[0].sizeBytes, 2ULL * EPI_VK12_TILE_BYTES);
+        EXPECT_EQ(ops[0].memHandle, 0u);
+        // Op 1: tile 3 mapped to heap tile 7
+        EXPECT_EQ(ops[1].resourceOffset, 3ULL * EPI_VK12_TILE_BYTES);
+        EXPECT_EQ(ops[1].sizeBytes, EPI_VK12_TILE_BYTES);
+        EXPECT_EQ(ops[1].memHandle, kHeapMem);
+        EXPECT_EQ(ops[1].memOffset, 7ULL * EPI_VK12_TILE_BYTES);
+        // Shadow table reflects SKIP (tile 0 kept heap[2]), NULL (1,2), REUSE (3 -> heap[7])
+        EXPECT_EQ(mapA[0].memHandle, kHeapMem);
+        EXPECT_EQ(mapA[0].memOffset, 2ULL * EPI_VK12_TILE_BYTES);
+        EXPECT_EQ(mapA[1].memHandle, 0u);
+        EXPECT_EQ(mapA[2].memHandle, 0u);
+        EXPECT_EQ(mapA[3].memHandle, kHeapMem);
+        EXPECT_EQ(mapA[3].memOffset, 7ULL * EPI_VK12_TILE_BYTES);
+
+        // CopyTileMappings from mapA -> mapB preserves exact mixed mapped/NULL/aliased tiles
+        std::vector<EpiVk12TileBinding> mapB(bufLayout.totalTiles);
+        EXPECT_TRUE(EpiVk12TranslateCopyTileMappings(
+            bufLayout, mapB, c0, bufLayout, mapA, c0, rAll, ops));
+        EXPECT_EQ(ops.size(), 3u); // tile 0 (heap[2]), tiles 1..2 (NULL), tile 3 (heap[7])
+        EXPECT_EQ(mapB[0].memOffset, 2ULL * EPI_VK12_TILE_BYTES);
+        EXPECT_EQ(mapB[1].memHandle, 0u);
+        EXPECT_EQ(mapB[2].memHandle, 0u);
+        EXPECT_EQ(mapB[3].memOffset, 7ULL * EPI_VK12_TILE_BYTES);
+
+        // Out-of-bounds heap tile offset must fail cleanly without crashing
+        const uint32_t badOff = 99u;
+        EXPECT_TRUE(!EpiVk12TranslateUpdateTileMappings(
+            bufLayout, mapA, 1, &c0, &rAll, kHeapMem, kHeapBytes, 1, &flNone, &badOff, &cnt4, ops));
+    }
+
+    // 2. Reserved 512x512 R8G8B8A8_UNORM 2D texture (tile=128x128 -> mip0=4x4, mip1=2x2, mip2=1x1, mip3..9 packed)
+    {
+        const auto shape = EpiVk12Standard2DTileShape(28u, 1u);
+        EXPECT_EQ(shape.widthInTexels, 128u);
+        EXPECT_EQ(shape.heightInTexels, 128u);
+
+        const auto texLayout = EpiVk12BuildTiledTexture2DLayout(
+            512u, 512u, 10u, 1u, 28u, 1u, nullptr, 3u, 21ULL * EPI_VK12_TILE_BYTES, EPI_VK12_TILE_BYTES, 0u, false);
+        EXPECT_EQ(texLayout.numStandardMips, 3u);
+        EXPECT_EQ(texLayout.numPackedMips, 7u);
+        EXPECT_EQ(texLayout.numTilesForPackedMips, 1u);
+        EXPECT_EQ(texLayout.tilesPerSliceStandard, 21u); // 16 + 4 + 1
+        EXPECT_EQ(texLayout.totalTiles, 22u);
+
+        std::vector<EpiVk12TileBinding> texMap(texLayout.totalTiles);
+        std::vector<EpiVk12SparseBindOp> ops;
+
+        // Box update: 2x2 tiles starting at (1,1) in mip 0 -> 4 image tile binds at (128,128)..(256,256)
+        const EpiVk12TileCoord boxCoord = { 1, 1, 0, 0 };
+        const EpiVk12TileRegion boxReg = { 4, true, 2, 2, 1 };
+        const uint32_t flNone = EPI_VK12_TILE_RANGE_NONE;
+        const uint32_t hOff0 = 0u;
+        const uint32_t cnt4 = 4u;
+        EXPECT_TRUE(EpiVk12TranslateUpdateTileMappings(
+            texLayout, texMap, 1, &boxCoord, &boxReg, kHeapMem, kHeapBytes, 1, &flNone, &hOff0, &cnt4, ops));
+        EXPECT_EQ(ops.size(), 4u);
+        EXPECT_TRUE(ops[0].isImageTile && ops[0].mipLevel == 0u && ops[0].texelX == 128u && ops[0].texelY == 128u && ops[0].texelW == 128u && ops[0].texelH == 128u);
+        EXPECT_TRUE(ops[3].isImageTile && ops[3].mipLevel == 0u && ops[3].texelX == 256u && ops[3].texelY == 256u && ops[3].memOffset == 3ULL * EPI_VK12_TILE_BYTES);
+
+        // Linear update spanning mip 2 (1 tile) + packed mip tail (1 opaque tile)
+        const EpiVk12TileCoord mip2Coord = { 0, 0, 0, 2 };
+        const EpiVk12TileRegion linReg = { 2, false, 2, 1, 1 };
+        const uint32_t hOff4 = 4u;
+        const uint32_t cnt2 = 2u;
+        EXPECT_TRUE(EpiVk12TranslateUpdateTileMappings(
+            texLayout, texMap, 1, &mip2Coord, &linReg, kHeapMem, kHeapBytes, 1, &flNone, &hOff4, &cnt2, ops));
+        EXPECT_EQ(ops.size(), 2u);
+        EXPECT_TRUE(ops[0].isImageTile && ops[0].mipLevel == 2u && ops[0].texelW == 128u && ops[0].texelH == 128u);
+        EXPECT_TRUE(!ops[1].isImageTile && ops[1].resourceOffset == 21ULL * EPI_VK12_TILE_BYTES && ops[1].memOffset == 5ULL * EPI_VK12_TILE_BYTES);
+
+        // Non-power-of-two 129x129 R8G8B8A8_UNORM tiled texture must allocate 2x2 = 4 tiles (256 KiB)
+        const auto npot = EpiVk12BuildTiledTexture2DLayout(129u, 129u, 1u, 1u, 28u, 1u);
+        EXPECT_EQ(npot.totalTiles, 4u);
+        EXPECT_EQ(npot.totalBytes, 4ULL * EPI_VK12_TILE_BYTES);
+
+        // Unmap mip 0 box to NULL (PRR zero)
+        const uint32_t flNull = EPI_VK12_TILE_RANGE_NULL;
+        EXPECT_TRUE(EpiVk12TranslateUpdateTileMappings(
+            texLayout, texMap, 1, &boxCoord, &boxReg, 0u, 0u, 1, &flNull, nullptr, &cnt4, ops));
+        EXPECT_EQ(ops.size(), 4u);
+        for (const auto& op : ops) {
+            EXPECT_TRUE(op.isImageTile && op.memHandle == 0u && op.memOffset == 0u);
+        }
+    }
+    printf("  Reserved resources + UpdateTileMappings / CopyTileMappings -> vkQueueBindSparse tests OK\n");
+}
+
 int main()
 {
     TestFormatMapping();
@@ -694,6 +1006,9 @@ int main()
     TestRootSignatureParser();
     TestDxilToSpirvRealShaders();
     TestM54IndirectQueryAndCache();
+    TestFl12CapsAndFallback();
+    TestTier2ResourceBindingLimits();
+    TestTiledResourcesAndSparseTranslation();
 
     if (g_Fail != 0) {
         fprintf(stderr, "umd12_host_test: %d FAILED\n", g_Fail);

@@ -159,7 +159,12 @@ bool SelectFeatures(EpiVkDevice* d, const std::vector<VkExtensionProperties>& av
     WANT(f12, shaderOutputLayer);
     WANT(f12, drawIndirectCount);
     WANT(f12, samplerFilterMinmax);
-    // Keep Tier 1 off until sparse binds are fenced and pool mappings retain their memory.
+    WANT(f2, features.sparseBinding);
+    WANT(f2, features.sparseResidencyBuffer);
+    WANT(f2, features.sparseResidencyImage2D);
+    WANT(f2, features.sparseResidencyAliased);
+    WANT(f2, features.shaderResourceResidency);
+    WANT(f2, features.shaderResourceMinLod);
     WANT(f2, features.fullDrawIndexUint32);
     WANT(f2, features.geometryShader);
     WANT(f2, features.tessellationShader);
@@ -201,9 +206,11 @@ bool SelectFeatures(EpiVkDevice* d, const std::vector<VkExtensionProperties>& av
     d->hasSamplerFilterMinmax = on.f12.samplerFilterMinmax != VK_FALSE;
     d->hasSparseBinding = on.f2.features.sparseBinding != VK_FALSE;
     d->hasSparseResidencyBuffer = on.f2.features.sparseResidencyBuffer != VK_FALSE;
-    d->hasSparseResidencyImage2D = on.f2.features.sparseResidencyImage2D != VK_FALSE;
+    d->hasSparseResidencyImage2DFeature = on.f2.features.sparseResidencyImage2D != VK_FALSE;
+    d->hasSparseResidencyImage2D = d->hasSparseResidencyImage2DFeature;
     d->hasSparseResidencyAliased = on.f2.features.sparseResidencyAliased != VK_FALSE;
     d->hasShaderResourceResidency = on.f2.features.shaderResourceResidency != VK_FALSE;
+    d->hasShaderResourceMinLod = on.f2.features.shaderResourceMinLod != VK_FALSE;
     d->hasSparseResidency = d->hasSparseBinding && d->hasSparseResidencyBuffer && d->hasSparseResidencyImage2D;
     return true;
 }
@@ -276,9 +283,17 @@ bool CreateVulkanDevice(EpiVkDevice* d, char (&name)[VK_MAX_PHYSICAL_DEVICE_NAME
     d->vk.EnumerateDeviceExtensionProperties(d->physDev, nullptr, &count, avail.data());
     EpiVkFeatureChain on;
     if (!SelectFeatures(d, avail, on)) return false;
+    d->hasSparseQueue = queueHasSparse;
     if (!queueHasSparse) {
+        on.f2.features.sparseBinding = VK_FALSE;
+        on.f2.features.sparseResidencyBuffer = VK_FALSE;
+        on.f2.features.sparseResidencyImage2D = VK_FALSE;
+        on.f2.features.sparseResidencyAliased = VK_FALSE;
+        on.f2.features.shaderResourceResidency = VK_FALSE;
+        d->feats = on.f2.features;
         d->hasSparseBinding = false;
         d->hasSparseResidencyBuffer = false;
+        d->hasSparseResidencyImage2DFeature = false;
         d->hasSparseResidencyImage2D = false;
         d->hasSparseResidencyAliased = false;
         d->hasShaderResourceResidency = false;
@@ -305,6 +320,66 @@ bool CreateVulkanDevice(EpiVkDevice* d, char (&name)[VK_MAX_PHYSICAL_DEVICE_NAME
     if (d->hasXfb) { EPI_VK_XFB_FUNCS(LOAD_DEV) }
     if (missing) { EpiVkLog("vk%s is missing", missing); return false; }
     d->vk.GetDeviceQueue(d->dev, d->queueFamily, 0, &d->queue);
+
+    // Live-probe 2D sparse residency image creation when PRR sparse buffer/aliasing + sparse queue are present
+    // but the Vulkan driver conservatively left sparseResidencyImage2D=0 (e.g. Turnip a6xx UBWC mutable gate).
+    // Keep TILE6_3 safe: do NOT set bare MUTABLE_FORMAT_BIT without a non-swapped format list.
+    bool sparseImg2DProbed = false;
+    if (d->hasSparseBinding && d->hasSparseResidencyBuffer && d->hasSparseResidencyAliased &&
+        d->hasSparseQueue && !d->hasSparseResidencyImage2DFeature) {
+        VkImage testImg = VK_NULL_HANDLE;
+        VkImageCreateInfo tci = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+        tci.flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                    VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                    VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+        tci.imageType = VK_IMAGE_TYPE_2D;
+        tci.format = VK_FORMAT_R8G8B8A8_UNORM;
+        tci.extent = { 256u, 256u, 1u };
+        tci.mipLevels = 1u;
+        tci.arrayLayers = 1u;
+        tci.samples = VK_SAMPLE_COUNT_1_BIT;
+        tci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        tci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        tci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        tci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (d->vk.CreateImage(d->dev, &tci, nullptr, &testImg) == VK_SUCCESS && testImg != VK_NULL_HANDLE) {
+            uint32_t rc = 0;
+            d->vk.GetImageSparseMemoryRequirements(d->dev, testImg, &rc, nullptr);
+            if (rc > 0u) {
+                VkSparseImageMemoryRequirements sreq = {};
+                uint32_t one = 1u;
+                d->vk.GetImageSparseMemoryRequirements(d->dev, testImg, &one, &sreq);
+                if (sreq.formatProperties.imageGranularity.width > 0u &&
+                    sreq.formatProperties.imageGranularity.height > 0u) {
+                    sparseImg2DProbed = true;
+                }
+            }
+            d->vk.DestroyImage(d->dev, testImg, nullptr);
+        }
+    }
+    d->hasSparseResidencyImage2DProbed = sparseImg2DProbed;
+    d->hasSparseResidencyImage2D = d->hasSparseResidencyImage2DFeature || d->hasSparseResidencyImage2DProbed;
+    d->hasSparseResidency = d->hasSparseBinding && d->hasSparseResidencyBuffer &&
+                            d->hasSparseResidencyImage2D && d->hasSparseQueue;
+
+    d->probeCaps = {};
+    d->probeCaps.gpuUsable = true;
+    d->probeCaps.hasLogicOp = d->feats.logicOp != VK_FALSE;
+    d->probeCaps.hasVertexPipelineStoresAndAtomics = d->feats.vertexPipelineStoresAndAtomics != VK_FALSE;
+    d->probeCaps.hasStorageImageReadWithoutFormat = d->feats.shaderStorageImageReadWithoutFormat != VK_FALSE;
+    d->probeCaps.hasStorageImageWriteWithoutFormat = d->feats.shaderStorageImageWriteWithoutFormat != VK_FALSE;
+    d->probeCaps.hasSparseBinding = d->hasSparseBinding;
+    d->probeCaps.hasSparseResidencyBuffer = d->hasSparseResidencyBuffer;
+    d->probeCaps.hasSparseResidencyImage2DFeature = d->hasSparseResidencyImage2DFeature;
+    d->probeCaps.hasSparseResidencyImage2DProbed = d->hasSparseResidencyImage2DProbed;
+    d->probeCaps.hasSparseResidencyImage2D = d->hasSparseResidencyImage2D;
+    d->probeCaps.hasSparseResidencyAliased = d->hasSparseResidencyAliased;
+    d->probeCaps.hasSparseQueue = d->hasSparseQueue;
+    d->probeCaps.hasShaderResourceResidency = d->hasShaderResourceResidency;
+    d->probeCaps.hasShaderResourceMinLod = d->hasShaderResourceMinLod;
+    d->probeCaps.hasSparseResidency = d->hasSparseResidency;
+    d->probeCaps.hasSamplerFilterMinmax = d->hasSamplerFilterMinmax;
+    d->d3dCaps = EpiVkComputeD3d11Caps(d->probeCaps);
 
     // Without the last two there is only a cache in memory.
     EpiVkCacheStore& pc = d->pipeStore;
@@ -416,10 +491,13 @@ bool InitVulkanDevice(EpiVkDevice* d, bool probeOnly, bool runSelfTest)
 {
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE] = {};
     if (!CreateVulkanDevice(d, name) || !CreateDeviceObjects(d, probeOnly) || (runSelfTest && !TestGpu(d))) return false;
-    EpiVkLogVerbose("Vulkan ready: %s xfb=%d divisor=%d border=%d msrtss=%d sparse=%d(buf=%d,img2d=%d,res=%d) minmax=%d viewports=%d heap=%llu MB slots=%u",
-             name, (int)d->hasXfb, (int)d->hasDivisor, (int)d->hasCustomBorder, (int)d->hasMsrtss,
+    EpiVkLogVerbose("Vulkan ready: %s FL=%s xfb=%d divisor=%d border=%d msrtss=%d sparse=%d(buf=%d,img2d=%d[f:%d,p:%d],alias=%d,res=%d,minlod=%d) minmax=%d viewports=%d heap=%llu MB slots=%u",
+             name, d->d3dCaps.supportsFl12_0 ? "12_0" : "11_1",
+             (int)d->hasXfb, (int)d->hasDivisor, (int)d->hasCustomBorder, (int)d->hasMsrtss,
              (int)d->hasSparseBinding, (int)d->hasSparseResidencyBuffer, (int)d->hasSparseResidencyImage2D,
-             (int)d->hasSparseResidency, (int)d->hasSamplerFilterMinmax, (int)d->feats.multiViewport,
+             (int)d->hasSparseResidencyImage2DFeature, (int)d->hasSparseResidencyImage2DProbed,
+             (int)d->hasSparseResidencyAliased, (int)d->hasShaderResourceResidency, (int)d->hasShaderResourceMinLod,
+             (int)d->hasSamplerFilterMinmax, (int)d->feats.multiViewport,
              (unsigned long long)(d->memProps.memoryHeaps[0].size >> 20), d->slotCount);
     return true;
 }
@@ -461,6 +539,7 @@ void APIENTRY VkDestroyDevice(D3D10DDI_HDEVICE hDev)
         for (EpiVkQueryClassState& q : d->qc) if (q.pool) d->vk.DestroyQueryPool(d->dev, q.pool, nullptr);
         if (d->timestampPool) d->vk.DestroyQueryPool(d->dev, d->timestampPool, nullptr);
         if (d->defaultSampler) d->vk.DestroySampler(d->dev, d->defaultSampler, nullptr);
+        if (d->sparseFence) { d->vk.DestroyFence(d->dev, d->sparseFence, nullptr); d->sparseFence = VK_NULL_HANDLE; }
         if (!d->gpuPending) d->pipeStore.Destroy();
         for (uint32_t i = 0; i < d->slotCount; ++i) {
             EpiVkFrameSlot& s = d->slots[i];
@@ -523,15 +602,29 @@ void APIENTRY VkCheckFormatSupport(D3D10DDI_HDEVICE hDev, DXGI_FORMAT fmt, UINT*
     if (buf & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) s |= D3D11_1DDI_FORMAT_SUPPORT_VERTEX_BUFFER;
     if (buf & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT) s |= D3D11_1DDI_FORMAT_SUPPORT_BUFFER;
     // A8 is stored in the red channel, where shaders cannot put it through a UAV.
-    if (!f.isA8 && ((img & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) || (buf & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT)))
+    if (!f.isA8 && !f.isSrgb && !depth && !EpiVkIsTypelessFormat(fmt) &&
+        ((img & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) || (buf & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT))) {
         s |= D3D11_1DDI_FORMAT_SUPPORT_UAV_WRITES;
-    if (d->hasSparseResidency && !f.isA8 && !EpiVkIsDepthReadFormat(fmt) && (img & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
-        VkImageFormatProperties sp = {};
-        const VkImageCreateFlags spFlags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
-        const VkImageUsageFlags spUsage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        if (d->vk.GetPhysicalDeviceImageFormatProperties(d->physDev, f.vkFmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
-                                                         spUsage, spFlags, &sp) == VK_SUCCESS) {
-            s |= D3DWDDM1_3DDI_FORMAT_SUPPORT_TILED;
+        if (EpiVkFormatSupportsTypedUavLoad(fmt, img, buf, d->feats.shaderStorageImageReadWithoutFormat != VK_FALSE)) {
+            s |= D3DWDDM2_0DDI_FORMAT_SUPPORT_UAV_READS;
+        }
+    }
+    if (d->hasSparseResidency && EpiVkFormatSupportsTiled(fmt)) {
+        const bool imgOk = depth ? ((img & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0u)
+                                 : ((img & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0u);
+        if (imgOk) {
+            VkImageFormatProperties sp = {};
+            const VkImageUsageFlags spUsage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_SAMPLED_BIT);
+            // When sparseResidencyImage2D was live-probed (Turnip a6xx gates GetPhysicalDeviceImageFormatProperties
+            // with SPARSE_RESIDENCY_BIT on ubwc_all_formats_compatible), query standard optimal 2D support instead.
+            const VkImageCreateFlags spFlags = d->hasSparseResidencyImage2DFeature
+                ? (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)
+                : 0u;
+            if (d->vk.GetPhysicalDeviceImageFormatProperties(d->physDev, f.vkFmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                                                             spUsage, spFlags, &sp) == VK_SUCCESS) {
+                s |= D3DWDDM1_3DDI_FORMAT_SUPPORT_TILED;
+            }
         }
     }
     *pSupport = s;
@@ -543,14 +636,20 @@ void APIENTRY VkCheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDev, DXGI_FORMAT
     const EpiVkFormatInfo f = EpiVkGetFormatInfo(fmt);
     const bool known = f.vkFmt != VK_FORMAT_UNDEFINED;
     if (flags == D3DWDDM1_3DDI_CHECK_MULTISAMPLE_QUALITY_LEVELS_TILED_RESOURCE) {
-        if (!d->hasSparseResidency || !known || f.blockW != 1u || EpiVkIsDepthReadFormat(fmt)) { *pNum = 0u; return; }
-        const bool depth = (f.aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
-        VkImageFormatProperties p = {};
-        const VkResult vr = d->vk.GetPhysicalDeviceImageFormatProperties(
-            d->physDev, f.vkFmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
-            VK_IMAGE_USAGE_SAMPLED_BIT | (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
-            VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT, &p);
-        const bool ok = vr == VK_SUCCESS && (samples == 1u || (samples <= 32u && (samples & (samples - 1u)) == 0 && (p.sampleCounts & samples) != 0));
+        if (!d->hasSparseResidency || !known || f.blockW != 1u || !EpiVkFormatSupportsTiled(fmt)) { *pNum = 0u; return; }
+        VkSampleCountFlags counts = 0u;
+        if (d->hasSparseResidencyImage2DFeature) {
+            const bool depth = (f.aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
+            VkImageFormatProperties p = {};
+            const VkResult vr = d->vk.GetPhysicalDeviceImageFormatProperties(
+                d->physDev, f.vkFmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                VK_IMAGE_USAGE_SAMPLED_BIT | (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
+                VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT, &p);
+            if (vr == VK_SUCCESS) counts = p.sampleCounts;
+        } else {
+            counts = SampleCounts(d, fmt);
+        }
+        const bool ok = (samples == 1u) || (samples <= 32u && (samples & (samples - 1u)) == 0 && (counts & samples) != 0);
         *pNum = ok ? 1u : 0u;
         return;
     }
@@ -754,13 +853,7 @@ bool EpiVkGpuUsable(LONG* probeWord, EpiVkAdapterCaps* capsOut)
             EpiVkDevice* d = new (mem) EpiVkDevice();
             works = InitVulkanDevice(d, /*probeOnly=*/true, /*runSelfTest=*/true);
             if (works) {
-                probedCaps.hasSparseBinding = d->hasSparseBinding;
-                probedCaps.hasSparseResidencyBuffer = d->hasSparseResidencyBuffer;
-                probedCaps.hasSparseResidencyImage2D = d->hasSparseResidencyImage2D;
-                probedCaps.hasSparseResidencyAliased = d->hasSparseResidencyAliased;
-                probedCaps.hasShaderResourceResidency = d->hasShaderResourceResidency;
-                probedCaps.hasSparseResidency = d->hasSparseResidency;
-                probedCaps.hasSamplerFilterMinmax = d->hasSamplerFilterMinmax;
+                probedCaps = d->probeCaps;
             }
             D3D10DDI_HDEVICE h = {};
             h.pDrvPrivate = d;
@@ -771,8 +864,15 @@ bool EpiVkGpuUsable(LONG* probeWord, EpiVkAdapterCaps* capsOut)
         // Only this function replaces an unknown state, under the lock.
         word = EpiVkProbeNext(word, works ? 1 : 2);
         InterlockedExchange(&g_ProbeState, word);
-        if (works) EpiVkLogVerbose("GPU probe: works (%llu us) sparseRes=%d", (unsigned long long)(NowUs() - t0), (int)probedCaps.hasSparseResidency);
-        else EpiVkLog("GPU probe: not usable (%llu us)", (unsigned long long)(NowUs() - t0));
+        if (works) {
+            const EpiVkD3d11Caps c = EpiVkComputeD3d11Caps(probedCaps);
+            EpiVkLogVerbose("GPU probe: works (%llu us) FL=%s sparseRes=%d(feat=%d,probe=%d) tiledFlags=0x%X",
+                            (unsigned long long)(NowUs() - t0), c.supportsFl12_0 ? "12_0" : "11_1",
+                            (int)probedCaps.hasSparseResidency, (int)probedCaps.hasSparseResidencyImage2DFeature,
+                            (int)probedCaps.hasSparseResidencyImage2DProbed, c.tiledResourcesSupportFlags);
+        } else {
+            EpiVkLog("GPU probe: not usable (%llu us)", (unsigned long long)(NowUs() - t0));
+        }
     }
     if (capsOut) *capsOut = g_ProbeCaps;
     ReleaseSRWLockExclusive(&g_ProbeLock);

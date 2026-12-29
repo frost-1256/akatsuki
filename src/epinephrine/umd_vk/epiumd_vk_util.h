@@ -433,3 +433,166 @@ static inline uint32_t EpiVkToSnorm(float f, uint32_t bits)
     f = (f < -1.0f ? -1.0f : f > 1.0f ? 1.0f : f) * max;
     return (uint32_t)(int32_t)(f < 0.0f ? f - 0.5f : f + 0.5f) & ((1u << bits) - 1u);
 }
+
+// ---- Feature Level 12_0 capability negotiation & graceful fallback ----
+
+// Matches D3D11DDI_3DPIPELINELEVEL numeric values from d3d10umddi.h (verified by static_assert in epiumd_vk_fmt.h).
+static constexpr uint32_t EPI_VK_3DPIPELINELEVEL_10_0 = 0u;
+static constexpr uint32_t EPI_VK_3DPIPELINELEVEL_10_1 = 1u;
+static constexpr uint32_t EPI_VK_3DPIPELINELEVEL_11_0 = 2u;
+static constexpr uint32_t EPI_VK_3DPIPELINELEVEL_11_1 = 3u;
+static constexpr uint32_t EPI_VK_3DPIPELINELEVEL_9_1  = 4u;
+static constexpr uint32_t EPI_VK_3DPIPELINELEVEL_9_2  = 5u;
+static constexpr uint32_t EPI_VK_3DPIPELINELEVEL_9_3  = 6u;
+static constexpr uint32_t EPI_VK_3DPIPELINELEVEL_12_0 = 7u;
+
+static constexpr uint32_t EPI_VK_PIPELINE_CAPS_11_1 =
+    (1u << EPI_VK_3DPIPELINELEVEL_10_0) |
+    (1u << EPI_VK_3DPIPELINELEVEL_10_1) |
+    (1u << EPI_VK_3DPIPELINELEVEL_11_0) |
+    (1u << EPI_VK_3DPIPELINELEVEL_11_1) |
+    (1u << EPI_VK_3DPIPELINELEVEL_9_1)  |
+    (1u << EPI_VK_3DPIPELINELEVEL_9_2)  |
+    (1u << EPI_VK_3DPIPELINELEVEL_9_3);
+
+// Matches D3DWDDM1_3DDI_TILED_RESOURCES_SUPPORT_FLAG numeric values from d3d10umddi.h.
+static constexpr uint32_t EPI_VK_TILED_TIER_NONE = 0u;
+static constexpr uint32_t EPI_VK_TILED_TIER_1    = 0x00000001u;
+static constexpr uint32_t EPI_VK_TILED_TIER_2    = 0x00000002u;
+
+// Matches D3D11DDICAPS_SHADER_* numeric values from d3d10umddi.h.
+static constexpr uint32_t EPI_VK_SHADER_CAP_COMPUTE_4X          = 0x00000002u;
+static constexpr uint32_t EPI_VK_SHADER_CAP_DEBUGGABLE          = 0x00000004u;
+static constexpr uint32_t EPI_VK_SHADER_CAP_TYPED_UAV_LOAD_ADDL = 0x00000020u;
+
+// Matches D3DWDDM2_0DDI_CONSERVATIVE_RASTERIZATION_NOT_SUPPORTED from d3d10umddi.h.
+static constexpr uint32_t EPI_VK_CONSERVATIVE_RAST_NONE = 0u;
+
+struct EpiVkAdapterCaps {
+    bool gpuUsable = false;
+    bool hasLogicOp = false;
+    bool hasVertexPipelineStoresAndAtomics = false;
+    bool hasStorageImageReadWithoutFormat = false;
+    bool hasStorageImageWriteWithoutFormat = false;
+    bool hasSparseBinding = false;
+    bool hasSparseResidencyBuffer = false;
+    bool hasSparseResidencyImage2DFeature = false; // Raw VkPhysicalDeviceFeatures.sparseResidencyImage2D
+    bool hasSparseResidencyImage2DProbed = false;  // Live 2D sparse image probe succeeded (e.g. Turnip Adreno 642L)
+    bool hasSparseResidencyImage2D = false;        // hasSparseResidencyImage2DFeature || hasSparseResidencyImage2DProbed
+    bool hasSparseResidencyAliased = false;
+    bool hasSparseQueue = false;
+    bool hasShaderResourceResidency = false;
+    bool hasShaderResourceMinLod = false;
+    bool hasSparseResidency = false;               // sparseBinding && sparseResidencyBuffer && sparseResidencyImage2D && sparseQueue
+    bool hasSamplerFilterMinmax = false;
+
+    bool HasSparseImage2D() const
+    {
+        return hasSparseResidencyImage2D || hasSparseResidencyImage2DFeature || hasSparseResidencyImage2DProbed;
+    }
+};
+
+struct EpiVkD3d11Caps {
+    uint32_t pipelineSupportCaps = EPI_VK_PIPELINE_CAPS_11_1;
+    uint32_t shaderCaps = EPI_VK_SHADER_CAP_COMPUTE_4X | EPI_VK_SHADER_CAP_DEBUGGABLE;
+    uint32_t tiledResourcesSupportFlags = EPI_VK_TILED_TIER_NONE;
+    uint32_t conservativeRasterizationTier = EPI_VK_CONSERVATIVE_RAST_NONE;
+    bool outputMergerLogicOp = false;
+    bool typedUavLoadAdditionalFormats = false;
+    bool rovsSupported = false;
+    bool psSpecifiedStencilRefSupported = false;
+    bool mapOnDefaultTextures = false;
+    bool standardSwizzle64K = false;
+    bool unifiedMemoryArchitecture = true;
+    bool cacheCoherentUma = false;
+    bool vpAndRtArrayIndexFromAnyShader = false;
+    bool supportsFl12_0 = false;
+};
+
+static inline EpiVkD3d11Caps EpiVkComputeD3d11Caps(const EpiVkAdapterCaps& vk)
+{
+    EpiVkD3d11Caps out = {};
+    if (!vk.gpuUsable) return out;
+
+    out.outputMergerLogicOp = vk.hasLogicOp;
+    out.typedUavLoadAdditionalFormats =
+        vk.hasStorageImageReadWithoutFormat && vk.hasStorageImageWriteWithoutFormat;
+    if (out.typedUavLoadAdditionalFormats) {
+        out.shaderCaps |= EPI_VK_SHADER_CAP_TYPED_UAV_LOAD_ADDL;
+    }
+
+    const bool hasSparseBase =
+        vk.hasSparseBinding &&
+        vk.hasSparseResidencyBuffer &&
+        vk.HasSparseImage2D() &&
+        vk.hasSparseQueue;
+
+    // D3D11.2 Tiled Resources Tier 1 implies MinMaxFiltering & ClearView depth support.
+    // Tier 2 additionally guarantees aliased bindings, HW PRR zero-reads/dropped-writes,
+    // CheckAccessFullyMapped (shaderResourceResidency), and per-sample MinLOD (shaderResourceMinLod).
+    const bool tiledTier2Ok =
+        hasSparseBase &&
+        vk.hasSparseResidencyAliased &&
+        vk.hasSamplerFilterMinmax &&
+        vk.hasShaderResourceResidency &&
+        vk.hasShaderResourceMinLod;
+    const bool tiledTier1Ok = hasSparseBase && vk.hasSamplerFilterMinmax;
+
+    if (tiledTier2Ok) out.tiledResourcesSupportFlags = EPI_VK_TILED_TIER_2;
+    else if (tiledTier1Ok) out.tiledResourcesSupportFlags = EPI_VK_TILED_TIER_1;
+    else out.tiledResourcesSupportFlags = EPI_VK_TILED_TIER_NONE;
+
+    // Direct3D 11 Feature Level 12_0 requires FL 11_1 baseline (OutputMergerLogicOp + 64 UAVs across stages)
+    // plus TiledResourcesTier >= 2 and TypedUAVLoadAdditionalFormats.
+    // Gracefully fall back to FL 11_1 when any FL 12_0 prerequisite is unavailable.
+    out.supportsFl12_0 =
+        out.outputMergerLogicOp &&
+        vk.hasVertexPipelineStoresAndAtomics &&
+        out.typedUavLoadAdditionalFormats &&
+        out.tiledResourcesSupportFlags == EPI_VK_TILED_TIER_2;
+
+    out.pipelineSupportCaps = EPI_VK_PIPELINE_CAPS_11_1;
+    if (out.supportsFl12_0) {
+        out.pipelineSupportCaps |= (1u << EPI_VK_3DPIPELINELEVEL_12_0);
+    }
+    return out;
+}
+
+// ---- Tiled resource tile-count & span coalescing helpers (pure C++, host-testable) ----
+
+static constexpr uint64_t EPI_VK_TILE_BYTES = 65536ULL;
+
+struct EpiVkTileDims3D {
+    uint32_t x = 0u, y = 0u, z = 0u;
+};
+
+static inline EpiVkTileDims3D EpiVkCalcMipTileDims(
+    uint32_t texW, uint32_t texH, uint32_t texD, uint32_t mip,
+    uint32_t tileW, uint32_t tileH, uint32_t tileD)
+{
+    if (tileW == 0u) tileW = 1u;
+    if (tileH == 0u) tileH = 1u;
+    if (tileD == 0u) tileD = 1u;
+    return {
+        (EpiVkMipDim(texW, mip) + tileW - 1u) / tileW,
+        (EpiVkMipDim(texH, mip) + tileH - 1u) / tileH,
+        (EpiVkMipDim(texD, mip) + tileD - 1u) / tileD
+    };
+}
+
+struct EpiVkSparseBufSpan {
+    uint64_t resourceOffset = 0u;
+    uint64_t size = 0u;
+    uint64_t memHandle = 0u; // 0 == NULL unmap
+    uint64_t memOffset = 0u;
+};
+
+// Appends a 64 KiB buffer tile bind, coalescing with the previous span when resource offsets are
+// contiguous and either both are NULL unmaps or both reference contiguous offsets in the same VkDeviceMemory.
+static inline bool EpiVkCanCoalesceBufSpan(const EpiVkSparseBufSpan& prev,
+                                           uint64_t resOff, uint64_t memHandle, uint64_t memOff)
+{
+    if (prev.resourceOffset + prev.size != resOff) return false;
+    if (prev.memHandle == 0u && memHandle == 0u) return true;
+    return prev.memHandle != 0u && prev.memHandle == memHandle && (prev.memOffset + prev.size == memOff);
+}

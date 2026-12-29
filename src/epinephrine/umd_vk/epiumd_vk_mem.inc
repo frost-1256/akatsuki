@@ -263,16 +263,35 @@ static bool CreateImage(EpiVkDevice* d, EpiVkResource* r)
     const VkFormatFeatureFlags ff = FormatProps(d, r->fmtInfo.vkFmt).optimalTilingFeatures;
     const bool depth = (r->fmtInfo.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
     VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
-    // A typed swapchain can still get an sRGB view. Keep compatible formats unrestricted.
-    ici.flags = EpiVkImageBaseFlags(depth, r->fmtInfo.blockW);
+    VkFormat sparseFmtListArr[6] = {};
+    VkImageFormatListCreateInfo sparseFmtListCi = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO };
     if (r->isTiled) {
-        if (!d->hasSparseBinding) {
-            EpiVkLog("CreateImage(tiled) refused: Vulkan sparseBinding unavailable");
+        if (!d->hasSparseResidency) {
+            EpiVkLog("CreateImage(tiled) refused: Vulkan sparse residency unavailable");
             return false;
         }
-        ici.flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
-        if (d->hasSparseResidencyImage2D) ici.flags |= VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
+        // Tier 2 tiled textures are 2D / 2D-Array / Cube (1D forces TILE6_LINEAR on Turnip; 3D requires Tier 3).
+        if (r->dim == D3D10DDIRESOURCE_TEXTURE1D || r->dim == D3D10DDIRESOURCE_TEXTURE3D) {
+            EpiVkLog("CreateImage(tiled) refused: unsupported tiled dim=%u", (UINT)r->dim);
+            return false;
+        }
+        // Turnip a6xx requires TILE6_3 for SPARSE_RESIDENCY_BIT: NEVER set bare MUTABLE_FORMAT_BIT without an
+        // explicit non-swapped VkImageFormatListCreateInfo, otherwise Turnip falls back to TILE6_LINEAR.
+        ici.flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
         if (d->hasSparseResidencyAliased) ici.flags |= VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+        if (!depth && EpiVkIsTypelessFormat(r->format)) {
+            const uint32_t cnt = EpiVkSparseMutableFormatList(r->format, sparseFmtListArr);
+            if (cnt > 0u) {
+                sparseFmtListCi.viewFormatCount = cnt;
+                sparseFmtListCi.pViewFormats = sparseFmtListArr;
+                ici.pNext = &sparseFmtListCi;
+                ici.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+                if (r->fmtInfo.blockW == 1u) ici.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+            }
+        }
+    } else {
+        // Non-tiled path stays unchanged: a typed swapchain can still get an sRGB view.
+        ici.flags = EpiVkImageBaseFlags(depth, r->fmtInfo.blockW);
     }
     ici.imageType = (r->dim == D3D10DDIRESOURCE_TEXTURE1D) ? VK_IMAGE_TYPE_1D
                   : (r->dim == D3D10DDIRESOURCE_TEXTURE3D) ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
@@ -288,10 +307,11 @@ static bool CreateImage(EpiVkDevice* d, EpiVkResource* r)
         ici.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     } else if (r->fmtInfo.blockW == 1u) {
         // Typeless textures may get views in a format that supports more than this one. UAVs are cleared as render targets.
-        if ((ff & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) || (r->bindFlags & (D3D10_DDI_BIND_RENDER_TARGET | D3D11_DDI_BIND_UNORDERED_ACCESS)))
+        const bool needRt = (r->bindFlags & (D3D10_DDI_BIND_RENDER_TARGET | D3D11_DDI_BIND_UNORDERED_ACCESS)) != 0u;
+        if (needRt || (!r->isTiled && (ff & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)))
             ici.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         if (r->bindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) ici.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-        if (ici.imageType == VK_IMAGE_TYPE_3D && (r->bindFlags & (D3D10_DDI_BIND_RENDER_TARGET | D3D11_DDI_BIND_UNORDERED_ACCESS)))
+        if (ici.imageType == VK_IMAGE_TYPE_3D && needRt)
             ici.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
         if (!r->isTiled && d->hasMsrtss && ici.imageType == VK_IMAGE_TYPE_2D && r->samples == 1u && (r->bindFlags & D3D10_DDI_BIND_RENDER_TARGET)) {
             ici.flags |= VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT;

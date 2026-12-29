@@ -58,16 +58,6 @@ struct EpiVkFuncs {
 #undef X
 };
 
-struct EpiVkAdapterCaps {
-    bool hasSparseBinding = false;
-    bool hasSparseResidencyBuffer = false;
-    bool hasSparseResidencyImage2D = false;
-    bool hasSparseResidencyAliased = false;
-    bool hasShaderResourceResidency = false;
-    bool hasSparseResidency = false;     // sparseBinding && sparseResidencyBuffer && sparseResidencyImage2D
-    bool hasSamplerFilterMinmax = false;
-};
-
 struct EpiVkAdapter {
     D3D10DDI_HRTADAPTER hRtAdapter;
     UINT Interface, Version;
@@ -76,6 +66,7 @@ struct EpiVkAdapter {
     HRESULT InfoHr;
     LONG ProbeWord;       // probe result this adapter was opened with
     EpiVkAdapterCaps Caps;
+    EpiVkD3d11Caps D3dCaps;
 };
 
 // ---- Memory ----
@@ -144,23 +135,29 @@ struct EpiVkResBody {
     uint64_t lastUse = 0, lastWrite = 0;   // command buffer serials
 };
 
-static const uint64_t EPI_VK_TILE_BYTES = 65536ULL;
-
-struct EpiVkPoolChunk {
+// Refcounted tile-pool backing memory so active tile mappings retain their VkDeviceMemory
+// even if the originating tile pool is shrunk or destroyed before tiles are unmapped.
+struct EpiVkPoolMem {
     VkDeviceMemory mem = VK_NULL_HANDLE;
     uint64_t bytes = 0;
+};
+
+struct EpiVkPoolChunk {
+    std::shared_ptr<EpiVkPoolMem> owner;
     uint32_t firstTile = 0;
     uint32_t tileCount = 0;
 };
 
 struct EpiVkPoolTile {
-    VkDeviceMemory mem = VK_NULL_HANDLE;
+    std::shared_ptr<EpiVkPoolMem> owner;
     uint64_t offset = 0;
 };
 
 struct EpiVkTileBinding {
-    VkDeviceMemory mem = VK_NULL_HANDLE;
+    std::shared_ptr<EpiVkPoolMem> owner;
     uint64_t offset = 0;
+
+    VkDeviceMemory Mem() const { return owner ? owner->mem : VK_NULL_HANDLE; }
 };
 
 struct EpiVkTiledState {
@@ -440,10 +437,15 @@ struct EpiVkDevice {
     VkPhysicalDeviceMemoryProperties memProps = {};
     EpiVkShaderCaps shaderCaps;
     bool hasXfb = false, hasDivisor = false, hasCustomBorder = false, hasMsrtss = false;
-    bool hasSparseBinding = false, hasSparseResidencyBuffer = false, hasSparseResidencyImage2D = false;
-    bool hasSparseResidencyAliased = false, hasShaderResourceResidency = false, hasSparseResidency = false;
+    bool hasSparseBinding = false, hasSparseResidencyBuffer = false;
+    bool hasSparseResidencyImage2DFeature = false, hasSparseResidencyImage2DProbed = false, hasSparseResidencyImage2D = false;
+    bool hasSparseResidencyAliased = false, hasSparseQueue = false;
+    bool hasShaderResourceResidency = false, hasShaderResourceMinLod = false, hasSparseResidency = false;
     bool hasSamplerFilterMinmax = false;
+    EpiVkAdapterCaps probeCaps;
+    EpiVkD3d11Caps d3dCaps;
     uint32_t sparseMemTypeIndex = 0;
+    VkFence sparseFence = VK_NULL_HANDLE;
     uint32_t queueFamily = 0;
     VkDevice dev = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;

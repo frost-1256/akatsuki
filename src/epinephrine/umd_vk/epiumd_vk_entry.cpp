@@ -75,7 +75,11 @@ static HRESULT APIENTRY EpiVkCloseAdapter(D3D10DDI_HADAPTER hAdapter)
 static HRESULT APIENTRY EpiVkGetSupportedVersions(D3D10DDI_HADAPTER, UINT32* puEntries, UINT64* pVersions)
 {
     static const UINT64 c_Ver[] = { D3DWDDM2_0_DDI_SUPPORTED };
-    if (pVersions && *puEntries < 1u) return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    if (!puEntries) return E_INVALIDARG;
+    if (pVersions && *puEntries < 1u) {
+        *puEntries = 1u;
+        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    }
     *puEntries = 1u;
     if (pVersions) pVersions[0] = c_Ver[0];
     return S_OK;
@@ -83,61 +87,83 @@ static HRESULT APIENTRY EpiVkGetSupportedVersions(D3D10DDI_HADAPTER, UINT32* puE
 
 static HRESULT APIENTRY EpiVkGetCaps(D3D10DDI_HADAPTER hAdapter, const D3D10_2DDIARG_GETCAPS* p)
 {
+    if (!p) return E_INVALIDARG;
+    const EpiVkAdapter* a = static_cast<const EpiVkAdapter*>(hAdapter.pDrvPrivate);
+    const EpiVkD3d11Caps d3d = a ? a->D3dCaps : EpiVkD3d11Caps{};
+
     switch (p->Type) {
     case D3D11DDICAPS_THREADING:
-        if (p->DataSize != sizeof(D3D11DDI_THREADING_CAPS)) return E_UNEXPECTED;
+        if (!p->pData || p->DataSize != sizeof(D3D11DDI_THREADING_CAPS)) return E_UNEXPECTED;
         static_cast<D3D11DDI_THREADING_CAPS*>(p->pData)->Caps = 0;
         return S_OK;
     case D3D11DDICAPS_3DPIPELINESUPPORT:
-        if (p->DataSize != sizeof(D3D11DDI_3DPIPELINESUPPORT_CAPS)) return E_UNEXPECTED;
-        // Feature levels 9_1 through 11_1: 64 UAVs across all stages, LogicOp on non-float/non-sRGB color formats,
-        // CB offsetting & partial update, ClearView, UAV-only ForcedSampleCount, and TIR via MSRTSS (clamped to
-        // Adreno 642L's 4x max MSAA hardware limit). Shader min-precision stays 0 (optional for FL 11_1).
-        static_cast<D3D11DDI_3DPIPELINESUPPORT_CAPS*>(p->pData)->Caps =
-            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0) |
-            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_1) |
-            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_11_0) |
-            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_11_1) |
-            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_9_1) |
-            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_9_2) |
-            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_9_3);
+        if (!p->pData || p->DataSize != sizeof(D3D11DDI_3DPIPELINESUPPORT_CAPS)) return E_UNEXPECTED;
+        // Feature levels 9_1 through 11_1 always, plus genuine FL 12_0 (D3DWDDM2_0DDI_3DPIPELINELEVEL_12_0)
+        // strictly when verified sparse residency Tier 2 + HW PRR + TypedUAVLoadAdditionalFormats + LogicOp are present.
+        static_cast<D3D11DDI_3DPIPELINESUPPORT_CAPS*>(p->pData)->Caps = d3d.pipelineSupportCaps;
         return S_OK;
     case D3D11DDICAPS_SHADER:
-        if (p->DataSize != sizeof(D3D11DDI_SHADER_CAPS)) return E_UNEXPECTED;
-        // No doubles: the GPU has no 64-bit floats.
-        static_cast<D3D11DDI_SHADER_CAPS*>(p->pData)->Caps =
-            D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X | D3D11DDICAPS_SHADER_DEBUGGABLE;
+        if (!p->pData || p->DataSize != sizeof(D3D11DDI_SHADER_CAPS)) return E_UNEXPECTED;
+        // No doubles (GPU has no fp64), no ROVs, no PS-specified stencil ref; TypedUAVLoadAdditionalFormats when verified.
+        static_cast<D3D11DDI_SHADER_CAPS*>(p->pData)->Caps = d3d.shaderCaps;
         return S_OK;
     case D3D11_1DDICAPS_D3D11_OPTIONS: {
-        if (p->DataSize != sizeof(D3D11_1DDI_D3D11_OPTIONS_DATA)) return E_UNEXPECTED;
+        if (!p->pData || p->DataSize != sizeof(D3D11_1DDI_D3D11_OPTIONS_DATA)) return E_UNEXPECTED;
         auto* o = static_cast<D3D11_1DDI_D3D11_OPTIONS_DATA*>(p->pData);
         memset(o, 0, sizeof(*o));
-        o->OutputMergerLogicOp = TRUE;
+        o->OutputMergerLogicOp = d3d.outputMergerLogicOp ? TRUE : FALSE;
         o->AssignDebugBinarySupport = TRUE;
         return S_OK;
     }
     case D3D11_1DDICAPS_ARCHITECTURE_INFO:
-        if (p->DataSize != sizeof(D3D11_1DDI_ARCHITECTURE_INFO_DATA)) return E_UNEXPECTED;
+        if (!p->pData || p->DataSize != sizeof(D3D11_1DDI_ARCHITECTURE_INFO_DATA)) return E_UNEXPECTED;
         static_cast<D3D11_1DDI_ARCHITECTURE_INFO_DATA*>(p->pData)->TileBasedDeferredRenderer = TRUE;
         return S_OK;
     case D3D11_1DDICAPS_SHADER_MIN_PRECISION_SUPPORT:
-        if (p->DataSize != sizeof(D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA)) return E_UNEXPECTED;
+        if (!p->pData || p->DataSize != sizeof(D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA)) return E_UNEXPECTED;
         memset(p->pData, 0, p->DataSize);
         return S_OK;
     case D3DWDDM1_3DDICAPS_D3D11_OPTIONS1: {
-        if (p->DataSize != sizeof(D3DWDDM1_3DDI_D3D11_OPTIONS_DATA1)) return E_UNEXPECTED;
-        const EpiVkAdapter* a = static_cast<const EpiVkAdapter*>(hAdapter.pDrvPrivate);
+        if (!p->pData || p->DataSize != sizeof(D3DWDDM1_3DDI_D3D11_OPTIONS_DATA1)) return E_UNEXPECTED;
         auto* o1 = static_cast<D3DWDDM1_3DDI_D3D11_OPTIONS_DATA1*>(p->pData);
-        // Strictly gated on real Vulkan sparse residency (HW PRR): stays 0 (NOT_SUPPORTED) when PRR is unavailable.
-        // When TIER_1_SUPPORTED is reported, d3d11.dll exposes TiledResourcesTier=TIER_1, MinMaxFiltering, and
-        // ClearViewAlsoSupportsDepthOnlyFormats (backed by VkCreateSampler reduction mode & VkClearView DSV path).
-        o1->TiledResourcesSupportFlags = (a && a->Caps.hasSparseResidency)
-            ? D3DWDDM1_3DDI_TILED_RESOURCES_TIER_1_SUPPORTED
-            : 0u;
+        // Strictly gated on verified Vulkan sparse residency + HW PRR + MinMaxFiltering (+ residency/minLod for Tier 2).
+        o1->TiledResourcesSupportFlags = d3d.tiledResourcesSupportFlags;
+        return S_OK;
+    }
+    case D3DWDDM2_0DDICAPS_D3D11_OPTIONS2: {
+        if (!p->pData || p->DataSize < sizeof(D3DWDDM2_0DDI_D3D11_OPTIONS2_DATA)) return E_UNEXPECTED;
+        memset(p->pData, 0, p->DataSize);
+        auto* o2 = static_cast<D3DWDDM2_0DDI_D3D11_OPTIONS2_DATA*>(p->pData);
+        o2->ConservativeRasterizationTier =
+            static_cast<D3DWDDM2_0DDI_CONSERVATIVE_RASTERIZATION_TIER>(d3d.conservativeRasterizationTier);
+        return S_OK;
+    }
+    case D3DWDDM2_0DDICAPS_MEMORY_ARCHITECTURE: {
+        if (!p->pData || p->DataSize != sizeof(D3DWDDM2_0DDI_MEMORY_ARCHITECTURE_CAPS)) return E_UNEXPECTED;
+        auto* ma = static_cast<D3DWDDM2_0DDI_MEMORY_ARCHITECTURE_CAPS*>(p->pData);
+        ma->UMA = d3d.unifiedMemoryArchitecture ? TRUE : FALSE;
+        ma->CacheCoherent = d3d.cacheCoherentUma ? TRUE : FALSE;
+        return S_OK;
+    }
+    case D3DWDDM2_0DDICAPS_TEXTURE_LAYOUT: {
+        if (!p->pData || p->DataSize < sizeof(D3DWDDM2_0DDI_TEXTURE_LAYOUT_CAPS)) return E_UNEXPECTED;
+        memset(p->pData, 0, p->DataSize);
+        if (!p->pInfo) {
+            auto* tl = static_cast<D3DWDDM2_0DDI_TEXTURE_LAYOUT_CAPS*>(p->pData);
+            tl->DeviceDependentLayoutCount = 0;
+            tl->DeviceDependentSwizzleCount = 0;
+            tl->Supports64KStandardSwizzle = d3d.standardSwizzle64K ? TRUE : FALSE;
+        }
+        return S_OK;
+    }
+    case D3DWDDM2_0DDICAPS_D3D11_OPTIONS3: {
+        if (!p->pData || p->DataSize != sizeof(D3DWDDM2_0DDI_D3D11_OPTIONS3_DATA)) return E_UNEXPECTED;
+        auto* o3 = static_cast<D3DWDDM2_0DDI_D3D11_OPTIONS3_DATA*>(p->pData);
+        o3->VPAndRTArrayIndexFromAnyShaderFeedingRasterizer = d3d.vpAndRtArrayIndexFromAnyShader ? TRUE : FALSE;
         return S_OK;
     }
     case D3DWDDM2_0DDICAPS_GPUVA_CAPS:
-        if (p->DataSize != sizeof(D3DWDDM2_0DDI_GPUVA_CAPS_DATA)) return E_UNEXPECTED;
+        if (!p->pData || p->DataSize != sizeof(D3DWDDM2_0DDI_GPUVA_CAPS_DATA)) return E_UNEXPECTED;
         static_cast<D3DWDDM2_0DDI_GPUVA_CAPS_DATA*>(p->pData)->MaxGPUVirtualAddressBitsPerResource = 36;
         return S_OK;
     default:
@@ -175,6 +201,15 @@ extern "C" HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER* p)
         HeapFree(GetProcessHeap(), 0, a);
         return E_FAIL;
     }
+    a->D3dCaps = EpiVkComputeD3d11Caps(a->Caps);
+    EpiVkLogVerbose("OpenAdapter10_2 S_OK FL=%s tiledFlags=0x%X typedUavLoad=%d sparseImg2D=%d(feat=%d,probe=%d) minmax=%d",
+                    a->D3dCaps.supportsFl12_0 ? "12_0" : "11_1",
+                    a->D3dCaps.tiledResourcesSupportFlags,
+                    (int)a->D3dCaps.typedUavLoadAdditionalFormats,
+                    (int)a->Caps.HasSparseImage2D(),
+                    (int)a->Caps.hasSparseResidencyImage2DFeature,
+                    (int)a->Caps.hasSparseResidencyImage2DProbed,
+                    (int)a->Caps.hasSamplerFilterMinmax);
 
     const D3D10_2DDI_ADAPTERFUNCS f = {
         EpiVkCalcPrivateDeviceSize,

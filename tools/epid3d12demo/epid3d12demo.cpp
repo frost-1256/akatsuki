@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+﻿// SPDX-License-Identifier: MIT
 // epid3d12demo: Standalone ARM64 Direct3D 12 verification tool (DXIL vs_6_0 / ps_6_0 / cs_6_0).
 // Drop vkd3d-proton (d3d12.dll + d3d12core.dll [+ DXVK dxgi.dll for --window]) next to this EXE
 // to validate D3D12 -> Vulkan 1.3 -> Mesa Turnip on Adreno 642L.
@@ -908,6 +908,214 @@ static int run_test_indirect_and_queries(ID3D12Device *dev, ID3D12CommandQueue *
     return rc;
 }
 
+// ============================================================================
+// Test 6 (--tiled): FL 12_0 Reserved Buffer + Reserved Texture2D + PRR NULL tiles
+// ============================================================================
+static int run_test_tiled_resources(ID3D12Device *dev, ID3D12CommandQueue *queue,
+                                    ID3D12CommandAllocator *alloc,
+                                    ID3D12GraphicsCommandList *cmd,
+                                    ID3D12Fence *fence, HANDLE fenceEvent,
+                                    UINT64 &fenceValue) {
+    printf("\n[Test 6: fl12_tiled_resources]\n");
+    int rc = 1;
+    ID3D12Heap *tilePool = nullptr;
+    ID3D12Resource *resBufA = nullptr, *resBufB = nullptr;
+    ID3D12Resource *uploadBuf = nullptr, *readbackBuf = nullptr;
+    ID3D12Resource *resTex = nullptr, *texRb = nullptr;
+    ID3D12DescriptorHeap *rtvHeap = nullptr;
+
+    do {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS opts = {};
+        HRESULT hr = dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opts, sizeof(opts));
+        if (FAILED(hr)) { fail_hr("CheckFeatureSupport(D3D12_OPTIONS)", hr); break; }
+        if (opts.TiledResourcesTier < D3D12_TILED_RESOURCES_TIER_2) {
+            printf("FAIL: TiledResourcesTier=%d (< TIER_2)\n", (int)opts.TiledResourcesTier);
+            break;
+        }
+
+        const UINT64 kTileBytes = 65536ULL;
+        const UINT64 kBufBytes = 4ULL * kTileBytes; // 4 tiles = 256 KiB
+
+        // 1. Create 2-tile (128 KiB) default tile pool heap
+        D3D12_HEAP_DESC hd = {};
+        hd.SizeInBytes = 2ULL * kTileBytes;
+        hd.Properties = make_heap_props(D3D12_HEAP_TYPE_DEFAULT);
+        hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        hd.Flags = D3D12_HEAP_FLAG_NONE;
+        hr = dev->CreateHeap(&hd, IID_PPV_ARGS(&tilePool));
+        if (FAILED(hr)) { fail_hr("CreateHeap(tilePool)", hr); break; }
+
+        // 2. Create two 4-tile Reserved Buffers
+        D3D12_RESOURCE_DESC rbd = make_buffer_desc(kBufBytes);
+        hr = dev->CreateReservedResource(&rbd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&resBufA));
+        if (FAILED(hr)) { fail_hr("CreateReservedResource(resBufA)", hr); break; }
+        hr = dev->CreateReservedResource(&rbd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&resBufB));
+        if (FAILED(hr)) { fail_hr("CreateReservedResource(resBufB)", hr); break; }
+
+        // 3. Map tile 0 -> pool[0], tile 1 -> NULL (PRR), tile 2 -> pool[1], tile 3 -> NULL
+        D3D12_TILED_RESOURCE_COORDINATE coord0 = { 0, 0, 0, 0 };
+        D3D12_TILE_REGION_SIZE regAll = { 4, FALSE, 4, 1, 1 };
+        const D3D12_TILE_RANGE_FLAGS rFlags[4] = {
+            D3D12_TILE_RANGE_FLAG_NONE,
+            D3D12_TILE_RANGE_FLAG_NULL,
+            D3D12_TILE_RANGE_FLAG_NONE,
+            D3D12_TILE_RANGE_FLAG_NULL,
+        };
+        const UINT hOffs[4] = { 0, 0, 1, 0 };
+        const UINT rCnts[4] = { 1, 1, 1, 1 };
+        queue->UpdateTileMappings(resBufA, 1, &coord0, &regAll, tilePool, 4, rFlags, hOffs, rCnts, D3D12_TILE_MAPPING_FLAG_NONE);
+
+        // Copy tile mappings from resBufA -> resBufB
+        queue->CopyTileMappings(resBufB, &coord0, resBufA, &coord0, &regAll, D3D12_TILE_MAPPING_FLAG_NONE);
+
+        // 4. Upload distinct patterns into all 4 tiles of resBufA, then read back via resBufB
+        D3D12_HEAP_PROPERTIES upHp = make_heap_props(D3D12_HEAP_TYPE_UPLOAD);
+        D3D12_HEAP_PROPERTIES rbHp = make_heap_props(D3D12_HEAP_TYPE_READBACK);
+        D3D12_RESOURCE_DESC linDesc = make_buffer_desc(kBufBytes);
+        hr = dev->CreateCommittedResource(&upHp, D3D12_HEAP_FLAG_NONE, &linDesc,
+                                          D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&uploadBuf));
+        if (FAILED(hr)) { fail_hr("CreateCommittedResource(tiled upload)", hr); break; }
+        hr = dev->CreateCommittedResource(&rbHp, D3D12_HEAP_FLAG_NONE, &linDesc,
+                                          D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readbackBuf));
+        if (FAILED(hr)) { fail_hr("CreateCommittedResource(tiled readback)", hr); break; }
+
+        uint32_t *upPtr = nullptr;
+        D3D12_RANGE noRead = { 0, 0 };
+        hr = uploadBuf->Map(0, &noRead, (void **)&upPtr);
+        if (FAILED(hr)) { fail_hr("Map(tiled upload)", hr); break; }
+        for (UINT t = 0; t < 4; ++t) {
+            const uint32_t pat = 0x1100AA00u | (t + 1u);
+            for (UINT w = 0; w < (UINT)(kTileBytes / 4); ++w) {
+                upPtr[t * (kTileBytes / 4) + w] = pat ^ w;
+            }
+        }
+        uploadBuf->Unmap(0, nullptr);
+
+        hr = alloc->Reset();
+        if (FAILED(hr)) { fail_hr("Reset(alloc, tiled)", hr); break; }
+        hr = cmd->Reset(alloc, nullptr);
+        if (FAILED(hr)) { fail_hr("Reset(cmd, tiled)", hr); break; }
+        cmd->CopyBufferRegion(resBufA, 0, uploadBuf, 0, kBufBytes);
+        D3D12_RESOURCE_BARRIER b = make_transition(resBufB, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmd->ResourceBarrier(1, &b);
+        cmd->CopyBufferRegion(readbackBuf, 0, resBufB, 0, kBufBytes);
+        hr = cmd->Close();
+        if (FAILED(hr)) { fail_hr("Close(cmd, tiled)", hr); break; }
+
+        ID3D12CommandList *lists[] = { cmd };
+        queue->ExecuteCommandLists(1, lists);
+        hr = wait_for_gpu(queue, fence, fenceEvent, fenceValue);
+        if (FAILED(hr)) { fail_hr("wait_for_gpu(tiled buf)", hr); break; }
+
+        const uint32_t *rbPtr = nullptr;
+        D3D12_RANGE fullRead = { 0, (SIZE_T)kBufBytes };
+        hr = readbackBuf->Map(0, &fullRead, (void **)&rbPtr);
+        if (FAILED(hr)) { fail_hr("Map(tiled readback)", hr); break; }
+        const uint32_t t0 = rbPtr[0];
+        const uint32_t t1 = rbPtr[kTileBytes / 4];
+        const uint32_t t2 = rbPtr[2 * (kTileBytes / 4)];
+        const uint32_t t3 = rbPtr[3 * (kTileBytes / 4)];
+        readbackBuf->Unmap(0, &noRead);
+
+        const bool bufOk = (t0 == 0x1100AA01u) && (t1 == 0u) && (t2 == 0x1100AA03u) && (t3 == 0u);
+        printf("  ReservedBuffer(CopyTileMappings+PRR): t0=0x%08X t1(NULL)=0x%08X t2=0x%08X t3(NULL)=0x%08X -> %s\n",
+               t0, t1, t2, t3, bufOk ? "OK" : "FAIL");
+        if (!bufOk) break;
+
+        // 5. Reserved 256x256 R8G8B8A8_UNORM Texture2D (2x2 = 4 tiles of 128x128)
+        D3D12_RESOURCE_DESC td = {};
+        td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        td.Width = 256;
+        td.Height = 256;
+        td.DepthOrArraySize = 1;
+        td.MipLevels = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+        td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        hr = dev->CreateReservedResource(&td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&resTex));
+        if (FAILED(hr)) { fail_hr("CreateReservedResource(resTex2D)", hr); break; }
+
+        UINT totalTiles = 0, numSub = 1;
+        D3D12_PACKED_MIP_INFO mipInfo = {};
+        D3D12_TILE_SHAPE tileShape = {};
+        D3D12_SUBRESOURCE_TILING subTiling = {};
+        dev->GetResourceTiling(resTex, &totalTiles, &mipInfo, &tileShape, &numSub, 0, &subTiling);
+        printf("  ReservedTex2D 256x256: totalTiles=%u shape=%ux%ux%u stdMips=%u packedMips=%u\n",
+               totalTiles, tileShape.WidthInTexels, tileShape.HeightInTexels, tileShape.DepthInTexels,
+               mipInfo.NumStandardMips, mipInfo.NumPackedMips);
+
+        // Map top-left tile (0,0) -> pool[0], leave (1,0), (0,1), (1,1) NULL (PRR)
+        D3D12_TILED_RESOURCE_COORDINATE tc = { 0, 0, 0, 0 };
+        D3D12_TILE_REGION_SIZE tr = { 1, TRUE, 1, 1, 1 };
+        const D3D12_TILE_RANGE_FLAGS tf = D3D12_TILE_RANGE_FLAG_NONE;
+        const UINT to = 0, tcnt = 1;
+        queue->UpdateTileMappings(resTex, 1, &tc, &tr, tilePool, 1, &tf, &to, &tcnt, D3D12_TILE_MAPPING_FLAG_NONE);
+
+        D3D12_DESCRIPTOR_HEAP_DESC rhd = {};
+        rhd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        rhd.NumDescriptors = 1;
+        hr = dev->CreateDescriptorHeap(&rhd, IID_PPV_ARGS(&rtvHeap));
+        if (FAILED(hr)) { fail_hr("CreateDescriptorHeap(tiled RTV)", hr); break; }
+        dev->CreateRenderTargetView(resTex, nullptr, rtvHeap->GetCPUDescriptorHandleForHeapStart());
+
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {};
+        UINT nRows = 0; UINT64 rowSz = 0, totB = 0;
+        dev->GetCopyableFootprints(&td, 0, 1, 0, &fp, &nRows, &rowSz, &totB);
+        D3D12_RESOURCE_DESC trbd = make_buffer_desc(totB);
+        hr = dev->CreateCommittedResource(&rbHp, D3D12_HEAP_FLAG_NONE, &trbd,
+                                          D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texRb));
+        if (FAILED(hr)) { fail_hr("CreateCommittedResource(tiled texRb)", hr); break; }
+
+        hr = alloc->Reset();
+        if (FAILED(hr)) { fail_hr("Reset(alloc, tiledTex)", hr); break; }
+        hr = cmd->Reset(alloc, nullptr);
+        if (FAILED(hr)) { fail_hr("Reset(cmd, tiledTex)", hr); break; }
+        const float clr[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
+        cmd->ClearRenderTargetView(rtvHeap->GetCPUDescriptorHandleForHeapStart(), clr, 0, nullptr);
+        D3D12_RESOURCE_BARRIER tb = make_transition(resTex, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmd->ResourceBarrier(1, &tb);
+        D3D12_TEXTURE_COPY_LOCATION dl = {}, sl = {};
+        dl.pResource = texRb; dl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dl.PlacedFootprint = fp;
+        sl.pResource = resTex; sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; sl.SubresourceIndex = 0;
+        cmd->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
+        hr = cmd->Close();
+        if (FAILED(hr)) { fail_hr("Close(cmd, tiledTex)", hr); break; }
+
+        queue->ExecuteCommandLists(1, lists);
+        hr = wait_for_gpu(queue, fence, fenceEvent, fenceValue);
+        if (FAILED(hr)) { fail_hr("wait_for_gpu(tiledTex)", hr); break; }
+
+        const uint8_t *tpx = nullptr;
+        D3D12_RANGE tRead = { 0, (SIZE_T)totB };
+        hr = texRb->Map(0, &tRead, (void **)&tpx);
+        if (FAILED(hr)) { fail_hr("Map(tiled texRb)", hr); break; }
+        const uint8_t *mappedPx = tpx + fp.Offset + 16 * fp.Footprint.RowPitch + 16 * 4;
+        const uint8_t *unmappedPx = tpx + fp.Offset + 200 * fp.Footprint.RowPitch + 200 * 4;
+        const bool texOk = (mappedPx[0] >= 60 && mappedPx[0] <= 68 && mappedPx[3] == 255) &&
+                           (unmappedPx[0] == 0 && unmappedPx[1] == 0 && unmappedPx[2] == 0 && unmappedPx[3] == 0);
+        printf("  ReservedTex2D mapped(16,16)=(%u,%u,%u,%u) unmapped_PRR(200,200)=(%u,%u,%u,%u) -> %s\n",
+               mappedPx[0], mappedPx[1], mappedPx[2], mappedPx[3],
+               unmappedPx[0], unmappedPx[1], unmappedPx[2], unmappedPx[3],
+               texOk ? "OK" : "FAIL");
+        texRb->Unmap(0, &noRead);
+        if (!texOk) break;
+
+        printf("PASS: fl12_tiled_resources\n");
+        rc = 0;
+    } while (false);
+
+    safe_release(rtvHeap);
+    safe_release(texRb);
+    safe_release(resTex);
+    safe_release(readbackBuf);
+    safe_release(uploadBuf);
+    safe_release(resBufB);
+    safe_release(resBufA);
+    safe_release(tilePool);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
@@ -915,13 +1123,15 @@ int main(int argc, char **argv) {
     bool runWindow = false;
     bool runIndirect = false;
     bool runQueries = false;
+    bool runTiled = false;
     int frames = 60;
     int winSize = 640;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--window") == 0) runWindow = true;
         else if (strcmp(argv[i], "--indirect") == 0) runIndirect = true;
         else if (strcmp(argv[i], "--queries") == 0) runQueries = true;
-        else if (strcmp(argv[i], "--all") == 0) { runIndirect = true; runQueries = true; }
+        else if (strcmp(argv[i], "--tiled") == 0) runTiled = true;
+        else if (strcmp(argv[i], "--all") == 0) { runIndirect = true; runQueries = true; runTiled = true; }
         else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) frames = atoi(argv[++i]);
         else if (strcmp(argv[i], "--size") == 0 && i + 1 < argc) winSize = atoi(argv[++i]);
     }
@@ -1056,6 +1266,11 @@ int main(int argc, char **argv) {
         if (runIndirect || runQueries) {
             if (run_test_indirect_and_queries(dev, queue, alloc, cmd, fence, fenceEvent, fenceValue,
                                               runIndirect, runQueries) != 0)
+                break;
+        }
+
+        if (runTiled) {
+            if (run_test_tiled_resources(dev, queue, alloc, cmd, fence, fenceEvent, fenceValue) != 0)
                 break;
         }
 

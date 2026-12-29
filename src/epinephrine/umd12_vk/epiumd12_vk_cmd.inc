@@ -195,41 +195,47 @@ static void PublishKmdSurfaceImmediate(EpiVk12Device* d, EpiVk12Resource* r)
 
 // ---- Transient Descriptor Pool Helpers (owned by EpiVk12CommandAllocator) ----
 
-static VkDescriptorPool CreateAllocatorDescPool(EpiVk12Device* d)
+static VkDescriptorPool CreateAllocatorDescPool(EpiVk12Device* d, const EpiVk12RsPlan* plan)
 {
-    static const VkDescriptorPoolSize c_Sizes[] = {
-        { VK_DESCRIPTOR_TYPE_SAMPLER,              512 },
-        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,        2048 },
-        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,        512 },
-        { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 512 },
-        { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 512 },
-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,       1024 },
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,       2048 },
+    uint32_t req[8] = {};
+    if (plan) plan->CalcDescriptorTypeCounts(req);
+    auto sz = [&](uint32_t base, uint32_t idx) -> uint32_t {
+        const uint32_t need = req[idx] * 4u;
+        return need > base ? need : base;
+    };
+    const VkDescriptorPoolSize sizes[] = {
+        { VK_DESCRIPTOR_TYPE_SAMPLER,              sz(512u,  EPI_VK12_VK_DESC_SAMPLER) },
+        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,        sz(2048u, EPI_VK12_VK_DESC_SAMPLED_IMAGE) },
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,        sz(1024u, EPI_VK12_VK_DESC_STORAGE_IMAGE) },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, sz(1024u, EPI_VK12_VK_DESC_UNIFORM_TEXEL_BUFFER) },
+        { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, sz(1024u, EPI_VK12_VK_DESC_STORAGE_TEXEL_BUFFER) },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,       sz(1024u, EPI_VK12_VK_DESC_UNIFORM_BUFFER) },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,       sz(2048u, EPI_VK12_VK_DESC_STORAGE_BUFFER) },
     };
     VkDescriptorPoolCreateInfo ci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     ci.maxSets = 256;
-    ci.poolSizeCount = (uint32_t)(sizeof(c_Sizes) / sizeof(c_Sizes[0]));
-    ci.pPoolSizes = c_Sizes;
+    ci.poolSizeCount = (uint32_t)(sizeof(sizes) / sizeof(sizes[0]));
+    ci.pPoolSizes = sizes;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     if (d->vk.CreateDescriptorPool(d->dev, &ci, nullptr, &pool) != VK_SUCCESS) return VK_NULL_HANDLE;
     return pool;
 }
 
-static VkDescriptorSet AllocDescSetFromAllocator(EpiVk12CommandAllocator* a, VkDescriptorSetLayout layout)
+static VkDescriptorSet AllocDescSetFromAllocator(EpiVk12CommandAllocator* a, const EpiVk12RootSignature* rs)
 {
-    if (!a || !a->dev || !layout) return VK_NULL_HANDLE;
+    if (!a || !a->dev || !rs || !rs->setLayout) return VK_NULL_HANDLE;
     EpiVk12Device* d = a->dev;
 
-    while (true) {
+    for (int attempt = 0; attempt < 4; ++attempt) {
         if (a->activeDescPool >= a->descPools.size()) {
-            VkDescriptorPool np = CreateAllocatorDescPool(d);
+            VkDescriptorPool np = CreateAllocatorDescPool(d, &rs->plan);
             if (!np) return VK_NULL_HANDLE;
             a->descPools.push_back(np);
         }
         VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
         ai.descriptorPool = a->descPools[a->activeDescPool];
         ai.descriptorSetCount = 1;
-        ai.pSetLayouts = &layout;
+        ai.pSetLayouts = &rs->setLayout;
         VkDescriptorSet ds = VK_NULL_HANDLE;
         const VkResult vr = d->vk.AllocateDescriptorSets(d->dev, &ai, &ds);
         if (vr == VK_SUCCESS) return ds;
@@ -240,6 +246,7 @@ static VkDescriptorSet AllocDescSetFromAllocator(EpiVk12CommandAllocator* a, VkD
         EpiVk12Log("AllocateDescriptorSets -> %d", (int)vr);
         return VK_NULL_HANDLE;
     }
+    return VK_NULL_HANDLE;
 }
 
 // ---- Command Allocator DDI ----
@@ -811,6 +818,106 @@ static void APIENTRY Vk12ResourceCopy(
     InterlockedIncrement(&d->cntCopies);
 }
 
+static void APIENTRY Vk12CopyTiles(
+    D3D12DDI_HCOMMANDLIST hCl,
+    D3D12DDI_HRESOURCE hResource,
+    const D3D12DDI_TILED_RESOURCE_COORDINATE* pRegionStartCoord,
+    const D3D12DDI_TILE_REGION_SIZE* pRegionSize,
+    D3D12DDI_HRESOURCE hBuffer,
+    UINT64 bufferStartOffsetInBytes,
+    D3D12DDI_TILE_COPY_FLAGS flags)
+{
+    auto* cl = static_cast<EpiVk12CommandList*>(hCl.pDrvPrivate);
+    auto* tr = static_cast<EpiVk12Resource*>(hResource.pDrvPrivate);
+    auto* br = static_cast<EpiVk12Resource*>(hBuffer.pDrvPrivate);
+    if (!cl || !cl->dev || !cl->recording || !tr || !br || !br->buf) return;
+    const bool bufToTile = (flags & D3D12DDI_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE) != 0;
+    const bool tileToBuf = (flags & D3D12DDI_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER) != 0;
+    if (!bufToTile && !tileToBuf) return;
+
+    EndRenderingIfActive(cl);
+    EpiVk12Device* d = cl->dev;
+    const EpiVk12TileCoord start = pRegionStartCoord
+        ? EpiVk12TileCoord{ pRegionStartCoord->X, pRegionStartCoord->Y, pRegionStartCoord->Z, pRegionStartCoord->Subresource }
+        : EpiVk12TileCoord{};
+    EpiVk12TileRegion reg = {};
+    const EpiVk12TileRegion* pReg = nullptr;
+    if (pRegionSize) {
+        reg.numTiles = pRegionSize->NumTiles;
+        reg.useBox = (pRegionSize->UseBox != FALSE);
+        reg.width = pRegionSize->Width;
+        reg.height = pRegionSize->Height;
+        reg.depth = pRegionSize->Depth;
+        pReg = &reg;
+    }
+
+    const EpiVk12TiledResourceLayout& lay = tr->isReserved
+        ? tr->tiledLayout
+        : (tr->isBuffer
+               ? EpiVk12BuildTiledBufferLayout(tr->desc.Width)
+               : EpiVk12BuildTiledTexture2DLayout(
+                     (uint32_t)(tr->desc.Width ? tr->desc.Width : 1u),
+                     tr->desc.Height ? tr->desc.Height : 1u,
+                     tr->desc.MipLevels ? tr->desc.MipLevels : 1u,
+                     tr->desc.DepthOrArraySize ? tr->desc.DepthOrArraySize : 1u,
+                     (uint32_t)tr->desc.Format,
+                     tr->desc.SampleDesc.Count ? tr->desc.SampleDesc.Count : 1u));
+
+    std::vector<epi_tile_detail::TileLoc> tiles;
+    epi_tile_detail::ExpandRegionTiles(lay, start, pReg, true, tiles);
+    if (tiles.empty()) return;
+
+    uint64_t linOff = bufferStartOffsetInBytes;
+    if (tr->buf) {
+        for (const auto& tl : tiles) {
+            if (linOff + EPI_VK12_TILE_BYTES > br->desc.Width) break;
+            VkBufferCopy bc = {};
+            bc.size = EPI_VK12_TILE_BYTES;
+            if (bufToTile) {
+                bc.srcOffset = linOff;
+                bc.dstOffset = tl.resourceOffset;
+                d->vk.CmdCopyBuffer(cl->cmd, br->buf, tr->buf, 1, &bc);
+            } else {
+                bc.srcOffset = tl.resourceOffset;
+                bc.dstOffset = linOff;
+                d->vk.CmdCopyBuffer(cl->cmd, tr->buf, br->buf, 1, &bc);
+            }
+            linOff += EPI_VK12_TILE_BYTES;
+        }
+    } else if (tr->img) {
+        EnsureImageGeneral(d, cl->cmd, tr);
+        const VkImageAspectFlags asp = static_cast<VkImageAspectFlags>(
+            (tr->fmtInfo.aspect & EPI_VK12_ASPECT_DEPTH) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT);
+        for (const auto& tl : tiles) {
+            if (!tl.isImageTile) {
+                linOff += EPI_VK12_TILE_BYTES;
+                continue;
+            }
+            if (linOff + EPI_VK12_TILE_BYTES > br->desc.Width) break;
+            const uint32_t mw = EpiVk12MipDim(lay.width, tl.mipLevel);
+            const uint32_t mh = EpiVk12MipDim(lay.height, tl.mipLevel);
+            const uint32_t ox = tl.tileX * lay.tileShape.widthInTexels;
+            const uint32_t oy = tl.tileY * lay.tileShape.heightInTexels;
+            const uint32_t ex = (ox + lay.tileShape.widthInTexels <= mw) ? lay.tileShape.widthInTexels : (mw - ox);
+            const uint32_t ey = (oy + lay.tileShape.heightInTexels <= mh) ? lay.tileShape.heightInTexels : (mh - oy);
+            VkBufferImageCopy bic = {};
+            bic.bufferOffset = linOff;
+            bic.bufferRowLength = lay.tileShape.widthInTexels;
+            bic.bufferImageHeight = lay.tileShape.heightInTexels;
+            bic.imageSubresource = { asp, tl.mipLevel, tl.arrayLayer, 1u };
+            bic.imageOffset = { (int32_t)ox, (int32_t)oy, 0 };
+            bic.imageExtent = { ex ? ex : 1u, ey ? ey : 1u, 1u };
+            if (bufToTile) {
+                d->vk.CmdCopyBufferToImage(cl->cmd, br->buf, tr->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bic);
+            } else {
+                d->vk.CmdCopyImageToBuffer(cl->cmd, tr->img, VK_IMAGE_LAYOUT_GENERAL, br->buf, 1, &bic);
+            }
+            linOff += EPI_VK12_TILE_BYTES;
+        }
+    }
+    InterlockedIncrement(&d->cntCopies);
+}
+
 // ---- Pipeline / IA / RS / OM / Descriptor / Root Argument State ----
 
 static void APIENTRY Vk12OMSetRenderTargets(
@@ -1085,11 +1192,15 @@ static VkDescriptorSet BuildAndPopulateDescriptorSet(
             const uint64_t va = state.rootDescGpuVas[pi];
             VkBuffer buf = VK_NULL_HANDLE;
             VkDeviceSize off = 0, rem = 0;
+            const VkDescriptorType dt = (pp.type == EpiVk12RsParamType::Cbv)
+                                            ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                                            : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             if (ResolveGpuVaToBuffer(d, va, &buf, &off, &rem) && buf && rem > 0) {
-                const VkDescriptorType dt = (pp.type == EpiVk12RsParamType::Cbv)
-                                                ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
-                                                : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
                 addBuf(pp.rootDescBinding, 0u, dt, buf, off, rem);
+            } else if (d->hasNullDescriptor) {
+                addBuf(pp.rootDescBinding, 0u, dt, VK_NULL_HANDLE, 0u, VK_WHOLE_SIZE);
+            } else if (!d->hasDescriptorPartiallyBound && d->dummyBuf) {
+                addBuf(pp.rootDescBinding, 0u, dt, d->dummyBuf, 0u, 4096u);
             }
         } else if (pp.type == EpiVk12RsParamType::Table) {
             const uint64_t gpuHandle = state.tableGpuHandles[pi];
@@ -1116,22 +1227,31 @@ static VkDescriptorSet BuildAndPopulateDescriptorSet(
                             if (rp.hasSeparateArray) {
                                 addBuf(rp.arrayBaseBinding, k, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, buf, off, rng);
                             }
+                        } else if (d->hasNullDescriptor) {
+                            if (k < rp.scalarSlots) addBuf(rp.scalarBaseBinding + k, 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_NULL_HANDLE, 0u, VK_WHOLE_SIZE);
+                            if (rp.hasSeparateArray) addBuf(rp.arrayBaseBinding, k, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_NULL_HANDLE, 0u, VK_WHOLE_SIZE);
+                        } else if (!d->hasDescriptorPartiallyBound && d->dummyBuf) {
+                            if (k < rp.scalarSlots) addBuf(rp.scalarBaseBinding + k, 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, d->dummyBuf, 0u, 4096u);
+                            if (rp.hasSeparateArray) addBuf(rp.arrayBaseBinding, k, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, d->dummyBuf, 0u, 4096u);
                         }
-                    } else if (rp.type == EpiVk12RsRangeType::Sampler && desc.kind == EpiVk12DescKind::Sampler && desc.sampler) {
-                        if (k < rp.scalarSlots) {
-                            addImg(rp.scalarBaseBinding + k, 0u, VK_DESCRIPTOR_TYPE_SAMPLER, desc.sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED);
-                        }
-                        if (rp.hasSeparateArray) {
-                            addImg(rp.arrayBaseBinding, k, VK_DESCRIPTOR_TYPE_SAMPLER, desc.sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED);
+                    } else if (rp.type == EpiVk12RsRangeType::Sampler && desc.kind == EpiVk12DescKind::Sampler) {
+                        const VkSampler samp = desc.sampler ? desc.sampler : d->dummySampler;
+                        if (samp) {
+                            if (k < rp.scalarSlots) {
+                                addImg(rp.scalarBaseBinding + k, 0u, VK_DESCRIPTOR_TYPE_SAMPLER, samp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED);
+                            }
+                            if (rp.hasSeparateArray) {
+                                addImg(rp.arrayBaseBinding, k, VK_DESCRIPTOR_TYPE_SAMPLER, samp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED);
+                            }
                         }
                     } else if (rp.type == EpiVk12RsRangeType::Srv || rp.type == EpiVk12RsRangeType::Uav) {
                         const bool isUav = (rp.type == EpiVk12RsRangeType::Uav);
+                        const VkDescriptorType dtImg   = isUav ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+                        const VkDescriptorType dtTexel = isUav ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
                         if (desc.res && desc.res->isBuffer) {
                             if ((desc.descFlags & EPI_VK12_DESC_FLAG_TYPED_BUF) && desc.bufView) {
-                                const VkDescriptorType dt = isUav ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
-                                                                  : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
-                                if (k < rp.scalarSlots) addTexel(rp.scalarBaseBinding + k * 3u + 2u, 0u, dt, desc.bufView);
-                                if (rp.hasSeparateArray) addTexel(rp.arrayBaseBinding + 2u, k, dt, desc.bufView);
+                                if (k < rp.scalarSlots) addTexel(rp.scalarBaseBinding + k * 3u + 2u, 0u, dtTexel, desc.bufView);
+                                if (rp.hasSeparateArray) addTexel(rp.arrayBaseBinding + 2u, k, dtTexel, desc.bufView);
                             } else {
                                 VkBuffer buf = VK_NULL_HANDLE;
                                 VkDeviceSize off = 0, rem = 0;
@@ -1150,13 +1270,35 @@ static VkDescriptorSet BuildAndPopulateDescriptorSet(
                                 EndRenderingIfActive(cl);
                                 EnsureImageGeneral(d, cl->cmd, desc.res);
                             }
-                            const VkDescriptorType dt = isUav ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
-                                                              : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
                             if (k < rp.scalarSlots) {
-                                addImg(rp.scalarBaseBinding + k * 3u + 0u, 0u, dt, VK_NULL_HANDLE, desc.imgView, VK_IMAGE_LAYOUT_GENERAL);
+                                addImg(rp.scalarBaseBinding + k * 3u + 0u, 0u, dtImg, VK_NULL_HANDLE, desc.imgView, VK_IMAGE_LAYOUT_GENERAL);
                             }
                             if (rp.hasSeparateArray) {
-                                addImg(rp.arrayBaseBinding + 0u, k, dt, VK_NULL_HANDLE, desc.imgView, VK_IMAGE_LAYOUT_GENERAL);
+                                addImg(rp.arrayBaseBinding + 0u, k, dtImg, VK_NULL_HANDLE, desc.imgView, VK_IMAGE_LAYOUT_GENERAL);
+                            }
+                        } else if (!desc.res && (desc.kind == EpiVk12DescKind::Srv || desc.kind == EpiVk12DescKind::Uav)) {
+                            // Tier 2 explicit NULL SRV / UAV descriptor: bind VK_NULL_HANDLE across all 3 sub-slots
+                            // when VK_EXT_robustness2::nullDescriptor is active (reads -> 0, writes -> dropped).
+                            if (d->hasNullDescriptor) {
+                                if (k < rp.scalarSlots) {
+                                    addImg(rp.scalarBaseBinding + k * 3u + 0u, 0u, dtImg, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL);
+                                    addBuf(rp.scalarBaseBinding + k * 3u + 1u, 0u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_NULL_HANDLE, 0u, VK_WHOLE_SIZE);
+                                    addTexel(rp.scalarBaseBinding + k * 3u + 2u, 0u, dtTexel, VK_NULL_HANDLE);
+                                }
+                                if (rp.hasSeparateArray) {
+                                    addImg(rp.arrayBaseBinding + 0u, k, dtImg, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL);
+                                    addBuf(rp.arrayBaseBinding + 1u, k, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_NULL_HANDLE, 0u, VK_WHOLE_SIZE);
+                                    addTexel(rp.arrayBaseBinding + 2u, k, dtTexel, VK_NULL_HANDLE);
+                                }
+                            } else if (!d->hasDescriptorPartiallyBound && d->dummyBuf) {
+                                if (k < rp.scalarSlots) {
+                                    addBuf(rp.scalarBaseBinding + k * 3u + 1u, 0u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, d->dummyBuf, 0u, 4096u);
+                                    if (d->dummyBufView) addTexel(rp.scalarBaseBinding + k * 3u + 2u, 0u, dtTexel, d->dummyBufView);
+                                }
+                                if (rp.hasSeparateArray) {
+                                    addBuf(rp.arrayBaseBinding + 1u, k, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, d->dummyBuf, 0u, 4096u);
+                                    if (d->dummyBufView) addTexel(rp.arrayBaseBinding + 2u, k, dtTexel, d->dummyBufView);
+                                }
                             }
                         }
                     }
@@ -1165,7 +1307,7 @@ static VkDescriptorSet BuildAndPopulateDescriptorSet(
         }
     }
 
-    VkDescriptorSet ds = AllocDescSetFromAllocator(cl->alloc, rs->setLayout);
+    VkDescriptorSet ds = AllocDescSetFromAllocator(cl->alloc, rs);
     if (!ds) return VK_NULL_HANDLE;
 
     if (!pending.empty()) {
@@ -1990,4 +2132,219 @@ static void APIENTRY Vk12WaitForFence(D3D12DDI_HCOMMANDQUEUE hQueue, D3D12DDIARG
     auto* q = static_cast<EpiVk12CommandQueue*>(hQueue.pDrvPrivate);
     if (!q || !pOp) return;
     pOp->PhysicalAdapterMask = 1u;
+}
+
+// ---- Sparse / Tiled Resource Queue Operations (UpdateTileMappings / CopyTileMappings -> vkQueueBindSparse) ----
+
+static void SubmitSparseBindOps(
+    EpiVk12CommandQueue* q, EpiVk12Resource* r, const std::vector<EpiVk12SparseBindOp>& ops)
+{
+    if (!q || !q->dev || q->dev->deviceLost || !r || ops.empty()) return;
+    EpiVk12Device* d = q->dev;
+    if (!d->vk.QueueBindSparse || !d->sparseQueue) return;
+
+    std::vector<VkSparseMemoryBind> bufBinds;
+    std::vector<VkSparseMemoryBind> imgOpaqueBinds;
+    std::vector<VkSparseImageMemoryBind> imgTileBinds;
+
+    if (r->isBuffer) {
+        bufBinds.reserve(ops.size());
+        for (const auto& op : ops) {
+            VkSparseMemoryBind b = {};
+            b.resourceOffset = op.resourceOffset;
+            b.size = op.sizeBytes;
+            b.memory = reinterpret_cast<VkDeviceMemory>(static_cast<uintptr_t>(op.memHandle));
+            b.memoryOffset = op.memHandle ? op.memOffset : 0u;
+            b.flags = 0u;
+            bufBinds.push_back(b);
+        }
+    } else {
+        const VkImageAspectFlags asp = static_cast<VkImageAspectFlags>(r->tiledLayout.aspectMask);
+        for (const auto& op : ops) {
+            if (op.isImageTile) {
+                VkSparseImageMemoryBind b = {};
+                b.subresource = { asp, op.mipLevel, op.arrayLayer };
+                b.offset = { (int32_t)op.texelX, (int32_t)op.texelY, 0 };
+                b.extent = { op.texelW, op.texelH, 1u };
+                b.memory = reinterpret_cast<VkDeviceMemory>(static_cast<uintptr_t>(op.memHandle));
+                b.memoryOffset = op.memHandle ? op.memOffset : 0u;
+                b.flags = 0u;
+                imgTileBinds.push_back(b);
+            } else {
+                VkSparseMemoryBind b = {};
+                b.resourceOffset = op.resourceOffset;
+                b.size = op.sizeBytes;
+                b.memory = reinterpret_cast<VkDeviceMemory>(static_cast<uintptr_t>(op.memHandle));
+                b.memoryOffset = op.memHandle ? op.memOffset : 0u;
+                b.flags = 0u;
+                imgOpaqueBinds.push_back(b);
+            }
+        }
+    }
+
+    VkSparseBufferMemoryBindInfo bufInfo = {};
+    bufInfo.buffer = r->buf;
+    bufInfo.bindCount = (uint32_t)bufBinds.size();
+    bufInfo.pBinds = bufBinds.empty() ? nullptr : bufBinds.data();
+
+    VkSparseImageOpaqueMemoryBindInfo imgOpaqueInfo = {};
+    imgOpaqueInfo.image = r->img;
+    imgOpaqueInfo.bindCount = (uint32_t)imgOpaqueBinds.size();
+    imgOpaqueInfo.pBinds = imgOpaqueBinds.empty() ? nullptr : imgOpaqueBinds.data();
+
+    VkSparseImageMemoryBindInfo imgTileInfo = {};
+    imgTileInfo.image = r->img;
+    imgTileInfo.bindCount = (uint32_t)imgTileBinds.size();
+    imgTileInfo.pBinds = imgTileBinds.empty() ? nullptr : imgTileBinds.data();
+
+    VkBindSparseInfo bsi = { VK_STRUCTURE_TYPE_BIND_SPARSE_INFO };
+    if (r->buf && !bufBinds.empty()) {
+        bsi.bufferBindCount = 1u;
+        bsi.pBufferBinds = &bufInfo;
+    }
+    if (r->img && !imgOpaqueBinds.empty()) {
+        bsi.imageOpaqueBindCount = 1u;
+        bsi.pImageOpaqueBinds = &imgOpaqueInfo;
+    }
+    if (r->img && !imgTileBinds.empty()) {
+        bsi.imageBindCount = 1u;
+        bsi.pImageBinds = &imgTileInfo;
+    }
+    if (!bsi.bufferBindCount && !bsi.imageOpaqueBindCount && !bsi.imageBindCount) return;
+
+    AcquireSRWLockExclusive(&q->submitLock);
+    WaitQueueTimelineIdle(q);
+
+    VkFence fence = VK_NULL_HANDLE;
+    VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    (void)d->vk.CreateFence(d->dev, &fci, nullptr, &fence);
+
+    const VkResult vr = d->vk.QueueBindSparse(d->sparseQueue, 1u, &bsi, fence);
+    if (vr != VK_SUCCESS) {
+        EpiVk12Log("vkQueueBindSparse(buf=%u imgTile=%u imgOpaque=%u) -> %d",
+                   (UINT)bufBinds.size(), (UINT)imgTileBinds.size(), (UINT)imgOpaqueBinds.size(), (int)vr);
+        if (vr == VK_ERROR_DEVICE_LOST) d->deviceLost = true;
+    } else if (fence) {
+        const VkResult wvr = d->vk.WaitForFences(d->dev, 1u, &fence, VK_TRUE, 5000000000ULL);
+        if (wvr == VK_ERROR_DEVICE_LOST) d->deviceLost = true;
+    } else if (d->vk.QueueWaitIdle) {
+        (void)d->vk.QueueWaitIdle(d->sparseQueue);
+    }
+
+    if (fence) d->vk.DestroyFence(d->dev, fence, nullptr);
+    ReleaseSRWLockExclusive(&q->submitLock);
+}
+
+static void APIENTRY Vk12UpdateTileMappings(
+    D3D12DDI_HCOMMANDQUEUE hQueue,
+    D3D12DDI_HRESOURCE hResource,
+    UINT numTiledResourceRegions,
+    const D3D12DDI_TILED_RESOURCE_COORDINATE* pResourceRegionStartCoords,
+    const D3D12DDI_TILE_REGION_SIZE* pResourceRegionSizes,
+    D3D12DDI_HHEAP hHeap,
+    UINT numRanges,
+    const D3D12DDI_TILE_RANGE_FLAGS* pRangeFlags,
+    const UINT* pHeapStartOffsets,
+    const UINT* pRangeTileCounts,
+    D3D12DDI_TILE_MAPPING_FLAGS)
+{
+    auto* q = static_cast<EpiVk12CommandQueue*>(hQueue.pDrvPrivate);
+    auto* r = static_cast<EpiVk12Resource*>(hResource.pDrvPrivate);
+    auto* heap = static_cast<EpiVk12Heap*>(hHeap.pDrvPrivate);
+    if (!q || !q->dev || !r || !r->isReserved || numTiledResourceRegions == 0u) return;
+
+    std::vector<EpiVk12TileCoord> coords;
+    if (pResourceRegionStartCoords) {
+        coords.resize(numTiledResourceRegions);
+        for (UINT i = 0; i < numTiledResourceRegions; ++i) {
+            coords[i] = {
+                pResourceRegionStartCoords[i].X,
+                pResourceRegionStartCoords[i].Y,
+                pResourceRegionStartCoords[i].Z,
+                pResourceRegionStartCoords[i].Subresource
+            };
+        }
+    }
+    std::vector<EpiVk12TileRegion> regions;
+    if (pResourceRegionSizes) {
+        regions.resize(numTiledResourceRegions);
+        for (UINT i = 0; i < numTiledResourceRegions; ++i) {
+            regions[i] = {
+                pResourceRegionSizes[i].NumTiles,
+                pResourceRegionSizes[i].UseBox != FALSE,
+                pResourceRegionSizes[i].Width,
+                pResourceRegionSizes[i].Height,
+                pResourceRegionSizes[i].Depth
+            };
+        }
+    }
+    std::vector<uint32_t> flagsVec;
+    if (pRangeFlags && numRanges > 0u) {
+        flagsVec.resize(numRanges);
+        for (UINT i = 0; i < numRanges; ++i) flagsVec[i] = (uint32_t)pRangeFlags[i];
+    }
+
+    const uint64_t heapMemH = (heap && heap->mem) ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(heap->mem)) : 0u;
+    const uint64_t heapBytes = heap ? (heap->memSize ? heap->memSize : heap->desc.ByteSize) : 0u;
+
+    std::vector<EpiVk12SparseBindOp> ops;
+    if (!EpiVk12TranslateUpdateTileMappings(
+            r->tiledLayout, r->tileMappings,
+            numTiledResourceRegions,
+            coords.empty() ? nullptr : coords.data(),
+            regions.empty() ? nullptr : regions.data(),
+            heapMemH, heapBytes,
+            numRanges,
+            flagsVec.empty() ? nullptr : flagsVec.data(),
+            pHeapStartOffsets, pRangeTileCounts,
+            ops)) {
+        EpiVk12Log("UpdateTileMappings: invalid range/heap offset (regions=%u ranges=%u heapBytes=0x%llX)",
+                   numTiledResourceRegions, numRanges, (unsigned long long)heapBytes);
+        return;
+    }
+
+    SubmitSparseBindOps(q, r, ops);
+    InterlockedIncrement(&q->dev->cntTileUpdates);
+}
+
+static void APIENTRY Vk12CopyTileMappings(
+    D3D12DDI_HCOMMANDQUEUE hQueue,
+    D3D12DDI_HRESOURCE hDstResource,
+    const D3D12DDI_TILED_RESOURCE_COORDINATE* pDstRegionStartCoord,
+    D3D12DDI_HRESOURCE hSrcResource,
+    const D3D12DDI_TILED_RESOURCE_COORDINATE* pSrcRegionStartCoord,
+    const D3D12DDI_TILE_REGION_SIZE* pRegionSize,
+    D3D12DDI_TILE_MAPPING_FLAGS)
+{
+    auto* q = static_cast<EpiVk12CommandQueue*>(hQueue.pDrvPrivate);
+    auto* dst = static_cast<EpiVk12Resource*>(hDstResource.pDrvPrivate);
+    auto* src = static_cast<EpiVk12Resource*>(hSrcResource.pDrvPrivate);
+    if (!q || !q->dev || !dst || !src || !dst->isReserved || !src->isReserved ||
+        !pDstRegionStartCoord || !pSrcRegionStartCoord || !pRegionSize) {
+        return;
+    }
+
+    const EpiVk12TileCoord dstCoord = {
+        pDstRegionStartCoord->X, pDstRegionStartCoord->Y,
+        pDstRegionStartCoord->Z, pDstRegionStartCoord->Subresource
+    };
+    const EpiVk12TileCoord srcCoord = {
+        pSrcRegionStartCoord->X, pSrcRegionStartCoord->Y,
+        pSrcRegionStartCoord->Z, pSrcRegionStartCoord->Subresource
+    };
+    const EpiVk12TileRegion reg = {
+        pRegionSize->NumTiles, pRegionSize->UseBox != FALSE,
+        pRegionSize->Width, pRegionSize->Height, pRegionSize->Depth
+    };
+
+    std::vector<EpiVk12SparseBindOp> ops;
+    if (!EpiVk12TranslateCopyTileMappings(
+            dst->tiledLayout, dst->tileMappings, dstCoord,
+            src->tiledLayout, src->tileMappings, srcCoord,
+            reg, ops)) {
+        return;
+    }
+
+    SubmitSparseBindOps(q, dst, ops);
+    InterlockedIncrement(&q->dev->cntTileCopies);
 }

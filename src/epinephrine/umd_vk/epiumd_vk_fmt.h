@@ -459,6 +459,83 @@ static inline uint32_t EpiVkMutableFormatList(DXGI_FORMAT fmt, VkFormat out[6])
     }
 }
 
+// Non-swapped mutable view format list safe for Turnip a6xx TILE6_3 sparse residency images.
+// Excludes swapped BGRA/BGRX and 96-bit formats so Turnip never triggers force_linear_tile on SPARSE_RESIDENCY images.
+static inline uint32_t EpiVkSparseMutableFormatList(DXGI_FORMAT fmt, VkFormat out[6])
+{
+    if (fmt == DXGI_FORMAT_B8G8R8A8_TYPELESS || fmt == DXGI_FORMAT_B8G8R8X8_TYPELESS ||
+        fmt == DXGI_FORMAT_R32G32B32_TYPELESS) {
+        return 0u;
+    }
+    return EpiVkMutableFormatList(fmt, out);
+}
+
+// Whether a DXGI format can be used in a 2D tiled resource (D3DWDDM1_3DDI_FORMAT_SUPPORT_TILED).
+// Requires power-of-2 texel/block byte size (64 KiB tile divisibility) and single-plane Turnip TILE6_3 layout.
+static inline bool EpiVkFormatSupportsTiled(DXGI_FORMAT fmt)
+{
+    const EpiVkFormatInfo f = EpiVkGetFormatInfo(fmt);
+    if (f.vkFmt == VK_FORMAT_UNDEFINED || EpiVkIsTypelessFormat(fmt) || EpiVkIsDepthReadFormat(fmt)) return false;
+    if (f.blockBytes != 1u && f.blockBytes != 2u && f.blockBytes != 4u && f.blockBytes != 8u && f.blockBytes != 16u) {
+        return false;
+    }
+    // Exclude 2-plane 64-bit depth/stencil (VK_FORMAT_D32_SFLOAT_S8_UINT has separate depth + stencil planes).
+    if (fmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) return false;
+    return true;
+}
+
+// Whether a DXGI format supports Typed UAV Loads (D3DWDDM2_0DDI_FORMAT_SUPPORT_UAV_READS).
+static inline bool EpiVkFormatSupportsTypedUavLoad(DXGI_FORMAT fmt, VkFormatFeatureFlags imgFeats,
+                                                   VkFormatFeatureFlags bufFeats, bool hasReadWithoutFormat)
+{
+    const EpiVkFormatInfo f = EpiVkGetFormatInfo(fmt);
+    if (f.vkFmt == VK_FORMAT_UNDEFINED || f.isA8 || f.isSrgb || EpiVkIsTypelessFormat(fmt)) return false;
+    if (f.aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) return false;
+    const bool hasStorage = ((imgFeats & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0u) ||
+                            ((bufFeats & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT) != 0u);
+    if (!hasStorage) return false;
+    if (hasReadWithoutFormat) return true;
+    return fmt == DXGI_FORMAT_R32_FLOAT || fmt == DXGI_FORMAT_R32_UINT || fmt == DXGI_FORMAT_R32_SINT;
+}
+
+// Standard 64 KiB 2D tile extent in texels (matching D3D11/D3D12 standard tile shapes & Turnip granularity).
+static inline VkExtent3D EpiVkDefaultTileExtent2D(const EpiVkFormatInfo& f, uint32_t sampleCount = 1u)
+{
+    if (f.blockW > 1u || f.blockH > 1u) {
+        // BC1/BC4 (8B per 4x4 block): 512x256 texels; BC2/3/5/6H/7 (16B per 4x4 block): 256x256 texels.
+        return f.blockBytes <= 8u ? VkExtent3D{ 512u, 256u, 1u } : VkExtent3D{ 256u, 256u, 1u };
+    }
+    uint32_t w = 128u, h = 128u;
+    switch (f.blockBytes) {
+    case 1u:  w = 256u; h = 256u; break;
+    case 2u:  w = 256u; h = 128u; break;
+    case 4u:  w = 128u; h = 128u; break;
+    case 8u:  w = 128u; h =  64u; break;
+    case 16u: w =  64u; h =  64u; break;
+    default:  w = 128u; h = 128u; break;
+    }
+    if (sampleCount >= 8u)      { w /= 4u; h /= 2u; }
+    else if (sampleCount >= 4u) { w /= 2u; h /= 2u; }
+    else if (sampleCount >= 2u) { w /= 2u; }
+    return { w ? w : 1u, h ? h : 1u, 1u };
+}
+
+// Compile-time check that pure host-testable constants in epiumd_vk_util.h match WDK d3d10umddi.h exactly.
+static_assert(EPI_VK_3DPIPELINELEVEL_10_0 == (uint32_t)D3D11DDI_3DPIPELINELEVEL_10_0, "FL 10_0 mismatch");
+static_assert(EPI_VK_3DPIPELINELEVEL_10_1 == (uint32_t)D3D11DDI_3DPIPELINELEVEL_10_1, "FL 10_1 mismatch");
+static_assert(EPI_VK_3DPIPELINELEVEL_11_0 == (uint32_t)D3D11DDI_3DPIPELINELEVEL_11_0, "FL 11_0 mismatch");
+static_assert(EPI_VK_3DPIPELINELEVEL_11_1 == (uint32_t)D3D11_1DDI_3DPIPELINELEVEL_11_1, "FL 11_1 mismatch");
+static_assert(EPI_VK_3DPIPELINELEVEL_9_1  == (uint32_t)D3D11_1DDI_3DPIPELINELEVEL_9_1, "FL 9_1 mismatch");
+static_assert(EPI_VK_3DPIPELINELEVEL_9_2  == (uint32_t)D3D11_1DDI_3DPIPELINELEVEL_9_2, "FL 9_2 mismatch");
+static_assert(EPI_VK_3DPIPELINELEVEL_9_3  == (uint32_t)D3D11_1DDI_3DPIPELINELEVEL_9_3, "FL 9_3 mismatch");
+static_assert(EPI_VK_3DPIPELINELEVEL_12_0 == (uint32_t)D3DWDDM2_0DDI_3DPIPELINELEVEL_12_0, "FL 12_0 mismatch");
+static_assert(EPI_VK_TILED_TIER_1 == (uint32_t)D3DWDDM1_3DDI_TILED_RESOURCES_TIER_1_SUPPORTED, "Tiled T1 mismatch");
+static_assert(EPI_VK_TILED_TIER_2 == (uint32_t)D3DWDDM1_3DDI_TILED_RESOURCES_TIER_2_SUPPORTED, "Tiled T2 mismatch");
+static_assert(EPI_VK_SHADER_CAP_COMPUTE_4X == (uint32_t)D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X, "Shader compute4x mismatch");
+static_assert(EPI_VK_SHADER_CAP_DEBUGGABLE == (uint32_t)D3D11DDICAPS_SHADER_DEBUGGABLE, "Shader debuggable mismatch");
+static_assert(EPI_VK_SHADER_CAP_TYPED_UAV_LOAD_ADDL == (uint32_t)D3D11DDICAPS_SHADER_TYPED_UAV_LOAD_ADDITIONAL_FORMATS, "Shader typed UAV load mismatch");
+static_assert(EPI_VK_CONSERVATIVE_RAST_NONE == (uint32_t)D3DWDDM2_0DDI_CONSERVATIVE_RASTERIZATION_NOT_SUPPORTED, "Conservative rast mismatch");
+
 // Format of a view. An image with a depth format can only be read with that format, whatever the D3D view is called.
 static inline EpiVkFormatInfo EpiVkViewFormat(DXGI_FORMAT view, const EpiVkFormatInfo& image)
 {

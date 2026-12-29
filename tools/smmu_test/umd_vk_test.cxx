@@ -619,6 +619,246 @@ static void TestSubAllocator()
     CHECK(alloc.statDedicatedAllocs == alloc.statDedicatedFrees);
 }
 
+static EpiVkAdapterCaps MakeAdreno642LProbeCaps()
+{
+    EpiVkAdapterCaps vk = {};
+    vk.gpuUsable = true;
+    vk.hasLogicOp = true;
+    vk.hasVertexPipelineStoresAndAtomics = true;
+    vk.hasStorageImageReadWithoutFormat = true;
+    vk.hasStorageImageWriteWithoutFormat = true;
+    vk.hasSparseBinding = true;
+    vk.hasSparseResidencyBuffer = true;
+    vk.hasSparseResidencyImage2DFeature = false; // Turnip a6xx gates raw flag on ubwc_all_formats_compatible
+    vk.hasSparseResidencyImage2DProbed = true;   // Live 256x256 TILE6_3 sparse image probe succeeds on A642L
+    vk.hasSparseResidencyImage2D = true;
+    vk.hasSparseResidencyAliased = true;
+    vk.hasSparseQueue = true;
+    vk.hasShaderResourceResidency = true;
+    vk.hasShaderResourceMinLod = true;
+    vk.hasSparseResidency = true;
+    vk.hasSamplerFilterMinmax = true;
+    return vk;
+}
+
+static void TestFeatureLevel12Caps()
+{
+    const uint32_t fl12Bit = D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3DWDDM2_0DDI_3DPIPELINELEVEL_12_0);
+    const uint32_t fl11_1Bit = D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_11_1);
+
+    // 1. Live-probed Adreno 642L Turnip profile -> genuine FL 12_0 + Tiled Tier 2 + TypedUAVLoadAdditionalFormats.
+    {
+        const EpiVkAdapterCaps vk = MakeAdreno642LProbeCaps();
+        const EpiVkD3d11Caps c = EpiVkComputeD3d11Caps(vk);
+        CHECK(c.supportsFl12_0);
+        CHECK((c.pipelineSupportCaps & fl12Bit) != 0u);
+        CHECK((c.pipelineSupportCaps & fl11_1Bit) != 0u);
+        CHECK(c.pipelineSupportCaps == (EPI_VK_PIPELINE_CAPS_11_1 | fl12Bit));
+        CHECK(c.tiledResourcesSupportFlags == D3DWDDM1_3DDI_TILED_RESOURCES_TIER_2_SUPPORTED);
+        CHECK(c.typedUavLoadAdditionalFormats);
+        CHECK((c.shaderCaps & D3D11DDICAPS_SHADER_TYPED_UAV_LOAD_ADDITIONAL_FORMATS) != 0u);
+        CHECK((c.shaderCaps & D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X) != 0u);
+        CHECK((c.shaderCaps & D3D11DDICAPS_SHADER_DEBUGGABLE) != 0u);
+        CHECK((c.shaderCaps & (D3D11DDICAPS_SHADER_DOUBLES | D3D11DDICAPS_SHADER_ROVS | D3D11DDICAPS_SHADER_SPECIFIED_STENCIL_REF)) == 0u);
+        // OPTIONS2 / MEMORY_ARCHITECTURE / OPTIONS3 consistency
+        CHECK(c.conservativeRasterizationTier == D3DWDDM2_0DDI_CONSERVATIVE_RASTERIZATION_NOT_SUPPORTED);
+        CHECK(!c.rovsSupported);
+        CHECK(!c.psSpecifiedStencilRefSupported);
+        CHECK(!c.mapOnDefaultTextures);
+        CHECK(!c.standardSwizzle64K);
+        CHECK(c.unifiedMemoryArchitecture);
+        CHECK(!c.cacheCoherentUma);
+        CHECK(!c.vpAndRtArrayIndexFromAnyShader);
+        CHECK(c.outputMergerLogicOp);
+    }
+
+    // 2. Native Vulkan sparseResidencyImage2D feature (without live probe) -> also achieves FL 12_0 + Tier 2.
+    {
+        EpiVkAdapterCaps vk = MakeAdreno642LProbeCaps();
+        vk.hasSparseResidencyImage2DFeature = true;
+        vk.hasSparseResidencyImage2DProbed = false;
+        vk.hasSparseResidencyImage2D = false; // HasSparseImage2D() still sees Feature=true
+        const EpiVkD3d11Caps c = EpiVkComputeD3d11Caps(vk);
+        CHECK(c.supportsFl12_0);
+        CHECK(c.tiledResourcesSupportFlags == D3DWDDM1_3DDI_TILED_RESOURCES_TIER_2_SUPPORTED);
+    }
+
+    // 3. Graceful fallback to FL 11_1 when GPU probe unusable or any sparse / PRR prerequisite is missing.
+    {
+        EpiVkAdapterCaps vk = MakeAdreno642LProbeCaps();
+        vk.gpuUsable = false;
+        const EpiVkD3d11Caps c = EpiVkComputeD3d11Caps(vk);
+        CHECK(!c.supportsFl12_0);
+        CHECK(c.pipelineSupportCaps == EPI_VK_PIPELINE_CAPS_11_1);
+        CHECK(c.tiledResourcesSupportFlags == 0u);
+        CHECK(!c.typedUavLoadAdditionalFormats);
+    }
+    {
+        EpiVkAdapterCaps vk = MakeAdreno642LProbeCaps();
+        vk.hasSparseBinding = false;
+        const EpiVkD3d11Caps c = EpiVkComputeD3d11Caps(vk);
+        CHECK(!c.supportsFl12_0 && (c.pipelineSupportCaps & fl12Bit) == 0u);
+        CHECK(c.tiledResourcesSupportFlags == 0u);
+    }
+    {
+        EpiVkAdapterCaps vk = MakeAdreno642LProbeCaps();
+        vk.hasSparseResidencyBuffer = false;
+        const EpiVkD3d11Caps c = EpiVkComputeD3d11Caps(vk);
+        CHECK(!c.supportsFl12_0 && c.tiledResourcesSupportFlags == 0u);
+    }
+    {
+        EpiVkAdapterCaps vk = MakeAdreno642LProbeCaps();
+        vk.hasSparseResidencyImage2DFeature = false;
+        vk.hasSparseResidencyImage2DProbed = false;
+        vk.hasSparseResidencyImage2D = false;
+        const EpiVkD3d11Caps c = EpiVkComputeD3d11Caps(vk);
+        CHECK(!c.supportsFl12_0 && c.tiledResourcesSupportFlags == 0u);
+    }
+    {
+        EpiVkAdapterCaps vk = MakeAdreno642LProbeCaps();
+        vk.hasSparseQueue = false;
+        const EpiVkD3d11Caps c = EpiVkComputeD3d11Caps(vk);
+        CHECK(!c.supportsFl12_0 && c.tiledResourcesSupportFlags == 0u);
+    }
+    {
+        EpiVkAdapterCaps vk = MakeAdreno642LProbeCaps();
+        vk.hasSamplerFilterMinmax = false;
+        const EpiVkD3d11Caps c = EpiVkComputeD3d11Caps(vk);
+        CHECK(!c.supportsFl12_0 && c.tiledResourcesSupportFlags == 0u);
+    }
+
+    // 4. Missing Tier-2-only features (aliasing, residency, or minLod) degrades cleanly to Tier 1 + FL 11_1.
+    for (int which = 0; which < 3; ++which) {
+        EpiVkAdapterCaps vk = MakeAdreno642LProbeCaps();
+        if (which == 0) vk.hasSparseResidencyAliased = false;
+        if (which == 1) vk.hasShaderResourceResidency = false;
+        if (which == 2) vk.hasShaderResourceMinLod = false;
+        const EpiVkD3d11Caps c = EpiVkComputeD3d11Caps(vk);
+        CHECK(!c.supportsFl12_0);
+        CHECK(c.pipelineSupportCaps == EPI_VK_PIPELINE_CAPS_11_1);
+        CHECK(c.tiledResourcesSupportFlags == D3DWDDM1_3DDI_TILED_RESOURCES_TIER_1_SUPPORTED);
+    }
+
+    // 5. Missing TypedUAVLoadAdditionalFormats, LogicOp, or VertexPipelineStores degrades FL to 11_1 while preserving Tiled Tier 2.
+    {
+        EpiVkAdapterCaps vk = MakeAdreno642LProbeCaps();
+        vk.hasStorageImageReadWithoutFormat = false;
+        const EpiVkD3d11Caps c = EpiVkComputeD3d11Caps(vk);
+        CHECK(!c.supportsFl12_0);
+        CHECK(!c.typedUavLoadAdditionalFormats);
+        CHECK((c.shaderCaps & D3D11DDICAPS_SHADER_TYPED_UAV_LOAD_ADDITIONAL_FORMATS) == 0u);
+        CHECK(c.tiledResourcesSupportFlags == D3DWDDM1_3DDI_TILED_RESOURCES_TIER_2_SUPPORTED);
+    }
+    {
+        EpiVkAdapterCaps vk = MakeAdreno642LProbeCaps();
+        vk.hasLogicOp = false;
+        const EpiVkD3d11Caps c = EpiVkComputeD3d11Caps(vk);
+        CHECK(!c.supportsFl12_0 && !c.outputMergerLogicOp);
+        CHECK(c.tiledResourcesSupportFlags == D3DWDDM1_3DDI_TILED_RESOURCES_TIER_2_SUPPORTED);
+    }
+    {
+        EpiVkAdapterCaps vk = MakeAdreno642LProbeCaps();
+        vk.hasVertexPipelineStoresAndAtomics = false;
+        const EpiVkD3d11Caps c = EpiVkComputeD3d11Caps(vk);
+        CHECK(!c.supportsFl12_0);
+    }
+}
+
+static void TestTiledHelpersAndFormats()
+{
+    // 1. Tiled format eligibility: power-of-2 single-plane formats OK; 96-bit, 2-plane D32S8, typeless, depth-read rejected.
+    const DXGI_FORMAT tiledOk[] = {
+        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D24_UNORM_S8_UINT,
+        DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC7_UNORM,
+    };
+    for (DXGI_FORMAT f : tiledOk) CHECK(EpiVkFormatSupportsTiled(f));
+
+    const DXGI_FORMAT tiledNo[] = {
+        DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32_UINT, DXGI_FORMAT_R32G32B32_SINT,
+        DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_TYPELESS,
+        DXGI_FORMAT_R24_UNORM_X8_TYPELESS, DXGI_FORMAT_X24_TYPELESS_G8_UINT,
+        DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+    };
+    for (DXGI_FORMAT f : tiledNo) CHECK(!EpiVkFormatSupportsTiled(f));
+
+    // 2. Sparse mutable format lists exclude swapped BGRA/BGRX and 96-bit formats (Turnip a6xx TILE6_3 safety).
+    VkFormat list[6] = {};
+    CHECK(EpiVkSparseMutableFormatList(DXGI_FORMAT_B8G8R8A8_TYPELESS, list) == 0u);
+    CHECK(EpiVkSparseMutableFormatList(DXGI_FORMAT_B8G8R8X8_TYPELESS, list) == 0u);
+    CHECK(EpiVkSparseMutableFormatList(DXGI_FORMAT_R32G32B32_TYPELESS, list) == 0u);
+    CHECK(EpiVkSparseMutableFormatList(DXGI_FORMAT_R8G8B8A8_TYPELESS, list) == 5u);
+    CHECK(EpiVkSparseMutableFormatList(DXGI_FORMAT_R32_TYPELESS, list) == 3u);
+    CHECK(EpiVkSparseMutableFormatList(DXGI_FORMAT_BC7_TYPELESS, list) == 2u);
+    CHECK(EpiVkSparseMutableFormatList(DXGI_FORMAT_R8G8B8A8_UNORM, list) == 0u);
+
+    // 3. Typed UAV Load format support (mandatory FL 12_0 additional set + baseline R32_*).
+    const DXGI_FORMAT uavLoadAllOrNothing[] = {
+        DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_SINT,
+        DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_R32G32B32A32_SINT,
+        DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_UINT, DXGI_FORMAT_R16G16B16A16_SINT,
+        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_SINT,
+        DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R16_SINT,
+        DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8_SINT,
+    };
+    for (DXGI_FORMAT f : uavLoadAllOrNothing) {
+        CHECK(EpiVkFormatSupportsTypedUavLoad(f, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, 0u, true));
+        CHECK(EpiVkFormatSupportsTypedUavLoad(f, 0u, VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT, true));
+        CHECK(!EpiVkFormatSupportsTypedUavLoad(f, 0u, 0u, true));
+    }
+    // Without shaderStorageImageReadWithoutFormat, only R32_FLOAT/UINT/SINT qualify.
+    CHECK(EpiVkFormatSupportsTypedUavLoad(DXGI_FORMAT_R32_FLOAT, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, 0u, false));
+    CHECK(EpiVkFormatSupportsTypedUavLoad(DXGI_FORMAT_R32_UINT, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, 0u, false));
+    CHECK(EpiVkFormatSupportsTypedUavLoad(DXGI_FORMAT_R32_SINT, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, 0u, false));
+    CHECK(!EpiVkFormatSupportsTypedUavLoad(DXGI_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, 0u, false));
+    // A8, sRGB, depth, and typeless never qualify for typed UAV load.
+    CHECK(!EpiVkFormatSupportsTypedUavLoad(DXGI_FORMAT_A8_UNORM, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, 0u, true));
+    CHECK(!EpiVkFormatSupportsTypedUavLoad(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, 0u, true));
+    CHECK(!EpiVkFormatSupportsTypedUavLoad(DXGI_FORMAT_D32_FLOAT, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, 0u, true));
+    CHECK(!EpiVkFormatSupportsTypedUavLoad(DXGI_FORMAT_R8G8B8A8_TYPELESS, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, 0u, true));
+
+    // 4. Standard 64 KiB 2D tile extents (uncompressed, BC, and MSAA) all equal 65536 bytes/tile.
+    const auto checkTileBytes = [](DXGI_FORMAT fmt, uint32_t samples, uint32_t expW, uint32_t expH) {
+        const EpiVkFormatInfo fi = EpiVkGetFormatInfo(fmt);
+        const VkExtent3D ex = EpiVkDefaultTileExtent2D(fi, samples);
+        CHECK(ex.width == expW && ex.height == expH && ex.depth == 1u);
+        const uint64_t bytes = (uint64_t)(ex.width / fi.blockW) * (uint64_t)(ex.height / fi.blockH) * fi.blockBytes * samples;
+        CHECK(bytes == EPI_VK_TILE_BYTES);
+    };
+    checkTileBytes(DXGI_FORMAT_R8_UNORM, 1u, 256u, 256u);
+    checkTileBytes(DXGI_FORMAT_R16_FLOAT, 1u, 256u, 128u);
+    checkTileBytes(DXGI_FORMAT_R8G8B8A8_UNORM, 1u, 128u, 128u);
+    checkTileBytes(DXGI_FORMAT_R8G8B8A8_UNORM, 2u, 64u, 128u);
+    checkTileBytes(DXGI_FORMAT_R8G8B8A8_UNORM, 4u, 64u, 64u);
+    checkTileBytes(DXGI_FORMAT_R16G16B16A16_FLOAT, 1u, 128u, 64u);
+    checkTileBytes(DXGI_FORMAT_R32G32B32A32_FLOAT, 1u, 64u, 64u);
+    checkTileBytes(DXGI_FORMAT_BC1_UNORM, 1u, 512u, 256u);
+    checkTileBytes(DXGI_FORMAT_BC7_UNORM, 1u, 256u, 256u);
+
+    // 5. Mip tile dimension calculation.
+    EpiVkTileDims3D td = EpiVkCalcMipTileDims(512u, 384u, 1u, 0u, 128u, 128u, 1u);
+    CHECK(td.x == 4u && td.y == 3u && td.z == 1u);
+    td = EpiVkCalcMipTileDims(512u, 384u, 1u, 1u, 128u, 128u, 1u); // 256x192 -> 2x2 tiles
+    CHECK(td.x == 2u && td.y == 2u && td.z == 1u);
+    td = EpiVkCalcMipTileDims(512u, 384u, 1u, 6u, 128u, 128u, 1u); // 8x6 -> 1x1 tile
+    CHECK(td.x == 1u && td.y == 1u && td.z == 1u);
+
+    // 6. Sparse buffer bind coalescing (mapped contiguous, NULL contiguous, non-contiguous/mismatched).
+    const EpiVkSparseBufSpan mappedSpan = { 0u, EPI_VK_TILE_BYTES, 0x100u, 0u };
+    CHECK(EpiVkCanCoalesceBufSpan(mappedSpan, EPI_VK_TILE_BYTES, 0x100u, EPI_VK_TILE_BYTES));
+    CHECK(!EpiVkCanCoalesceBufSpan(mappedSpan, EPI_VK_TILE_BYTES, 0x100u, 0u));                  // reuse-single-tile cannot coalesce
+    CHECK(!EpiVkCanCoalesceBufSpan(mappedSpan, EPI_VK_TILE_BYTES, 0x200u, EPI_VK_TILE_BYTES));  // different VkDeviceMemory
+    CHECK(!EpiVkCanCoalesceBufSpan(mappedSpan, 2u * EPI_VK_TILE_BYTES, 0x100u, EPI_VK_TILE_BYTES)); // gap in resourceOffset
+    CHECK(!EpiVkCanCoalesceBufSpan(mappedSpan, EPI_VK_TILE_BYTES, 0u, 0u));                     // mapped -> NULL
+
+    const EpiVkSparseBufSpan nullSpan = { EPI_VK_TILE_BYTES, EPI_VK_TILE_BYTES, 0u, 0u };
+    CHECK(EpiVkCanCoalesceBufSpan(nullSpan, 2u * EPI_VK_TILE_BYTES, 0u, 0u));                   // contiguous NULL unmaps coalesce
+    CHECK(!EpiVkCanCoalesceBufSpan(nullSpan, 3u * EPI_VK_TILE_BYTES, 0u, 0u));                  // non-contiguous NULL
+    CHECK(!EpiVkCanCoalesceBufSpan(nullSpan, 2u * EPI_VK_TILE_BYTES, 0x100u, 0u));              // NULL -> mapped
+}
+
 int main()
 {
     const auto colorFlags = EpiVkImageBaseFlags(false, 1);
@@ -646,6 +886,8 @@ int main()
     TestMutableFormatList();
     TestFlushPlan();
     TestSubAllocator();
+    TestFeatureLevel12Caps();
+    TestTiledHelpersAndFormats();
     printf("umd_vk_test: %d checks, %d failures\n", g_Checks, g_Fails);
     return g_Fails ? 1 : 0;
 }

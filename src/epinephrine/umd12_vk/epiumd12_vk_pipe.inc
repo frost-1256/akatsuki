@@ -252,11 +252,21 @@ static HRESULT APIENTRY Vk12CreateRootSignature(
         ci.mipLodBias = s.mipLodBias;
         ci.anisotropyEnable = (D3D12DDI_DECODE_IS_ANISOTROPIC_FILTER(filt) && d->feats.samplerAnisotropy) ? VK_TRUE : VK_FALSE;
         ci.maxAnisotropy = (float)(s.maxAnisotropy ? s.maxAnisotropy : 1u);
-        ci.compareEnable = (D3D12DDI_DECODE_FILTER_REDUCTION(filt) == D3D12DDI_FILTER_REDUCTION_TYPE_COMPARISON) ? VK_TRUE : VK_FALSE;
+        const auto reduction = D3D12DDI_DECODE_FILTER_REDUCTION(filt);
+        ci.compareEnable = (reduction == D3D12DDI_FILTER_REDUCTION_TYPE_COMPARISON) ? VK_TRUE : VK_FALSE;
         ci.compareOp = ConvertCompareFunc(s.comparisonFunc);
         ci.minLod = s.minLod;
         ci.maxLod = s.maxLod;
         ci.borderColor = ConvertStaticBorderColor(s.borderColor);
+
+        VkSamplerReductionModeCreateInfo redCi = { VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO };
+        if (d->hasSamplerFilterMinmax &&
+            (reduction == D3D12DDI_FILTER_REDUCTION_TYPE_MINIMUM || reduction == D3D12DDI_FILTER_REDUCTION_TYPE_MAXIMUM)) {
+            redCi.reductionMode = (reduction == D3D12DDI_FILTER_REDUCTION_TYPE_MINIMUM)
+                                      ? VK_SAMPLER_REDUCTION_MODE_MIN
+                                      : VK_SAMPLER_REDUCTION_MODE_MAX;
+            ci.pNext = &redCi;
+        }
 
         const VkResult vr = d->vk.CreateSampler(d->dev, &ci, nullptr, &rs->staticSamplers[i]);
         if (vr != VK_SUCCESS) {

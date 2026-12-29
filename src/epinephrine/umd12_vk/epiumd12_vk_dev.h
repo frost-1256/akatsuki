@@ -148,9 +148,11 @@ struct EpiVk12Funcs {
     EPI_VK12_INSTANCE_FUNCS(X)
     EPI_VK12_DEVICE_FUNCS(X)
 #undef X
-    // Optional Vulkan 1.2 draw-indirect-count entry points
+    // Optional Vulkan 1.2 draw-indirect-count & sparse entry points
     PFN_vkCmdDrawIndirectCount CmdDrawIndirectCount = nullptr;
     PFN_vkCmdDrawIndexedIndirectCount CmdDrawIndexedIndirectCount = nullptr;
+    PFN_vkGetImageSparseMemoryRequirements GetImageSparseMemoryRequirements = nullptr;
+    PFN_vkQueueBindSparse QueueBindSparse = nullptr;
 };
 
 // ---- Adapter ----
@@ -163,6 +165,8 @@ struct EpiVk12Adapter {
     HRESULT infoHr = E_FAIL;
     D3D12DDI_HRTTABLE hCmdList3DTable = {};
     LONG probeOk = 0;
+    EpiVk12VkProbeCaps vkCaps = {};
+    EpiVk12D3d12Caps caps = {};
 };
 
 // ---- GPU-VA -> VkBuffer lookup entry ----
@@ -179,6 +183,7 @@ struct EpiVk12Heap {
     ULONG magic = 0x48323145u; // 'E12H'
     D3D12DDIARG_CREATEHEAP_0001 desc = {};
     VkDeviceMemory mem = VK_NULL_HANDLE;
+    uint64_t memSize = 0;
     VkBuffer linearBuf = VK_NULL_HANDLE;     // backing buffer for UPLOAD/READBACK or buffer heaps
     uint64_t gpuVa = 0;
     uint8_t* cpuMap = nullptr;
@@ -199,7 +204,12 @@ struct EpiVk12Resource {
     uint64_t totalBytes = 0;
     uint32_t alignment = EPI_VK12_RESOURCE_ALIGN;
     bool isBuffer = false;
+    bool isReserved = false;
     bool ownsVkMem = false;
+
+    // Reserved / Tiled resource layout & per-tile shadow mapping (for CopyTileMappings)
+    EpiVk12TiledResourceLayout tiledLayout = {};
+    std::vector<EpiVk12TileBinding> tileMappings;
 
     // Vulkan backing
     VkBuffer buf = VK_NULL_HANDLE;
@@ -488,8 +498,10 @@ struct EpiVk12Device {
     VkPhysicalDeviceFeatures feats = {};
     VkPhysicalDeviceMemoryProperties memProps = {};
     uint32_t queueFamily = 0;
+    uint32_t sparseQueueFamily = 0;
     VkDevice dev = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;
+    VkQueue sparseQueue = VK_NULL_HANDLE;
     bool hasBda = false;
     bool hasTimeline = false;
     bool hasSync2 = false;
@@ -501,11 +513,21 @@ struct EpiVk12Device {
     bool hasOcclusionQueryPrecise = false;
     bool hasPipelineStatisticsQuery = false;
     bool hasDescriptorPartiallyBound = false;
+    bool hasNullDescriptor = false;
+    bool hasSamplerFilterMinmax = false;
+    bool hasSparseBinding = false;
+    bool hasSparseResidencyBuffer = false;
+    bool hasSparseResidencyImage2D = false;
+    bool hasSparseResidencyAliased = false;
+    bool hasTiledResourcesTier2 = false;
+    bool hasResourceBindingTier2 = false;
     bool hasScalarBlockLayout = false;
     bool hasDemoteToHelper = false;
     bool hasStorageImageReadWithoutFormat = false;
     bool deviceLost = false;
     bool ready = false;
+    EpiVk12VkProbeCaps vkCaps = {};
+    EpiVk12D3d12Caps d3dCaps = {};
 
     // Persistent on-disk VkPipelineCache (AppContainer/LPAC-safe)
     EpiVk12CacheStore pipeCache;
@@ -539,11 +561,13 @@ struct EpiVk12Device {
     volatile LONG cntQueries = 0;
     volatile LONG cntPsos = 0;
     volatile LONG cntRootSigs = 0;
+    volatile LONG cntTileUpdates = 0;
+    volatile LONG cntTileCopies = 0;
 };
 
 // ---- Entry points shared between epiumd12_vk_entry.cpp and epiumd12_vk_dev.cpp ----
 
-bool EpiVk12GpuUsable();
+bool EpiVk12ProbeGpu(EpiVk12VkProbeCaps* outCaps);
 HRESULT EpiVk12CreateDeviceImpl(EpiVk12Adapter* a, const D3D12DDIARG_CREATEDEVICE_0003* p);
 void EpiVk12DestroyDeviceImpl(D3D12DDI_HDEVICE hDev);
 HRESULT EpiVk12FillDDITableImpl(EpiVk12Adapter* a, D3D12DDI_TABLE_TYPE tableType, void* pTable, SIZE_T tableSize, UINT ddiVersion, D3D12DDI_HRTTABLE hRTTable);

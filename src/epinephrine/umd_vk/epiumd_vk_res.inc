@@ -41,10 +41,12 @@ static void ReleaseResource(EpiVkDevice* d, EpiVkResource* r)
         }
         b.hAlloc = 0;
     }
-    ReleaseTiledResource(d, r);
-    StoreDiscard(d, b.store);
+    // Discard VkImage / VkBuffer before releasing tiled state so vkDestroyImage/vkDestroyBuffer always
+    // precedes any deferred vkFreeMemory of tile-pool backing chunks in the frame-slot trash queue.
     Discard(d, VK_OBJECT_TYPE_IMAGE, b.img);
     DiscardSubAlloc(d, b.imgAlloc, b.imgBytes);
+    ReleaseTiledResource(d, r);
+    StoreDiscard(d, b.store);
     if (d->slots[d->curSlot].trashBytes > EPI_VK_TRASH_BYTES) SubmitAsync(d, "trash");
 }
 

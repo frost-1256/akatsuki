@@ -286,7 +286,8 @@ static bool ResolveGpuVaToBuffer(EpiVk12Device* d, uint64_t gpuVa,
 }
 
 static bool CreateVkBufferFor(EpiVk12Device* d, uint64_t bytes, bool hostVisible, bool readback,
-                              VkBuffer* outBuf, VkDeviceMemory* outMem, uint64_t* outGpuVa, uint8_t** outMap)
+                              VkBuffer* outBuf, VkDeviceMemory* outMem, uint64_t* outGpuVa, uint8_t** outMap,
+                              uint64_t* outMemSize = nullptr)
 {
     const uint64_t allocSize = bytes ? bytes : 256u;
     VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
@@ -301,6 +302,7 @@ static bool CreateVkBufferFor(EpiVk12Device* d, uint64_t bytes, bool hostVisible
 
     VkBuffer buf = VK_NULL_HANDLE;
     VkDeviceMemory mem = VK_NULL_HANDLE;
+    uint64_t allocatedBytes = 0;
     VkResult vr = d->vk.CreateBuffer(d->dev, &bci, nullptr, &buf);
     if (vr == VK_SUCCESS) {
         VkMemoryRequirements mr = {};
@@ -313,7 +315,8 @@ static bool CreateVkBufferFor(EpiVk12Device* d, uint64_t bytes, bool hostVisible
         flagsInfo.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
         VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
         if (d->hasBda) mai.pNext = &flagsInfo;
-        mai.allocationSize = mr.size;
+        mai.allocationSize = (mr.size >= EPI_VK12_TILE_BYTES) ? EpiVk12AlignUp(mr.size, EPI_VK12_TILE_BYTES) : mr.size;
+        allocatedBytes = mai.allocationSize;
         mai.memoryTypeIndex = FindMemType(d->memProps, mr.memoryTypeBits, props);
         vr = d->vk.AllocateMemory(d->dev, &mai, nullptr, &mem);
         if (vr == VK_SUCCESS) vr = d->vk.BindBufferMemory(d->dev, buf, mem, 0);
@@ -344,7 +347,282 @@ static bool CreateVkBufferFor(EpiVk12Device* d, uint64_t bytes, bool hostVisible
     *outMem = mem;
     if (outGpuVa) *outGpuVa = va;
     if (outMap) *outMap = mapped;
+    if (outMemSize) *outMemSize = allocatedBytes;
     return true;
+}
+
+static bool CreateSparseVkBufferFor(EpiVk12Device* d, EpiVk12Resource* r)
+{
+    if (!d->hasSparseBinding || !d->hasSparseResidencyBuffer) return false;
+    const uint64_t alignedSize = EpiVk12AlignUp(r->desc.Width ? r->desc.Width : 1ULL, EPI_VK12_TILE_BYTES);
+    VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    bci.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
+                VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
+                (d->hasSparseResidencyAliased ? VK_BUFFER_CREATE_SPARSE_ALIASED_BIT : 0u);
+    bci.size = alignedSize;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+    if (d->hasBda) bci.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VkResult vr = d->vk.CreateBuffer(d->dev, &bci, nullptr, &r->buf);
+    if (vr != VK_SUCCESS) {
+        EpiVk12Log("CreateSparseVkBufferFor %llu bytes -> %d", (unsigned long long)alignedSize, (int)vr);
+        return false;
+    }
+
+    uint64_t va = 0;
+    if (d->hasBda && d->vk.GetBufferDeviceAddress) {
+        VkBufferDeviceAddressInfo bdai = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
+        bdai.buffer = r->buf;
+        va = d->vk.GetBufferDeviceAddress(d->dev, &bdai);
+    }
+    if (!va) va = AllocSyntheticVa(d, alignedSize);
+
+    RegisterBufferVa(d, va, alignedSize, r->buf);
+    r->gpuVa = va;
+    r->ownsVkMem = false;
+    r->isReserved = true;
+    r->totalBytes = alignedSize;
+    r->tiledLayout = EpiVk12BuildTiledBufferLayout(alignedSize);
+    r->tileMappings.assign(r->tiledLayout.totalTiles, EpiVk12TileBinding{});
+    EpiVk12LogVerbose("CreateSparseVkBuffer S_OK bytes=0x%llX tiles=%u va=0x%llX",
+                      (unsigned long long)alignedSize, r->tiledLayout.totalTiles, (unsigned long long)va);
+    return true;
+}
+
+static uint32_t FillTypelessSparseFormatList(DXGI_FORMAT fmt, VkFormat outFmts[6])
+{
+    switch (fmt) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        outFmts[0] = VK_FORMAT_R8G8B8A8_UNORM;
+        outFmts[1] = VK_FORMAT_R8G8B8A8_SRGB;
+        outFmts[2] = VK_FORMAT_R8G8B8A8_UINT;
+        outFmts[3] = VK_FORMAT_R8G8B8A8_SNORM;
+        outFmts[4] = VK_FORMAT_R8G8B8A8_SINT;
+        return 5u;
+    case DXGI_FORMAT_R32_TYPELESS:
+        outFmts[0] = VK_FORMAT_R32_SFLOAT;
+        outFmts[1] = VK_FORMAT_R32_UINT;
+        outFmts[2] = VK_FORMAT_R32_SINT;
+        return 3u;
+    case DXGI_FORMAT_R32G32_TYPELESS:
+        outFmts[0] = VK_FORMAT_R32G32_SFLOAT;
+        outFmts[1] = VK_FORMAT_R32G32_UINT;
+        outFmts[2] = VK_FORMAT_R32G32_SINT;
+        return 3u;
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+        outFmts[0] = VK_FORMAT_R32G32B32A32_SFLOAT;
+        outFmts[1] = VK_FORMAT_R32G32B32A32_UINT;
+        outFmts[2] = VK_FORMAT_R32G32B32A32_SINT;
+        return 3u;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        outFmts[0] = VK_FORMAT_R16G16B16A16_SFLOAT;
+        outFmts[1] = VK_FORMAT_R16G16B16A16_UNORM;
+        outFmts[2] = VK_FORMAT_R16G16B16A16_UINT;
+        outFmts[3] = VK_FORMAT_R16G16B16A16_SNORM;
+        outFmts[4] = VK_FORMAT_R16G16B16A16_SINT;
+        return 5u;
+    case DXGI_FORMAT_R16G16_TYPELESS:
+        outFmts[0] = VK_FORMAT_R16G16_SFLOAT;
+        outFmts[1] = VK_FORMAT_R16G16_UNORM;
+        outFmts[2] = VK_FORMAT_R16G16_UINT;
+        outFmts[3] = VK_FORMAT_R16G16_SNORM;
+        outFmts[4] = VK_FORMAT_R16G16_SINT;
+        return 5u;
+    case DXGI_FORMAT_R16_TYPELESS:
+        outFmts[0] = VK_FORMAT_R16_SFLOAT;
+        outFmts[1] = VK_FORMAT_R16_UNORM;
+        outFmts[2] = VK_FORMAT_R16_UINT;
+        outFmts[3] = VK_FORMAT_R16_SNORM;
+        outFmts[4] = VK_FORMAT_R16_SINT;
+        return 5u;
+    case DXGI_FORMAT_R8_TYPELESS:
+        outFmts[0] = VK_FORMAT_R8_UNORM;
+        outFmts[1] = VK_FORMAT_R8_UINT;
+        outFmts[2] = VK_FORMAT_R8_SNORM;
+        outFmts[3] = VK_FORMAT_R8_SINT;
+        return 4u;
+    case DXGI_FORMAT_R8G8_TYPELESS:
+        outFmts[0] = VK_FORMAT_R8G8_UNORM;
+        outFmts[1] = VK_FORMAT_R8G8_UINT;
+        outFmts[2] = VK_FORMAT_R8G8_SNORM;
+        outFmts[3] = VK_FORMAT_R8G8_SINT;
+        return 4u;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        outFmts[0] = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        outFmts[1] = VK_FORMAT_A2B10G10R10_UINT_PACK32;
+        return 2u;
+    case DXGI_FORMAT_BC1_TYPELESS:
+        outFmts[0] = VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+        outFmts[1] = VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
+        return 2u;
+    case DXGI_FORMAT_BC2_TYPELESS:
+        outFmts[0] = VK_FORMAT_BC2_UNORM_BLOCK;
+        outFmts[1] = VK_FORMAT_BC2_SRGB_BLOCK;
+        return 2u;
+    case DXGI_FORMAT_BC3_TYPELESS:
+        outFmts[0] = VK_FORMAT_BC3_UNORM_BLOCK;
+        outFmts[1] = VK_FORMAT_BC3_SRGB_BLOCK;
+        return 2u;
+    case DXGI_FORMAT_BC7_TYPELESS:
+        outFmts[0] = VK_FORMAT_BC7_UNORM_BLOCK;
+        outFmts[1] = VK_FORMAT_BC7_SRGB_BLOCK;
+        return 2u;
+    default:
+        return 0u;
+    }
+}
+
+static bool CreateSparseVkImageFor(EpiVk12Device* d, EpiVk12Resource* r)
+{
+    if (!d->hasSparseBinding || !d->hasSparseResidencyImage2D || r->fmtInfo.vkFmt == 0u) {
+        return false;
+    }
+    // Tier 2 tiled textures are 2D / 2D-Array / Cube (not 3D; 3D requires Tier 3).
+    if (r->desc.ResourceType == D3D12DDI_RT_TEXTURE3D) {
+        EpiVk12Log("CreateSparseVkImageFor: 3D tiled texture requires TiledResourcesTier 3");
+        return false;
+    }
+
+    VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+    ici.flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                (d->hasSparseResidencyAliased ? VK_IMAGE_CREATE_SPARSE_ALIASED_BIT : 0u);
+
+    // IMPORTANT for Turnip a6xx: NEVER set VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT without an explicit
+    // non-swapped VkImageFormatListCreateInfo, otherwise Turnip falls back to linear tiling which
+    // conflicts with SPARSE_RESIDENCY_BIT. Non-typeless sparse images do not need MUTABLE_FORMAT_BIT.
+    VkFormat fmtListArr[6] = {};
+    VkImageFormatListCreateInfo fmtListCi = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO };
+    if (r->fmtInfo.isTypeless) {
+        const uint32_t cnt = FillTypelessSparseFormatList(r->desc.Format, fmtListArr);
+        if (cnt > 0u) {
+            fmtListCi.viewFormatCount = cnt;
+            fmtListCi.pViewFormats = fmtListArr;
+            ici.pNext = &fmtListCi;
+            ici.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        }
+    }
+
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = (VkFormat)r->fmtInfo.vkFmt;
+    ici.extent.width = (uint32_t)(r->desc.Width ? r->desc.Width : 1u);
+    ici.extent.height = r->desc.Height ? r->desc.Height : 1u;
+    ici.extent.depth = 1u;
+    ici.mipLevels = r->desc.MipLevels ? r->desc.MipLevels : 1u;
+    ici.arrayLayers = (uint32_t)(r->desc.DepthOrArraySize ? r->desc.DepthOrArraySize : 1u);
+    ici.samples = (VkSampleCountFlagBits)(r->desc.SampleDesc.Count ? r->desc.SampleDesc.Count : 1u);
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (r->fmtInfo.isDepth || r->fmtInfo.isStencil || (r->desc.Flags & D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL)) {
+        ici.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    } else if (r->fmtInfo.blockW == 1u) {
+        if (r->desc.Flags & D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET) {
+            ici.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        }
+        if (r->desc.Flags & D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS) {
+            ici.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        }
+    }
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    const VkResult vr = d->vk.CreateImage(d->dev, &ici, nullptr, &r->img);
+    if (vr != VK_SUCCESS) {
+        EpiVk12Log("CreateSparseVkImageFor %ux%u mips=%u layers=%u fmt=%u(vk=%u) -> %d",
+                   ici.extent.width, ici.extent.height, ici.mipLevels, ici.arrayLayers,
+                   (UINT)r->desc.Format, r->fmtInfo.vkFmt, (int)vr);
+        return false;
+    }
+
+    EpiVk12TileShape gran = {};
+    bool haveGran = false;
+    uint32_t vkMipTailFirstLod = 0xFFFFFFFFu;
+    uint64_t vkMipTailOffset = 0u, vkMipTailSize = 0u, vkMipTailStride = 0u;
+    bool vkMipTailSingle = false;
+
+    if (d->vk.GetImageSparseMemoryRequirements) {
+        uint32_t reqCount = 0;
+        d->vk.GetImageSparseMemoryRequirements(d->dev, r->img, &reqCount, nullptr);
+        if (reqCount > 0u) {
+            std::vector<VkSparseImageMemoryRequirements> reqs(reqCount);
+            d->vk.GetImageSparseMemoryRequirements(d->dev, r->img, &reqCount, reqs.data());
+            const auto& req = reqs[0];
+            if (req.formatProperties.imageGranularity.width > 0u &&
+                req.formatProperties.imageGranularity.height > 0u) {
+                gran = {
+                    req.formatProperties.imageGranularity.width,
+                    req.formatProperties.imageGranularity.height,
+                    req.formatProperties.imageGranularity.depth ? req.formatProperties.imageGranularity.depth : 1u
+                };
+                haveGran = true;
+            }
+            vkMipTailFirstLod = req.imageMipTailFirstLod;
+            vkMipTailOffset = req.imageMipTailOffset;
+            vkMipTailSize = req.imageMipTailSize;
+            vkMipTailStride = req.imageMipTailStride;
+            vkMipTailSingle = (req.formatProperties.flags & VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT) != 0;
+        }
+    }
+
+    r->tiledLayout = EpiVk12BuildTiledTexture2DLayout(
+        ici.extent.width, ici.extent.height, ici.mipLevels, ici.arrayLayers,
+        (uint32_t)r->desc.Format, (uint32_t)ici.samples,
+        haveGran ? &gran : nullptr,
+        vkMipTailFirstLod, vkMipTailOffset, vkMipTailSize, vkMipTailStride, vkMipTailSingle);
+    r->tileMappings.assign(r->tiledLayout.totalTiles, EpiVk12TileBinding{});
+    r->ownsVkMem = false;
+    r->isReserved = true;
+    r->totalBytes = r->tiledLayout.totalBytes;
+    r->gpuVa = AllocSyntheticVa(d, r->totalBytes);
+
+    EpiVk12LogVerbose("CreateSparseVkImage S_OK %ux%u mips=%u layers=%u fmt=%u tile=%ux%u stdMips=%u packedMips=%u packedTiles=%u totalTiles=%u",
+                      ici.extent.width, ici.extent.height, ici.mipLevels, ici.arrayLayers, (UINT)r->desc.Format,
+                      r->tiledLayout.tileShape.widthInTexels, r->tiledLayout.tileShape.heightInTexels,
+                      r->tiledLayout.numStandardMips, r->tiledLayout.numPackedMips,
+                      r->tiledLayout.numTilesForPackedMips, r->tiledLayout.totalTiles);
+    return true;
+}
+
+static void InitFallbackDummyResources(EpiVk12Device* d)
+{
+    if (!d || d->dummyBuf) return;
+    if (!CreateVkBufferFor(d, 4096u, true, false, &d->dummyBuf, &d->dummyBufMem, nullptr, nullptr)) return;
+    if (d->vk.CreateBufferView) {
+        VkBufferViewCreateInfo bvci = { VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO };
+        bvci.buffer = d->dummyBuf;
+        bvci.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+        bvci.offset = 0;
+        bvci.range = 4096u;
+        (void)d->vk.CreateBufferView(d->dev, &bvci, nullptr, &d->dummyBufView);
+    }
+    if (d->vk.CreateSampler) {
+        VkSamplerCreateInfo sci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+        sci.magFilter = VK_FILTER_NEAREST;
+        sci.minFilter = VK_FILTER_NEAREST;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        (void)d->vk.CreateSampler(d->dev, &sci, nullptr, &d->dummySampler);
+    }
+}
+
+static void DestroyFallbackDummyResources(EpiVk12Device* d)
+{
+    if (!d || !d->dev) return;
+    if (d->dummySampler) { d->vk.DestroySampler(d->dev, d->dummySampler, nullptr); d->dummySampler = VK_NULL_HANDLE; }
+    if (d->dummyBufView) { d->vk.DestroyBufferView(d->dev, d->dummyBufView, nullptr); d->dummyBufView = VK_NULL_HANDLE; }
+    if (d->dummyBuf) {
+        UnregisterBufferVa(d, d->dummyBuf);
+        d->vk.DestroyBuffer(d->dev, d->dummyBuf, nullptr);
+        d->dummyBuf = VK_NULL_HANDLE;
+    }
+    if (d->dummyBufMem) { d->vk.FreeMemory(d->dev, d->dummyBufMem, nullptr); d->dummyBufMem = VK_NULL_HANDLE; }
 }
 
 static bool CreateVkImageFor(EpiVk12Device* d, EpiVk12Resource* r, bool forceColorAttachment = false)
@@ -442,12 +720,13 @@ static HRESULT APIENTRY Vk12CreateHeapAndResource(
             (pCreateHeap->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_COMBINE) ||
             (pCreateHeap->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_BACK);
 
-        // Standalone heap (no committed resource): back with a Vulkan buffer/memory block so placed buffers/maps work.
+        // Standalone heap (no committed resource): back with a Vulkan buffer/memory block so placed buffers/maps & tile pools work.
         if (!pCreateResource) {
             const bool readback = pCreateHeap->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_BACK;
             if (!CreateVkBufferFor(d, pCreateHeap->ByteSize, heap->isHostVisible, readback,
                                    &heap->linearBuf, &heap->mem, &heap->gpuVa,
-                                   heap->isHostVisible ? &heap->cpuMap : nullptr)) {
+                                   heap->isHostVisible ? &heap->cpuMap : nullptr,
+                                   &heap->memSize)) {
                 heap->~EpiVk12Heap();
                 return E_OUTOFMEMORY;
             }
@@ -464,11 +743,21 @@ static HRESULT APIENTRY Vk12CreateHeapAndResource(
         r->isBuffer = (pCreateResource->ResourceType == D3D12DDI_RT_BUFFER);
         r->fmtInfo = EpiVk12GetFormatInfo((uint32_t)pCreateResource->Format);
         const bool is3D = (pCreateResource->ResourceType == D3D12DDI_RT_TEXTURE3D);
+        const bool isReserved = (!pCreateHeap && !hHeap.pDrvPrivate);
         r->alignment = (uint32_t)EPI_VK12_RESOURCE_ALIGN;
         r->totalBytes = EpiVk12CalcResourceTotalBytes(
             r->isBuffer, pCreateResource->Width, pCreateResource->Height,
             pCreateResource->DepthOrArraySize, pCreateResource->MipLevels,
             (uint32_t)pCreateResource->Format, is3D, r->alignment);
+
+        if (isReserved) {
+            const bool ok = r->isBuffer ? CreateSparseVkBufferFor(d, r) : CreateSparseVkImageFor(d, r);
+            if (!ok) {
+                r->~EpiVk12Resource();
+                return d->hasTiledResourcesTier2 ? E_OUTOFMEMORY : E_NOTIMPL;
+            }
+            return S_OK;
+        }
 
         const bool hostVis = heap ? heap->isHostVisible : false;
         const bool readback = heap && (heap->desc.CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_BACK);
@@ -477,9 +766,10 @@ static HRESULT APIENTRY Vk12CreateHeapAndResource(
         const bool isSimul = (pCreateResource->Flags & D3D12DDI_RESOURCE_FLAG_0003_SIMULTANEOUS_ACCESS) != 0;
 
         if (r->isBuffer) {
+            uint64_t bufMemSize = 0;
             if (!CreateVkBufferFor(d, pCreateResource->Width, hostVis, readback,
                                    &r->buf, &r->mem, &r->gpuVa,
-                                   hostVis ? &r->cpuMap : nullptr)) {
+                                   hostVis ? &r->cpuMap : nullptr, &bufMemSize)) {
                 r->~EpiVk12Resource();
                 return E_OUTOFMEMORY;
             }
@@ -487,6 +777,7 @@ static HRESULT APIENTRY Vk12CreateHeapAndResource(
             if (pCreateHeap && heap) {
                 heap->linearBuf = r->buf;
                 heap->mem = r->mem;
+                heap->memSize = bufMemSize;
                 heap->gpuVa = r->gpuVa;
                 heap->cpuMap = r->cpuMap;
             }
@@ -735,9 +1026,20 @@ static void APIENTRY Vk12CheckResourceAllocationInfo(
     const bool is3D = (pDesc->ResourceType == D3D12DDI_RT_TEXTURE3D);
     const uint32_t align = alignmentRestriction ? alignmentRestriction : (uint32_t)EPI_VK12_RESOURCE_ALIGN;
     pInfo->ResourceDataAlignment = align;
-    pInfo->ResourceDataSize = EpiVk12CalcResourceTotalBytes(
-        isBuffer, pDesc->Width, pDesc->Height, pDesc->DepthOrArraySize, pDesc->MipLevels,
-        (uint32_t)pDesc->Format, is3D, align);
+    if (!isBuffer && !is3D && pDesc->Layout == D3D12DDI_TL_64KB_TILE_UNDEFINED_SWIZZLE) {
+        const auto tl = EpiVk12BuildTiledTexture2DLayout(
+            (uint32_t)(pDesc->Width ? pDesc->Width : 1u),
+            pDesc->Height ? pDesc->Height : 1u,
+            pDesc->MipLevels ? pDesc->MipLevels : 1u,
+            pDesc->DepthOrArraySize ? pDesc->DepthOrArraySize : 1u,
+            (uint32_t)pDesc->Format,
+            pDesc->SampleDesc.Count ? pDesc->SampleDesc.Count : 1u);
+        pInfo->ResourceDataSize = tl.totalBytes ? tl.totalBytes : EPI_VK12_TILE_BYTES;
+    } else {
+        pInfo->ResourceDataSize = EpiVk12CalcResourceTotalBytes(
+            isBuffer, pDesc->Width, pDesc->Height, pDesc->DepthOrArraySize, pDesc->MipLevels,
+            (uint32_t)pDesc->Format, is3D, align);
+    }
     pInfo->Layout = isBuffer ? D3D12DDI_TL_ROW_MAJOR : pDesc->Layout;
 }
 
@@ -849,7 +1151,7 @@ static HRESULT APIENTRY Vk12CreateDescriptorHeap(
     dh->numDescriptors = pDesc->NumDescriptors ? pDesc->NumDescriptors : 1u;
 
     const SIZE_T bytes = (SIZE_T)dh->numDescriptors * sizeof(EpiVk12Descriptor);
-    dh->slots = static_cast<EpiVk12Descriptor*>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, bytes));
+    dh->slots = static_cast<EpiVk12Descriptor*>(VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     if (!dh->slots) {
         dh->~EpiVk12DescriptorHeap();
         return E_OUTOFMEMORY;
@@ -894,7 +1196,7 @@ static void APIENTRY Vk12DestroyDescriptorHeap(D3D12DDI_HDEVICE hDev, D3D12DDI_H
             for (uint32_t i = 0; i < dh->numDescriptors; ++i) DestroyDescriptorSlot(d, dh->slots[i]);
         }
     }
-    if (dh->slots) { HeapFree(GetProcessHeap(), 0, dh->slots); dh->slots = nullptr; }
+    if (dh->slots) { VirtualFree(dh->slots, 0, MEM_RELEASE); dh->slots = nullptr; }
     dh->~EpiVk12DescriptorHeap();
 }
 
@@ -1126,10 +1428,23 @@ static void APIENTRY Vk12CreateUnorderedAccessView(
             }
         }
     } else if (r && r->img) {
-        slot->sizeOrMip = pDesc->Tex2D.MipSlice;
-        slot->firstLayer = pDesc->Tex2D.FirstArraySlice;
-        slot->layerCount = pDesc->Tex2D.ArraySize ? pDesc->Tex2D.ArraySize : 1u;
-        const VkImageViewType vt = (slot->layerCount > 1u) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+        VkImageViewType vt = VK_IMAGE_VIEW_TYPE_2D;
+        if (pDesc->ResourceDimension == D3D12DDI_RD_TEXTURE1D) {
+            slot->sizeOrMip = pDesc->Tex1D.MipSlice;
+            slot->firstLayer = pDesc->Tex1D.FirstArraySlice;
+            slot->layerCount = pDesc->Tex1D.ArraySize ? pDesc->Tex1D.ArraySize : 1u;
+            vt = (slot->layerCount > 1u) ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
+        } else if (pDesc->ResourceDimension == D3D12DDI_RD_TEXTURE3D) {
+            slot->sizeOrMip = pDesc->Tex3D.MipSlice;
+            slot->firstLayer = pDesc->Tex3D.FirstW;
+            slot->layerCount = pDesc->Tex3D.WSize ? pDesc->Tex3D.WSize : 1u;
+            vt = VK_IMAGE_VIEW_TYPE_3D;
+        } else {
+            slot->sizeOrMip = pDesc->Tex2D.MipSlice;
+            slot->firstLayer = pDesc->Tex2D.FirstArraySlice;
+            slot->layerCount = pDesc->Tex2D.ArraySize ? pDesc->Tex2D.ArraySize : 1u;
+            vt = (slot->layerCount > 1u) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+        }
         slot->imgView = CreateImageViewHelper(d, r, slot->format, vt, slot->sizeOrMip, 1u, slot->firstLayer, slot->layerCount);
         if (slot->imgView) slot->descFlags |= EPI_VK12_DESC_FLAG_OWNS_VK;
     }
@@ -1209,11 +1524,21 @@ static void APIENTRY Vk12CreateSampler(
     ci.mipLodBias = s.MipLODBias;
     ci.anisotropyEnable = (D3D12DDI_DECODE_IS_ANISOTROPIC_FILTER(s.Filter) && d->feats.samplerAnisotropy) ? VK_TRUE : VK_FALSE;
     ci.maxAnisotropy = (float)(s.MaxAnisotropy ? s.MaxAnisotropy : 1u);
-    ci.compareEnable = (D3D12DDI_DECODE_FILTER_REDUCTION(s.Filter) == D3D12DDI_FILTER_REDUCTION_TYPE_COMPARISON) ? VK_TRUE : VK_FALSE;
+    const auto reduction = D3D12DDI_DECODE_FILTER_REDUCTION(s.Filter);
+    ci.compareEnable = (reduction == D3D12DDI_FILTER_REDUCTION_TYPE_COMPARISON) ? VK_TRUE : VK_FALSE;
     ci.compareOp = ConvertCompareFunc((uint32_t)s.ComparisonFunc);
     ci.minLod = s.MinLOD;
     ci.maxLod = s.MaxLOD;
     ci.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+
+    VkSamplerReductionModeCreateInfo redCi = { VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO };
+    if (d->hasSamplerFilterMinmax &&
+        (reduction == D3D12DDI_FILTER_REDUCTION_TYPE_MINIMUM || reduction == D3D12DDI_FILTER_REDUCTION_TYPE_MAXIMUM)) {
+        redCi.reductionMode = (reduction == D3D12DDI_FILTER_REDUCTION_TYPE_MINIMUM)
+                                  ? VK_SAMPLER_REDUCTION_MODE_MIN
+                                  : VK_SAMPLER_REDUCTION_MODE_MAX;
+        ci.pNext = &redCi;
+    }
 
     slot->kind = EpiVk12DescKind::Sampler;
     if (d->vk.CreateSampler(d->dev, &ci, nullptr, &slot->sampler) == VK_SUCCESS) {
