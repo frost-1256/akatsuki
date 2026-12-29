@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Portions Copyright (c) Microsoft Corporation. See ../LICENSE-ROS-MIT.txt and ../epi_wddm.cxx.
 // Included by ../epi_wddm.cxx in declaration order.
-// W-5a: user-mode PM4 IB1 mailbox and worker dispatch.
+// W-5a: user-mode PM4 IB1 mailbox, worker dispatch, and automatic warm-restart recovery.
+#define EPI_W5_GPU_QUARANTINED()        EpiGpuQuarantined()
+#define EPI_W5_SKIP_RECOVERY(W)         (!EpiW5CanAutoRecover((W)))
+#define EPI_W5_RECOVER_GPU(W, OutWarm)  EpiWarmRestartFromWorker((W), (OutWarm))
 #include "../epi_w5_worker.inc"
 
 static __forceinline BOOLEAN EpiIsResidentKernelVa(_In_opt_ const VOID* P)
@@ -182,6 +185,15 @@ static VOID EpiWddmRunQueue(_Inout_ EPI_WDDM* W)
             EpiWddmNotify(W);
             if (node == 0) { InterlockedExchange(&EPI_T(W, LastDoneFence), (LONG)fence); }
             EPI_COUNT(W, DmaCompleted);
+        }
+        if (W->W5YieldAfterRecover)
+        {
+            W->W5YieldAfterRecover = FALSE;
+            KeAcquireSpinLock(&W->QueueLock, &irql);
+            const BOOLEAN more = !IsListEmpty(&W->Queue);
+            KeReleaseSpinLock(&W->QueueLock, irql);
+            if (more) { KeSetEvent(&W->WorkEvent, 0, FALSE); }
+            return;
         }
     }
 }

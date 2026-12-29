@@ -64,6 +64,8 @@ typedef struct _EPI_DMA_SUB
     // In the submitting context, render only. dxgkrnl destroys a context after its command buffers have completed or
     // after a reset, which waits for the worker.
     EPI_RENDER_STATE* Render;
+    ULONG             ProcessId; // submitting user process PID (diagnostic)
+    ULONG             ContextId; // monotonic KMD context ID (diagnostic, no pointers)
 } EPI_DMA_SUB;
 
 // Paging buffer records (written by EpiWddmBuildPagingBuffer, run by EpiWddmRunPaging). Bytes includes the
@@ -84,6 +86,7 @@ typedef struct _EPI_WDDM_DEVICE
     EPI_WDDM* W;
     HANDLE    hRtDevice;
     DXGK_CREATEDEVICEFLAGS Flags;
+    ULONG     ProcessId;
 } EPI_WDDM_DEVICE;
 
 typedef struct _EPI_WDDM_CONTEXT
@@ -93,6 +96,7 @@ typedef struct _EPI_WDDM_CONTEXT
     UINT             Node;
     HANDLE           hRtContext;
     DXGK_CREATECONTEXTFLAGS Flags;
+    ULONG            ContextId;
     UINT             RootSeg;      // SetRootPageTable (profile 2), under QueueLock
     ULONGLONG        RootOffset;
     UINT             RootEntries;
@@ -214,6 +218,9 @@ struct _EPI_WDDM
     EPI_W4A_WORKER_TRACE W4a;
     EPI_W4B_STATE W4b;
     EPI_W5_WORKER_TRACE W5;
+    EPI_W5_RECOVERY_STATE W5Recovery;
+    BOOLEAN W5YieldAfterRecover;
+    volatile LONG NextContextId;
     KEVENT ScanLock;             // synchronization event used as a PASSIVE_LEVEL mutex: scanout vs CommitVidPn
     // Milestone C (W-7b-2): PASSIVE_LEVEL PoFx G0MD F-state transition worker (safe at DISPATCH_LEVEL).
     PIO_WORKITEM  PofxWorkItem;
@@ -475,6 +482,26 @@ static VOID EpiWddmNotify(_Inout_ EPI_WDDM* W)
     const NTSTATUS st = W->Dxgk->DxgkCbSynchronizeExecution(W->Dxgk->DeviceHandle, EpiWddmNotifySync, W, 0, &ret);
     if (!NT_SUCCESS(st)) { EPI_COUNT(W, NotifyFail); }
 }
+
+static BOOLEAN EpiWorkerCannotRecover(_In_ const EPI_WDDM* W)
+{
+    if (InterlockedCompareExchange(const_cast<volatile LONG*>(&W->Exit), 0, 0) != 0) { return TRUE; }
+    if (W->Bdd != NULL)
+    {
+        const EPI_POFX_STATE* pofx = &W->Bdd->EpiDsiMut()->Pofx;
+        if (pofx->FState[EPI_POFX_COMP_G0MD] != 0u || pofx->TeardownPrepared != 0u) { return TRUE; }
+    }
+    return FALSE;
+}
+
+static BOOLEAN EpiW5CanAutoRecover(_In_ const EPI_WDDM* W)
+{
+    return (InterlockedCompareExchange(const_cast<volatile LONG*>(&W->ResetState), 0, 0) == EpiRunning &&
+            !EpiWorkerCannotRecover(W)) ? TRUE : FALSE;
+}
+
+#define EPI_WORKER_CANNOT_RECOVER(W) EpiWorkerCannotRecover((W))
+static NTSTATUS EpiWarmRestartFromWorker(_Inout_ EPI_WDDM* W, _Out_opt_ NTSTATUS* OutWarmStatus);
 
 #include "wddm/paging.inc"
 #include "wddm/queue.inc"

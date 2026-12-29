@@ -22,7 +22,7 @@ static HRESULT WaitPagingFence(EpiVk12Device* d, HRESULT hr, UINT64 value)
         MemoryBarrier();
         return S_OK;
     }
-    if (!d->hPagingFence || !d->kt || !d->kt->pfnWaitForSynchronizationObjectFromCpuCb) return hr;
+    if (!d->hPagingFence || !d->kt || !d->kt->pfnWaitForSynchronizationObjectFromCpuCb) return isPending ? E_FAIL : hr;
     D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU w = {};
     w.ObjectCount = 1;
     w.ObjectHandleArray = &d->hPagingFence;
@@ -535,7 +535,14 @@ static void APIENTRY Vk12DestroyHeapAndResource(D3D12DDI_HDEVICE hDev, D3D12DDI_
 
     if (r) {
         if (r->hAlloc) {
-            if (!d->deviceLost && d->vk.DeviceWaitIdle) (void)d->vk.DeviceWaitIdle(d->dev);
+            bool gpuIdle = !d->deviceLost;
+            if (gpuIdle && d->vk.DeviceWaitIdle) {
+                const VkResult wvr = d->vk.DeviceWaitIdle(d->dev);
+                if (wvr != VK_SUCCESS) {
+                    if (wvr == VK_ERROR_DEVICE_LOST) d->deviceLost = true;
+                    gpuIdle = false;
+                }
+            }
             AcquireSRWLockExclusive(&d->devLock);
             for (auto it = d->kmdResources.begin(); it != d->kmdResources.end(); ++it) {
                 if (*it == r) { d->kmdResources.erase(it); break; }
@@ -548,18 +555,22 @@ static void APIENTRY Vk12DestroyHeapAndResource(D3D12DDI_HDEVICE hDev, D3D12DDI_
                 D3DDDICB_UNLOCK2 u = { r->hAlloc };
                 (void)d->kt->pfnUnlock2Cb(d->hRtDevice.handle, &u);
             }
-            if (r->kmdGpuVa && d->kt->pfnFreeGpuVirtualAddressCb) {
-                D3DDDICB_FREEGPUVIRTUALADDRESS fva = {};
-                fva.BaseAddress = r->kmdGpuVa;
-                fva.Size = r->kmdAllocBytes ? r->kmdAllocBytes : r->kmdBytes;
-                (void)d->kt->pfnFreeGpuVirtualAddressCb(d->hRtDevice.handle, &fva);
-            }
-            if (!r->kmdOpened && d->um22 && d->um22->pfnDeallocateCb) {
-                D3D12DDICB_DEALLOCATE_0022 de = {};
-                de.hResource = r->hRt.handle;
-                de.NumAllocations = 1;
-                de.HandleList = &r->hAlloc;
-                (void)d->um22->pfnDeallocateCb(d->hRtDevice, &de);
+            // Release outer KMD allocation / residency only after confirming the GPU is idle.
+            // Mapped GPUVAs (MapGpuVirtualAddress) are unmapped automatically by Evict/Deallocate,
+            // so do NOT call FreeGpuVirtualAddress (which is for ReserveGpuVirtualAddress ranges).
+            if (gpuIdle) {
+                if (!r->kmdOpened && d->um22 && d->um22->pfnDeallocateCb) {
+                    D3D12DDICB_DEALLOCATE_0022 de = {};
+                    de.hResource = r->hRt.handle;
+                    de.NumAllocations = 1;
+                    de.HandleList = &r->hAlloc;
+                    (void)d->um22->pfnDeallocateCb(d->hRtDevice, &de);
+                } else if (r->kmdOpened && d->kt && d->kt->pfnEvictCb) {
+                    D3DDDICB_EVICT ev = {};
+                    ev.NumAllocations = 1;
+                    ev.AllocationList = &r->hAlloc;
+                    (void)d->kt->pfnEvictCb(d->hRtDevice.handle, &ev);
+                }
             }
         }
         if (r->cpuMap && r->mem && r->ownsVkMem) d->vk.UnmapMemory(d->dev, r->mem);
@@ -688,6 +699,19 @@ static HRESULT APIENTRY Vk12OpenHeapAndResource(
                 r->kmdAllocBytes = (ULONG)allocBytes;
                 r->kmdBytes = (ULONG)(allocBytes - (hasTrailer ? EPI_SURFACE_TRAILER_BYTES : 0u));
                 r->isShared = true;
+                const uint64_t rowBytes = ((r->desc.Width + r->fmtInfo.blockW - 1u) / r->fmtInfo.blockW) * r->fmtInfo.blockBytes;
+                const uint64_t rows = ((uint64_t)r->desc.Height + r->fmtInfo.blockH - 1u) / r->fmtInfo.blockH;
+                const uint64_t needBytes = (uint64_t)r->kmdPitch * rows;
+                if (r->desc.Width == 0 || r->desc.Height == 0 || r->desc.Width > 16384 || r->desc.Height > 16384 ||
+                    allocBytes == 0 || r->kmdPitch < rowBytes || needBytes == 0 || needBytes > r->kmdBytes) {
+                    EpiVk12Log("OpenHeapAndResource invalid bounds %llux%u fmt=%u pitch=%u req=0x%llX alloc=0x%X",
+                               (unsigned long long)r->desc.Width, r->desc.Height, (UINT)r->desc.Format,
+                               r->kmdPitch, (unsigned long long)needBytes, r->kmdBytes);
+                    r->hAlloc = 0;
+                    r->~EpiVk12Resource();
+                    if (heap) heap->~EpiVk12Heap();
+                    return E_INVALIDARG;
+                }
                 (void)CreateVkImageFor(d, r, true);
                 (void)AttachKmdSurface(d, r, allocBytes, hasTrailer, cpuVisible);
             }

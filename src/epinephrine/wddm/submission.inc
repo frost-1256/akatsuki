@@ -150,6 +150,8 @@ static NTSTATUS EpiWddmQueue(_Inout_ EPI_WDDM* W, _In_opt_ HANDLE hContext, _In_
     s->RootOffset = (c != NULL) ? c->RootOffset : 0;
     s->RootGeneration = (c != NULL) ? c->RootGeneration : 0;
     s->Render = (c != NULL && !Paging) ? &c->Render : NULL;
+    s->ProcessId = (c != NULL && c->Dev != NULL) ? c->Dev->ProcessId : 0;
+    s->ContextId = (c != NULL) ? c->ContextId : 0;
     InsertTailList(&W->Queue, &s->Entry);
     InterlockedExchange(&W->LastSubmitFenceNode[Node], (LONG)Fence);
     if (Node == 0) { InterlockedExchange(&EPI_T(W, LastSubmitFence), (LONG)Fence); }

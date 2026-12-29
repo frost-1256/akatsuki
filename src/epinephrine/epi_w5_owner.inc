@@ -8,7 +8,7 @@
 static VOID GmuW5Diag(GMU_TEST* S, HANDLE Diag)
 {
     if (!S->W5.Enabled) { return; }
-    S->W5.Trace.Version = 1;
+    S->W5.Trace.Version = 2;
     S->W5.Trace.Bytes = sizeof(S->W5.Trace);
     EpiSetValue(Diag, L"GpuWddmRender", REG_BINARY, &S->W5.Trace, sizeof(S->W5.Trace));
 }
@@ -99,6 +99,10 @@ static NTSTATUS GmuW5Packet(GMU_P2_CTX* X, volatile ULONG* Done, ULONG Expected,
         t->LastFsr = fsr;
         t->LastFaultLo = static_cast<ULONG>(faultAddr);
         t->LastFaultHi = static_cast<ULONG>(faultAddr >> 32);
+        t->LastFsynr0 = syn;
+        w->Job.FaultFsr = fsr;
+        w->Job.FaultFsynr0 = syn;
+        w->Job.FaultAddr = faultAddr;
         if (fsr & EPI_SMMU_FSR_FAULT_MASK) { st = STATUS_IO_DEVICE_ERROR; break; }
         const ULONG cpProtect = READ_REGISTER_ULONG(X->Cp + 0x24);
         const ULONG cpHwFault = READ_REGISTER_ULONG(X->Cp + 0x21);
@@ -157,6 +161,9 @@ static NTSTATUS GmuW5Run(GMU_P2_CTX* X, EPI_W5_JOB* J)
     w->Issued = FALSE;
     J->GpuUs = 0;
     J->CpProtect = 0;
+    J->FaultFsr = 0;
+    J->FaultFsynr0 = 0;
+    J->FaultAddr = 0;
     w->Job = *J;
     t->LastFenceId = J->SubmissionFenceId;
     t->LastIbVaLow = static_cast<ULONG>(J->IbVa);
@@ -169,6 +176,8 @@ static NTSTATUS GmuW5Run(GMU_P2_CTX* X, EPI_W5_JOB* J)
     t->LastFsr = 0;
     t->LastFaultLo = 0;
     t->LastFaultHi = 0;
+    t->LastFsynr0 = 0;
+    t->LastProcessId = J->ProcessId;
 
     const ULONGLONG limit = 1ULL << 36;
     const ULONGLONG ibBytes = static_cast<ULONGLONG>(J->IbDwords) * 4ULL;
@@ -200,7 +209,20 @@ static NTSTATUS GmuW5Run(GMU_P2_CTX* X, EPI_W5_JOB* J)
     ULONGLONG faultAddr = 0;
     st = EpiSmmuQueryBankFault(X->S->Smmu, 0, &fsr, &faultAddr, &syn);
     if (!NT_SUCCESS(st)) { return st; }
-    if (fsr & EPI_SMMU_FSR_FAULT_MASK) { t->LastFsr = fsr; return STATUS_IO_DEVICE_ERROR; }
+    if (fsr & EPI_SMMU_FSR_FAULT_MASK)
+    {
+        t->LastFsr = fsr;
+        t->LastFaultLo = static_cast<ULONG>(faultAddr);
+        t->LastFaultHi = static_cast<ULONG>(faultAddr >> 32);
+        t->LastFsynr0 = syn;
+        w->Job.FaultFsr = fsr;
+        w->Job.FaultFsynr0 = syn;
+        w->Job.FaultAddr = faultAddr;
+        J->FaultFsr = fsr;
+        J->FaultFsynr0 = syn;
+        J->FaultAddr = faultAddr;
+        return STATUS_IO_DEVICE_ERROR;
+    }
 
     GMU_REGION* fence = GmuFind(X->S, GmuW3FenceIova, PAGE_SIZE);
     if (fence == NULL || fence->Va == NULL || !fence->Mapped || fence->External || fence->Size != PAGE_SIZE)
@@ -215,6 +237,9 @@ static NTSTATUS GmuW5Run(GMU_P2_CTX* X, EPI_W5_JOB* J)
     st = GmuW5Packet(X, done, 1, useIrq);
     J->GpuUs = w->Job.GpuUs;
     J->CpProtect = w->Job.CpProtect;
+    J->FaultFsr = w->Job.FaultFsr;
+    J->FaultFsynr0 = w->Job.FaultFsynr0;
+    J->FaultAddr = w->Job.FaultAddr;
     if (!NT_SUCCESS(st)) { return st; }
 
     GmuW5BuildRestore(&X->S->W3c, boot);
@@ -222,6 +247,9 @@ static NTSTATUS GmuW5Run(GMU_P2_CTX* X, EPI_W5_JOB* J)
     st = GmuW5Packet(X, done, 2, FALSE);
     J->GpuUs = w->Job.GpuUs;
     J->CpProtect = w->Job.CpProtect;
+    J->FaultFsr = w->Job.FaultFsr;
+    J->FaultFsynr0 = w->Job.FaultFsynr0;
+    J->FaultAddr = w->Job.FaultAddr;
     if (!NT_SUCCESS(st)) { return st; }
 
     st = EpiSmmuVerifyWddmBoot(X->S->Smmu);

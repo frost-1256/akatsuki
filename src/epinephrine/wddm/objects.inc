@@ -14,6 +14,7 @@ NTSTATUS APIENTRY EpiWddmCreateDevice(IN_CONST_HANDLE hAdapter, INOUT_PDXGKARG_C
     d->W = W;
     d->hRtDevice = p->hDevice;
     d->Flags = p->Flags;
+    d->ProcessId = static_cast<ULONG>(reinterpret_cast<ULONG_PTR>(PsGetCurrentProcessId()));
     p->hDevice = d;
     return STATUS_SUCCESS;
 }
@@ -42,6 +43,7 @@ NTSTATUS APIENTRY EpiWddmCreateContext(IN_CONST_HANDLE hDevice, INOUT_PDXGKARG_C
     c->Node = p->NodeOrdinal;
     c->hRtContext = p->hContext;
     c->Flags = p->Flags;
+    c->ContextId = static_cast<ULONG>(InterlockedIncrement(&W->NextContextId));
     c->RootSeg = 0;
     c->RootOffset = 0;
     c->RootEntries = 0;

@@ -21,9 +21,22 @@ struct EPI_W5_JOB {
     NTSTATUS  Status;            // worker: STATUS_PENDING; owner: result
     ULONG     GpuUs;             // owner execution time in microseconds
     ULONG     CpProtect;         // CP_PROTECT_STATUS snapshot on completion/failure
-    ULONGLONG Reserved[3];       // 0
+    ULONG     ProcessId;         // submitting user process PID (diagnostic)
+    ULONG     FaultFsr;          // CB0_FSR snapshot on fault
+    ULONG     FaultFsynr0;       // CB0_FSYNR0 snapshot on fault
+    ULONG     Reserved0;         // 0
+    ULONGLONG FaultAddr;         // CB0_FAR snapshot on fault
 };
 static_assert(sizeof(EPI_W5_JOB) == 64, "W-5a render IB job ABI");
+
+#define EPI_W5_RECOVER_MAX_COUNT    3UL
+#define EPI_W5_RECOVER_WINDOW_100NS (60ULL * 10000000ULL) // max 3 auto-recoveries per 60 s window
+
+struct EPI_W5_RECOVERY_STATE {
+    ULONGLONG Window[EPI_W5_RECOVER_MAX_COUNT]; // 100 ns interrupt-time stamps of recent recoveries
+    ULONG     Count;                            // valid entries in Window (0 .. EPI_W5_RECOVER_MAX_COUNT)
+    ULONG     Reserved;
+};
 
 // Time from publishing a job to its completion event, in microseconds. Bucket n counts times below edge n that are not
 // below edge n - 1; the last bucket counts the rest.
@@ -40,26 +53,39 @@ struct EPI_RENDER_STATE {
 };
 
 struct EPI_W5_WORKER_TRACE {
-    ULONG Version;     // 2
-    ULONG Bytes;       // 176
+    ULONG Version;     // 3
+    ULONG Bytes;       // 224
     ULONG Jobs;        // render IB jobs submitted to GPU owner
     ULONG Good;        // render IB jobs succeeded
     ULONG Failed;      // render IB jobs failed on GPU
     ULONG Skipped;     // non-empty render submits skipped (closed/disabled/bad args)
     ULONG MapFail;     // IB VA validation/cache-clean failures
-    ULONG Disabled;    // 1 after first GPU render failure (fail-closed for session)
+    ULONG Disabled;    // 1 after GPU render failure (cleared on successful warm-restart recovery)
     // Version 2
     ULONG NotOpen;     // non-empty render submits before the mailbox first opened (not in Skipped)
     ULONG LastDrop;    // NTSTATUS of the last render submit that did not run
     ULONG LatencyMaxUs;
     ULONG LatencyOver50Ms;
     ULONG Latency[EPI_W5_LATENCY_BUCKETS];
+    // Version 3: W-5a fault auto-recovery counters & last GPU fault diagnostics (survive warm restarts)
+    ULONG Recoveries;
+    ULONG RecoveryFails;
+    ULONG RecoveryRateLimited;
+    ULONG LastFaultStatus;
+    ULONG LastFaultPid;
+    ULONG LastFaultContextId;
+    ULONG LastFaultFence;
+    ULONG LastFaultFsr;
+    ULONG LastFaultFsynr0;
+    ULONG LastFaultCpProtect;
+    ULONG LastFaultAddrLo;
+    ULONG LastFaultAddrHi;
 };
-static_assert(sizeof(EPI_W5_WORKER_TRACE) == 176, "W-5a worker trace ABI");
+static_assert(sizeof(EPI_W5_WORKER_TRACE) == 224, "W-5a worker trace ABI");
 
 struct GMU_W5_TRACE {
-    ULONG     Version;       // 1
-    ULONG     Bytes;         // 96
+    ULONG     Version;       // 2
+    ULONG     Bytes;         // 104
     ULONG     State;         // 0=off, 1=open, 2=closed
     ULONG     Stage;         // 0=init, 1=ib_submitted, 2=boot_restoring, 3=verified
     ULONG     Jobs;
@@ -81,8 +107,11 @@ struct GMU_W5_TRACE {
     ULONG     LastFsr;
     ULONG     LastFaultLo;
     ULONG     LastFaultHi;
+    // Version 2
+    ULONG     LastFsynr0;
+    ULONG     LastProcessId;
 };
-static_assert(sizeof(GMU_W5_TRACE) == 96, "W-5a owner diagnostic ABI");
+static_assert(sizeof(GMU_W5_TRACE) == 104, "W-5a owner diagnostic ABI");
 
 struct GMU_W5_WORK {
     BOOLEAN      Enabled;

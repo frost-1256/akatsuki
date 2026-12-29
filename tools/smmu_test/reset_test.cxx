@@ -19,14 +19,17 @@ struct EPI_WDDM {
     int PagingStore;
     bool PreemptPending[EPI_WDDM_NODES];
     LONG W2Disabled, W3Disabled, W3cDisabled, W4aDisabled, W5Disabled;
+    LONG Exit;
+    bool PofxCollapsed;
 };
 #define EPI_T(w,x) ((w)->x)
 static bool locked, requested, kept, stuck, late, idle;
-static int canceled, w3ResetCalls, w3DrainCalls, warmRestartCalls, clearDisabledCalls;
+static int canceled, w3ResetCalls, w3DrainCalls, warmRestartCalls, clearDisabledCalls, waitCalls;
 static NTSTATUS warmRestartRc = STATUS_DEVICE_NOT_READY;
 static bool warmRestartSticks = false;
 static LONG seenMaskAtWait = 0, seenStateAtWarm = -1;
 static EPI_WDDM* waitTarget = nullptr;
+static void (*onWaitHook)(EPI_WDDM* w) = nullptr;
 static void KeAcquireSpinLock(int*,int* i){assert(!locked);locked=true;*i=2;}
 static void KeReleaseSpinLock(int*,int i){assert(locked && i==2);locked=false;}
 static void InterlockedExchange(LONG* v,LONG x){*v=x;}
@@ -43,7 +46,9 @@ static void TestClearGpuDisabled(EPI_WDDM* w){assert(!locked); ++clearDisabledCa
 static LONG KeWaitForSingleObject(int*,int,int,int,LARGE_INTEGER* timeout)
 {
     assert(!locked && timeout->QuadPart<0);
+    ++waitCalls;
     if (waitTarget) { seenMaskAtWait = waitTarget->ResetNodeMask; }
+    if (onWaitHook && waitTarget) { onWaitHook(waitTarget); }
     return idle ? 0 : 258; // positive STATUS_TIMEOUT
 }
 static void TestDrainNode(EPI_WDDM* w, BOOLEAN allNodes, UINT node)
@@ -54,6 +59,7 @@ static void TestDrainNode(EPI_WDDM* w, BOOLEAN allNodes, UINT node)
         if (allNodes || n==node) { w->Free += w->Queue[n]; w->Queue[n] = 0; }
     }
 }
+#define EPI_WORKER_CANNOT_RECOVER(W) ((W)->Exit != 0 || (W)->PofxCollapsed)
 #define EPI_RESET_DRAIN_NODE(W, AllNodes, Node) TestDrainNode((W), (AllNodes), (Node))
 #define EPI_W3_RESET_AFTER_STOP() TestW3ResetAfterStop()
 #define EPI_W3_DRAIN(W) TestW3Drain((W))
@@ -251,5 +257,72 @@ int main()
         assert(w.ResetState==EpiResetFailed && w.WorkEvent==0);
         warmRestartSticks=false;
     }
-    puts("W-3d/W-7a/W-7b reset: all engine/adapter, timeout, retained owner, scoped ResetNodeMask, mixed-node, TDR warm recovery, live warm restart and D3 suspend/resume cases passed");
+    // W-5a worker-context warm restart recovery (EpiWarmRestartFromWorker):
+    // MUST NEVER wait on WorkerIdle (waitCalls == 0), respects ResetState/Exit/PoFx, and fails closed cleanly.
+    {
+        // 1) Happy path: EpiRunning -> EpiRestarting -> EpiRunning, clears all 5 Disabled flags, zero WorkerIdle waits.
+        EPI_WDDM w={}; w.PagingStore=1; w.Queue[0]=2; w.Queue[1]=1;
+        w.W2Disabled=w.W3Disabled=w.W3cDisabled=w.W4aDisabled=w.W5Disabled=1;
+        idle=true; kept=late=false; requested=stuck=false;
+        w3DrainCalls=w3ResetCalls=warmRestartCalls=clearDisabledCalls=waitCalls=0;
+        warmRestartRc=STATUS_SUCCESS; seenStateAtWarm=-1; waitTarget=&w; onWaitHook=nullptr;
+        NTSTATUS warm=STATUS_NOT_FOUND;
+        assert(EpiWarmRestartFromWorker(&w,&warm)==STATUS_SUCCESS && warm==STATUS_SUCCESS);
+        assert(waitCalls==0 && seenStateAtWarm==EpiRestarting && w.ResetState==EpiRunning && w.ResetNodeMask==0);
+        assert(w.Queue[0]==2 && w.Queue[1]==1 && w.PagingStore==1);
+        assert(w3DrainCalls==1 && w3ResetCalls==1 && warmRestartCalls==1 && clearDisabledCalls==1);
+        assert(w.W2Disabled==0 && w.W3Disabled==0 && w.W3cDisabled==0 && w.W4aDisabled==0 && w.W5Disabled==0);
+
+        // 2) Warm-restart failure while quiesced -> resumes cleanly on CPU/WARP with Disabled flags kept.
+        w.W5Disabled=1; requested=stuck=false;
+        w3DrainCalls=w3ResetCalls=warmRestartCalls=clearDisabledCalls=waitCalls=0;
+        warmRestartRc=STATUS_DEVICE_NOT_READY;
+        assert(EpiWarmRestartFromWorker(&w,&warm)==STATUS_SUCCESS && warm==STATUS_DEVICE_NOT_READY);
+        assert(waitCalls==0 && w.ResetState==EpiRunning && clearDisabledCalls==0 && w.W5Disabled==1);
+
+        // 3) Quarantined / unquiesced after EpiGpuSessionStop -> fail closed to EpiResetFailed.
+        kept=true; requested=stuck=false;
+        w3DrainCalls=w3ResetCalls=warmRestartCalls=clearDisabledCalls=waitCalls=0;
+        assert(EpiWarmRestartFromWorker(&w,&warm)==STATUS_DEVICE_NOT_READY);
+        assert(waitCalls==0 && w.ResetState==EpiResetFailed && w3DrainCalls==0 && w3ResetCalls==0 && warmRestartCalls==0);
+        kept=false; stuck=false; w.ResetState=EpiRunning;
+
+        // 4) Residual W-3 in flight after drain -> fail closed to EpiResetFailed.
+        late=true; requested=stuck=false;
+        w3DrainCalls=w3ResetCalls=warmRestartCalls=waitCalls=0;
+        assert(EpiWarmRestartFromWorker(&w,&warm)==STATUS_DEVICE_NOT_READY);
+        assert(waitCalls==0 && w.ResetState==EpiResetFailed && w3DrainCalls==1 && w3ResetCalls==0 && warmRestartCalls==0);
+        late=false; w.ResetState=EpiRunning;
+
+        // 5) Failed warm restart that leaves GPU unquiesced -> fail closed to EpiResetFailed.
+        requested=stuck=false; warmRestartSticks=true; warmRestartRc=STATUS_DEVICE_NOT_READY;
+        w3DrainCalls=w3ResetCalls=warmRestartCalls=clearDisabledCalls=waitCalls=0;
+        assert(EpiWarmRestartFromWorker(&w,&warm)==STATUS_DEVICE_NOT_READY && warm==STATUS_DEVICE_NOT_READY);
+        assert(waitCalls==0 && w.ResetState==EpiResetFailed && clearDisabledCalls==0);
+        warmRestartSticks=false; stuck=false;
+
+        // 6) Skipped cleanly when ResetState != EpiRunning, Exit != 0, or PofxCollapsed == true.
+        const LONG nonRunning[] = { EpiStopping, EpiAwaitRestart, EpiResetFailed, EpiRestarting, EpiSuspended };
+        for (LONG st : nonRunning) {
+            w={}; w.ResetState=st; w.W5Disabled=1;
+            requested=stuck=false; warmRestartCalls=w3DrainCalls=waitCalls=0;
+            assert(EpiWarmRestartFromWorker(&w,&warm)==STATUS_DEVICE_BUSY);
+            assert(w.ResetState==st && !requested && warmRestartCalls==0 && w3DrainCalls==0 && waitCalls==0 && w.W5Disabled==1);
+        }
+        w={}; w.Exit=1; w.W5Disabled=1; requested=false; warmRestartCalls=waitCalls=0;
+        assert(EpiWarmRestartFromWorker(&w,&warm)==STATUS_DEVICE_BUSY && w.ResetState==EpiRunning && !requested && warmRestartCalls==0 && waitCalls==0);
+        w={}; w.PofxCollapsed=true; w.W5Disabled=1; requested=false; warmRestartCalls=waitCalls=0;
+        assert(EpiWarmRestartFromWorker(&w,&warm)==STATUS_DEVICE_BUSY && w.ResetState==EpiRunning && !requested && warmRestartCalls==0 && waitCalls==0);
+
+        // 7) Concurrent EpiSuspendLiveGpu while worker is in EpiRestarting waits on WorkerIdle and then suspends cleanly.
+        w={}; w.ResetState=EpiRestarting; idle=true; kept=late=false; requested=stuck=false;
+        w3DrainCalls=w3ResetCalls=waitCalls=0; waitTarget=&w;
+        onWaitHook=[](EPI_WDDM* target) {
+            if (target->ResetState == EpiRestarting) { target->ResetState = EpiRunning; }
+        };
+        assert(EpiSuspendLiveGpu(&w)==STATUS_SUCCESS);
+        assert(waitCalls==2 && w.ResetState==EpiSuspended && w3DrainCalls==1 && w3ResetCalls==1);
+        onWaitHook=nullptr;
+    }
+    puts("W-3d/W-5a/W-7a/W-7b reset: all engine/adapter, timeout, retained owner, scoped ResetNodeMask, mixed-node, TDR warm recovery, live warm restart, worker auto-recovery and D3 suspend/resume cases passed");
 }

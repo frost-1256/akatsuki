@@ -93,6 +93,20 @@ class HistoryTest(unittest.TestCase):
         wres = decode_render_worker(wrec)
         self.assertEqual(wres["good"], 8)
         self.assertEqual(wres["skipped"], 1)
+        rec2 = struct.pack("<10IQ14I", 2, 104, 2, 1, 9760, 9759, 1, 1024, 950, 0, 4000,
+                           0xC0000185, 0x5655, 0x05718000, 0, 0x342, 0, 0, 0, 0,
+                           0x80000402, 0x05825940, 0, 0x000F0013, 4242)
+        res2 = decode_render(rec2)
+        self.assertEqual(res2["fsynr0"], "0x000F0013")
+        self.assertEqual(res2["process_id"], 4242)
+        wrec3 = struct.pack("<12I32I12I", 3, 224, 10, 9, 1, 0, 0, 0, 0, 0xC0000185, 1200, 0,
+                            *([0] * 32), 1, 0, 0, 0xC0000185, 4242, 7, 0x5655,
+                            0x80000402, 0x000F0013, 0, 0x05825940, 0)
+        wres3 = decode_render_worker(wrec3)
+        self.assertEqual(wres3["recoveries"], 1)
+        self.assertEqual(wres3["last_fault_pid"], 4242)
+        self.assertEqual(wres3["last_fault_fsynr0"], "0x000F0013")
+        self.assertEqual(wres3["last_fault_addr"], "0x5825940")
         with self.assertRaises(ValueError):
             decode_render(bytes(95))
         with self.assertRaises(ValueError):

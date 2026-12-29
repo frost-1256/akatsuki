@@ -195,6 +195,21 @@ static VOID EpiWddmWriteTrace(_Inout_ EPI_WDDM* W)
     EpiSetValue(hDiag, L"WddmFlipMdp", REG_BINARY, &w4bCopy, sizeof(w4bCopy));
     const EPI_W5_WORKER_TRACE w5Copy = W->W5;
     EpiSetValue(hDiag, L"WddmRenderGpu", REG_BINARY, &w5Copy, sizeof(w5Copy));
+    EpiSetDword(hDiag, L"W5Recoveries", w5Copy.Recoveries);
+    EpiSetDword(hDiag, L"W5RecoveryFails", w5Copy.RecoveryFails);
+    EpiSetDword(hDiag, L"W5RecoveryRateLimited", w5Copy.RecoveryRateLimited);
+    if (w5Copy.LastFaultStatus != 0)
+    {
+        EpiSetDword(hDiag, L"W5LastFaultStatus", w5Copy.LastFaultStatus);
+        EpiSetDword(hDiag, L"W5LastFaultPid", w5Copy.LastFaultPid);
+        EpiSetDword(hDiag, L"W5LastFaultContextId", w5Copy.LastFaultContextId);
+        EpiSetDword(hDiag, L"W5LastFaultFence", w5Copy.LastFaultFence);
+        EpiSetDword(hDiag, L"W5LastFaultFsr", w5Copy.LastFaultFsr);
+        EpiSetDword(hDiag, L"W5LastFaultFsynr0", w5Copy.LastFaultFsynr0);
+        EpiSetDword(hDiag, L"W5LastFaultCpProtect", w5Copy.LastFaultCpProtect);
+        EpiSetDword(hDiag, L"W5LastFaultAddrLo", w5Copy.LastFaultAddrLo);
+        EpiSetDword(hDiag, L"W5LastFaultAddrHi", w5Copy.LastFaultAddrHi);
+    }
     g_EpiPblt.Version = 1;
     g_EpiPblt.Bytes = sizeof(g_EpiPblt);
     EpiSetValue(hDiag, L"WddmPresentBlt", REG_BINARY, &g_EpiPblt, sizeof(g_EpiPblt));

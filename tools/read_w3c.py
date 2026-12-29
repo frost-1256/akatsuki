@@ -209,14 +209,17 @@ def decode_apps_smmu(data):
 
 
 def decode_render(data):
-    """v149 EpiDiag/GpuWddmRender (GMU_W5_TRACE v1, 96 bytes)."""
-    if len(data) != 96 or struct.unpack_from("<II", data) != (1, 96):
-        raise ValueError("expected a 96-byte GpuWddmRender v1 record")
+    """EpiDiag/GpuWddmRender (GMU_W5_TRACE v1: 96 bytes, v2: 104 bytes)."""
+    if len(data) < 8:
+        raise ValueError("expected a 96-byte (v1) or 104-byte (v2) GpuWddmRender record")
+    ver, size = struct.unpack_from("<II", data)
+    if not ((ver == 1 and size == 96 and len(data) == 96) or (ver == 2 and size == 104 and len(data) == 104)):
+        raise ValueError("expected a 96-byte (v1) or 104-byte (v2) GpuWddmRender record")
     (state, stage, jobs, good, failed, total_dw, max_us, _res0, sum_us,
      last_status, last_fence, va_lo, va_hi, last_dw,
      cp_prot, cp_hwf, cp_int, ib_rem, fsr, flt_lo, flt_hi) = struct.unpack_from("<8IQ12I", data, 8)
     states = {0: "off", 1: "open", 2: "closed"}
-    return dict(
+    res = dict(
         state=states.get(state, str(state)),
         stage=stage, jobs=jobs, good=good, failed=failed,
         total_dwords=total_dw, max_us=max_us, sum_us=sum_us,
@@ -227,14 +230,40 @@ def decode_render(data):
         cp_int=f"0x{cp_int:08X}", ib_rem=ib_rem,
         fsr=f"0x{fsr:08X}", fault_addr=hex((flt_hi << 32) | flt_lo),
     )
+    if ver >= 2:
+        fsynr0, pid = struct.unpack_from("<2I", data, 96)
+        res["fsynr0"] = f"0x{fsynr0:08X}"
+        res["process_id"] = pid
+    return res
 
 
 def decode_render_worker(data):
-    """v149 EpiDiag/WddmRenderGpu (EPI_W5_WORKER_TRACE v1, 32 bytes)."""
-    if len(data) != 32 or struct.unpack_from("<II", data) != (1, 32):
-        raise ValueError("expected a 32-byte WddmRenderGpu v1 record")
+    """EpiDiag/WddmRenderGpu (EPI_W5_WORKER_TRACE v1: 32 bytes, v2: 176 bytes, v3: 224 bytes)."""
+    if len(data) < 8:
+        raise ValueError("expected a WddmRenderGpu v1/v2/v3 record")
+    ver, size = struct.unpack_from("<II", data)
+    if not ((ver == 1 and size == 32 and len(data) == 32) or
+            (ver == 2 and size == 176 and len(data) == 176) or
+            (ver == 3 and size == 224 and len(data) == 224)):
+        raise ValueError("expected a WddmRenderGpu v1/v2/v3 record")
     jobs, good, failed, skipped, map_fail, disabled = struct.unpack_from("<6I", data, 8)
-    return dict(jobs=jobs, good=good, failed=failed, skipped=skipped, map_fail=map_fail, disabled=disabled)
+    res = dict(jobs=jobs, good=good, failed=failed, skipped=skipped, map_fail=map_fail, disabled=disabled)
+    if ver >= 2:
+        not_open, last_drop, lat_max, lat_over50 = struct.unpack_from("<4I", data, 32)
+        res.update(not_open=not_open, last_drop=f"0x{last_drop:08X}",
+                   latency_max_us=lat_max, latency_over_50ms=lat_over50)
+    if ver >= 3:
+        (rec, rec_fail, rec_rl, flt_st, flt_pid, flt_ctx, flt_fence,
+         flt_fsr, flt_syn, flt_prot, flt_lo, flt_hi) = struct.unpack_from("<12I", data, 176)
+        res.update(
+            recoveries=rec, recovery_fails=rec_fail, recovery_rate_limited=rec_rl,
+            last_fault_status=f"0x{flt_st:08X}", last_fault_pid=flt_pid,
+            last_fault_context_id=flt_ctx, last_fault_fence=flt_fence,
+            last_fault_fsr=f"0x{flt_fsr:08X}", last_fault_fsynr0=f"0x{flt_syn:08X}",
+            last_fault_cp_protect=f"0x{flt_prot:08X}",
+            last_fault_addr=hex((flt_hi << 32) | flt_lo),
+        )
+    return res
 
 
 def decode_detail(data, timing):

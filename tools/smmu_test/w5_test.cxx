@@ -50,12 +50,13 @@ typedef struct { BOOLEAN Signaled; } KEVENT;
 #define STATUS_DEVICE_NOT_READY ((NTSTATUS)0xC00000A3L)
 #define STATUS_IO_TIMEOUT ((NTSTATUS)0xC00000B5L)
 #define STATUS_CANCELLED ((NTSTATUS)0xC0000120L)
+#define STATUS_NOT_SUPPORTED ((NTSTATUS)0xC00000BBL)
 #define STATUS_NOT_FOUND ((NTSTATUS)0xC0000225L)
 #define NotificationEvent 0
 #define Executive 0
 #define KernelMode 0
 #define RtlZeroMemory(p, n) memset((p), 0, (n))
-#define EPI_SMMU_FSR_FAULT_MASK 0x7FFFFFFFUL
+#define EPI_SMMU_FSR_FAULT_MASK 0xC00001FEUL
 #define EPI_GPU_IRQ_BIT 0x00000001UL
 #define EPI_DMA_RENDER 1UL
 
@@ -84,11 +85,40 @@ struct EPI_DMA_SUB {
     BOOLEAN   Paging;
     UINT      RootSeg;
     ULONGLONG RootOffset;
+    ULONG     ProcessId;
+    ULONG     ContextId;
 };
 
 struct EPI_WDDM {
-    EPI_W5_WORKER_TRACE W5;
+    EPI_W5_WORKER_TRACE   W5;
+    EPI_W5_RECOVERY_STATE W5Recovery;
+    BOOLEAN               W5YieldAfterRecover;
 };
+
+static BOOLEAN  g_MockQuarantined = FALSE;
+static BOOLEAN  g_MockSkipRecovery = FALSE;
+static BOOLEAN  g_RecoverEnabled = FALSE;
+static NTSTATUS g_RecoverRet = STATUS_SUCCESS;
+static NTSTATUS g_RecoverWarmStatus = STATUS_SUCCESS;
+static ULONG    g_RecoverCalls = 0;
+static VOID (*g_OnRecover)(EPI_WDDM* W) = NULL;
+
+static NTSTATUS MockW5RecoverGpu(EPI_WDDM* W, NTSTATUS* OutWarm)
+{
+    if (!g_RecoverEnabled) { return STATUS_NOT_SUPPORTED; }
+    ++g_RecoverCalls;
+    if (OutWarm != NULL) { *OutWarm = g_RecoverWarmStatus; }
+    if (NT_SUCCESS(g_RecoverRet) && NT_SUCCESS(g_RecoverWarmStatus))
+    {
+        if (g_OnRecover != NULL) { g_OnRecover(W); }
+        W->W5.Disabled = 0;
+    }
+    return g_RecoverRet;
+}
+
+#define EPI_W5_GPU_QUARANTINED()       (g_MockQuarantined)
+#define EPI_W5_SKIP_RECOVERY(W)        (g_MockSkipRecovery)
+#define EPI_W5_RECOVER_GPU(W, OutWarm) MockW5RecoverGpu((W), (OutWarm))
 
 static ULONG g_Walks, g_Flushes, g_PtLive;
 static BOOLEAN g_MapShouldFail = FALSE;
@@ -150,6 +180,8 @@ static GMU_REGION g_FenceRegion = { GmuW3FenceIova, PAGE_SIZE, 3, g_FencePage, {
 static ULONGLONG g_MockNow = 1000000ULL;
 static ULONGLONG g_MockBootRoot = 0x10000000ULL | (1ULL << 48);
 static ULONG g_MockFsr = 0;
+static ULONGLONG g_MockFaultAddr = 0x12345000ULL;
+static ULONG g_MockFsynr0 = 0;
 static ULONG g_MockCpProtectOnWptr = 0;
 static BOOLEAN g_MockHangWptr = FALSE;
 static BOOLEAN g_MockVerifyBootFail = FALSE;
@@ -257,8 +289,8 @@ static NTSTATUS EpiSmmuVerifyWddmBoot(PVOID) { return g_MockVerifyBootFail ? STA
 static NTSTATUS EpiSmmuQueryBankFault(PVOID, ULONG, ULONG* Fsr, ULONGLONG* Addr, ULONG* Syn)
 {
     *Fsr = g_MockFsr;
-    *Addr = g_MockFsr ? 0x12345000ULL : 0ULL;
-    *Syn = 0;
+    *Addr = (g_MockFsr & EPI_SMMU_FSR_FAULT_MASK) ? g_MockFaultAddr : 0ULL;
+    *Syn = (g_MockFsr & EPI_SMMU_FSR_FAULT_MASK) ? g_MockFsynr0 : 0UL;
     return STATUS_SUCCESS;
 }
 static ULONG EpiGpuIrqExpectedMask(VOID) { return EPI_GPU_IRQ_BIT; }
@@ -287,9 +319,18 @@ static void ResetOwnerMock(GMU_TEST* S, GMU_P1_TRACE* G, GMU_H1_WORK* H, GMU_P2_
     memset(g_CpRegs, 0, sizeof(g_CpRegs));
     memset(g_GpuRegs, 0, sizeof(g_GpuRegs));
     g_MockFsr = 0;
+    g_MockFaultAddr = 0x12345000ULL;
+    g_MockFsynr0 = 0;
     g_MockCpProtectOnWptr = 0;
     g_MockHangWptr = FALSE;
     g_MockVerifyBootFail = FALSE;
+    g_MockQuarantined = FALSE;
+    g_MockSkipRecovery = FALSE;
+    g_RecoverEnabled = FALSE;
+    g_RecoverRet = STATUS_SUCCESS;
+    g_RecoverWarmStatus = STATUS_SUCCESS;
+    g_RecoverCalls = 0;
+    g_OnRecover = NULL;
     g_CapturedPktCount = 0;
     g_DiagWrites = 0;
     S->W5.Enabled = TRUE;
@@ -534,6 +575,228 @@ int main(void)
         GmuW5Record(&S, st);
         GmuW5Detached(&S, NULL);
         CHECK(S.W5.Pending == FALSE && S.W5.Trace.State == 2 && g_DiagWrites == 1, "detached clears pending & writes diag");
+    }
+
+    // 5. W-5a SMMU CB0 fault triggers automatic warm-restart recovery, faults ONLY offending context,
+    // records full fault diagnostics (surviving recovery), clears W5.Disabled, and next job succeeds.
+    {
+        GMU_TEST S; GMU_P1_TRACE G; GMU_H1_WORK H; GMU_P2_CTX X = {};
+        ResetOwnerMock(&S, &G, &H, &X);
+        g_WakeCtx = &X;
+        g_OnWake = OwnerWakeExecute;
+        g_MockNow = 100ULL * 10000000ULL; // t = 100 s
+        g_MockFsr = 0x80000402UL;         // live hardware failure: CB0 L3 WRITE Translation Fault
+        g_MockFaultAddr = 0x05825940ULL;
+        g_MockFsynr0 = 0x000F0013UL;
+        g_RecoverEnabled = TRUE;
+        g_OnRecover = [](EPI_WDDM*) {
+            // Simulate warm restart: EpiSmmuEnable W1C-clears CB0_FSR -> 0x400 (FORMAT only) and reopens W-5a.
+            g_MockFsr = 0x00000400UL;
+            g_MockFsynr0 = 0;
+            g_MockCpProtectOnWptr = 0;
+            g_MockHangWptr = FALSE;
+            g_CpRegs[0x24] = 0;
+            g_CapturedPktCount = 0;
+            EpiW5Open();
+        };
+        EpiW5Open();
+
+        EPI_WDDM W = {};
+        W.W5.Version = 3; W.W5.Bytes = sizeof(W.W5);
+        EPI_RENDER_STATE badCtx = {}, dwmCtx = {};
+
+        EPI_DMA_SUB badSub = {};
+        badSub.DmaVa = 0x05718000ULL;
+        badSub.End = 0x342UL * 4UL;
+        badSub.Fence = 0x5655UL;
+        badSub.Kind = EPI_DMA_RENDER;
+        badSub.RootOffset = 0x22334000ULL;
+        badSub.ProcessId = 4242UL;
+        badSub.ContextId = 7UL;
+
+        NTSTATUS st = EpiW5Execute(&W, &badSub);
+        if (!NT_SUCCESS(st)) { EpiRenderDropped(&W, &badCtx, st); }
+        CHECK(st == STATUS_IO_DEVICE_ERROR, "SMMU CB0 fault returns STATUS_IO_DEVICE_ERROR to offending context");
+        CHECK(badCtx.Dropped == 1 && badCtx.LastStatus == STATUS_IO_DEVICE_ERROR, "offending context gets DEVICE_REMOVED error");
+        CHECK(dwmCtx.Dropped == 0 && dwmCtx.LastStatus == 0, "other contexts remain unaffected");
+        CHECK(g_RecoverCalls == 1 && W.W5.Recoveries == 1 && W.W5.RecoveryFails == 0 && W.W5.RecoveryRateLimited == 0,
+              "auto-recovery ran once and succeeded");
+        CHECK(W.W5.Disabled == 0 && W.W5YieldAfterRecover == TRUE, "W5.Disabled cleared and worker yields after recovery");
+        CHECK(W.W5.LastFaultStatus == static_cast<ULONG>(STATUS_IO_DEVICE_ERROR) &&
+              W.W5.LastFaultPid == 4242UL && W.W5.LastFaultContextId == 7UL && W.W5.LastFaultFence == 0x5655UL &&
+              W.W5.LastFaultFsr == 0x80000402UL && W.W5.LastFaultFsynr0 == 0x000F0013UL &&
+              W.W5.LastFaultAddrLo == 0x05825940UL && W.W5.LastFaultAddrHi == 0UL,
+              "worker trace retains full CB0 fault diagnostics across warm restart");
+        CHECK(S.W5.Trace.LastFsynr0 == 0x000F0013UL && S.W5.Trace.LastProcessId == 4242UL,
+              "owner trace records FSYNR0 and ProcessId");
+
+        // Subsequent job from DWM succeeds on the recovered GPU (with CB0_FSR cleared to 0x400).
+        EPI_DMA_SUB dwmSub = {};
+        dwmSub.DmaVa = 0x06000000ULL;
+        dwmSub.End = 64;
+        dwmSub.Fence = 0x5656UL;
+        dwmSub.Kind = EPI_DMA_RENDER;
+        dwmSub.RootOffset = 0x33445000ULL;
+        dwmSub.ProcessId = 1000UL;
+        dwmSub.ContextId = 2UL;
+
+        st = EpiW5Execute(&W, &dwmSub);
+        if (!NT_SUCCESS(st)) { EpiRenderDropped(&W, &dwmCtx, st); }
+        CHECK(st == STATUS_SUCCESS && dwmCtx.Dropped == 0, "subsequent DWM job succeeds after auto-recovery");
+        CHECK(W.W5.Jobs == 2 && W.W5.Good == 1 && W.W5.Failed == 1 && W.W5.Disabled == 0, "post-recovery job counters");
+        EpiW5Close();
+    }
+
+    // 6. Rate-limit cap: max 3 auto-recoveries within 60 s; 4th stays disabled on CPU/WARP without infinite loop.
+    // Also verifies sliding-window expiry after 60 s.
+    {
+        GMU_TEST S; GMU_P1_TRACE G; GMU_H1_WORK H; GMU_P2_CTX X = {};
+        ResetOwnerMock(&S, &G, &H, &X);
+        g_WakeCtx = &X;
+        g_OnWake = OwnerWakeExecute;
+        g_RecoverEnabled = TRUE;
+        g_OnRecover = [](EPI_WDDM*) {
+            g_MockFsr = 0x00000400UL;
+            g_MockCpProtectOnWptr = 0;
+            g_MockHangWptr = FALSE;
+            g_CpRegs[0x24] = 0;
+            g_CapturedPktCount = 0;
+            if (g_ActiveCtx != NULL)
+            {
+                g_ActiveCtx->G->Cp.Rptr = 0;
+                g_ActiveCtx->G->Cp.WptrAfter = 0;
+                g_ActiveCtx->G->Cp.ShadowAfter = 0;
+                g_ActiveCtx->W->W2Extra = 0;
+            }
+            EpiW5Open();
+        };
+        EpiW5Open();
+
+        EPI_WDDM W = {};
+        EPI_DMA_SUB sub = {};
+        sub.DmaVa = 0x4000ULL; sub.End = 16; sub.Kind = EPI_DMA_RENDER;
+        sub.RootOffset = 0x22334000ULL; sub.ProcessId = 5000; sub.ContextId = 11;
+
+        // Fault 1 at t = 200 s: SMMU CB0 fault -> recovers (#1)
+        g_MockNow = 200ULL * 10000000ULL;
+        g_MockFsr = 0x80000402UL; g_MockFsynr0 = 0x1111UL;
+        CHECK(EpiW5Execute(&W, &sub) == STATUS_IO_DEVICE_ERROR, "rate-limit fault #1 (SMMU)");
+        CHECK(W.W5.Recoveries == 1 && W.W5.Disabled == 0 && g_RecoverCalls == 1, "recovery #1 succeeds");
+
+        // Fault 2 at t = 210 s: CP_PROTECT -> recovers (#2)
+        g_MockNow = 210ULL * 10000000ULL;
+        g_MockCpProtectOnWptr = 0x800UL;
+        CHECK(EpiW5Execute(&W, &sub) == STATUS_ACCESS_VIOLATION, "rate-limit fault #2 (CP_PROTECT)");
+        CHECK(W.W5.Recoveries == 2 && W.W5.Disabled == 0 && W.W5.LastFaultCpProtect == 0x800UL && g_RecoverCalls == 2,
+              "recovery #2 succeeds");
+
+        // Fault 3 at t = 220 s: W-5a timeout -> recovers (#3)
+        g_MockNow = 220ULL * 10000000ULL;
+        g_MockHangWptr = TRUE;
+        CHECK(EpiW5Execute(&W, &sub) == STATUS_IO_TIMEOUT, "rate-limit fault #3 (timeout)");
+        CHECK(W.W5.Recoveries == 3 && W.W5.Disabled == 0 && g_RecoverCalls == 3, "recovery #3 succeeds");
+
+        // Fault 4 at t = 230 s (within 60 s window): rate-limited -> stays Disabled=1 on CPU/WARP
+        g_MockNow = 230ULL * 10000000ULL;
+        g_MockFsr = 0x80000402UL;
+        CHECK(EpiW5Execute(&W, &sub) == STATUS_IO_DEVICE_ERROR, "rate-limit fault #4 returns fault status");
+        CHECK(W.W5.Recoveries == 3 && W.W5.RecoveryRateLimited == 1 && g_RecoverCalls == 3 && W.W5.Disabled == 1,
+              "4th fault in 60s is rate-limited and stays disabled");
+
+        // Subsequent submit is skipped cleanly on CPU/WARP without re-entering recovery.
+        g_MockFsr = 0x400UL;
+        CHECK(EpiW5Execute(&W, &sub) == STATUS_DEVICE_NOT_READY && W.W5.Skipped == 1 && g_RecoverCalls == 3,
+              "post-rate-limit submit stays on CPU/WARP");
+
+        // Sliding window expiry: once >60 s has elapsed since recovery #1 (t = 265 s), another recovery is allowed
+        // (e.g., if an explicit D3 resume re-enabled W-5a earlier).
+        W.W5.Disabled = 0;
+        g_MockNow = 265ULL * 10000000ULL;
+        g_MockFsr = 0x80000402UL;
+        CHECK(EpiW5Execute(&W, &sub) == STATUS_IO_DEVICE_ERROR, "fault after window expiry");
+        CHECK(W.W5.Recoveries == 4 && W.W5.RecoveryRateLimited == 1 && g_RecoverCalls == 4 && W.W5.Disabled == 0,
+              "sliding window expired oldest entry and allowed recovery #4");
+        EpiW5Close();
+    }
+
+    // 7. Warm-restart failure or quarantined GPU fails closed cleanly to CPU/WARP.
+    {
+        GMU_TEST S; GMU_P1_TRACE G; GMU_H1_WORK H; GMU_P2_CTX X = {};
+        ResetOwnerMock(&S, &G, &H, &X);
+        g_WakeCtx = &X;
+        g_OnWake = OwnerWakeExecute;
+        g_RecoverEnabled = TRUE;
+        g_RecoverRet = STATUS_SUCCESS;
+        g_RecoverWarmStatus = STATUS_DEVICE_NOT_READY; // warm restart failed while quiesced
+        EpiW5Open();
+
+        EPI_WDDM W = {};
+        EPI_DMA_SUB sub = {};
+        sub.DmaVa = 0x4000ULL; sub.End = 16; sub.Kind = EPI_DMA_RENDER; sub.RootOffset = 0x22334000ULL;
+
+        g_MockNow = 500ULL * 10000000ULL;
+        g_MockFsr = 0x80000402UL;
+        CHECK(EpiW5Execute(&W, &sub) == STATUS_IO_DEVICE_ERROR, "warm-fail fault returns error");
+        CHECK(g_RecoverCalls == 1 && W.W5.Recoveries == 0 && W.W5.RecoveryFails == 1 && W.W5.Disabled == 1,
+              "warm-restart failure fails closed with W5.Disabled=1");
+        g_MockFsr = 0x400UL;
+        CHECK(EpiW5Execute(&W, &sub) == STATUS_DEVICE_NOT_READY && W.W5.Skipped == 1,
+              "subsequent submit stays on CPU/WARP after warm-restart failure");
+
+        // Quarantined GPU: never attempts warm restart, increments RecoveryFails, stays Disabled=1.
+        W = {};
+        g_RecoverCalls = 0;
+        g_RecoverWarmStatus = STATUS_SUCCESS;
+        g_MockQuarantined = TRUE;
+        g_MockFsr = 0x80000402UL;
+        CHECK(EpiW5Execute(&W, &sub) == STATUS_IO_DEVICE_ERROR, "quarantined fault returns error");
+        CHECK(g_RecoverCalls == 0 && W.W5.Recoveries == 0 && W.W5.RecoveryFails == 1 && W.W5.Disabled == 1,
+              "quarantined GPU skips warm restart and fails closed");
+        EpiW5Close();
+    }
+
+    // 8. Recovery skipped cleanly when ResetState != EpiRunning (stopping/suspended) or STATUS_CANCELLED.
+    {
+        GMU_TEST S; GMU_P1_TRACE G; GMU_H1_WORK H; GMU_P2_CTX X = {};
+        ResetOwnerMock(&S, &G, &H, &X);
+        g_WakeCtx = &X;
+        g_OnWake = OwnerWakeExecute;
+        g_RecoverEnabled = TRUE;
+        g_MockSkipRecovery = TRUE; // simulates ResetState != EpiRunning (EpiStopping / EpiSuspended)
+        EpiW5Open();
+
+        EPI_WDDM W = {};
+        EPI_DMA_SUB sub = {};
+        sub.DmaVa = 0x4000ULL; sub.End = 16; sub.Kind = EPI_DMA_RENDER; sub.RootOffset = 0x22334000ULL;
+
+        g_MockNow = 700ULL * 10000000ULL;
+        g_MockFsr = 0x80000402UL;
+        CHECK(EpiW5Execute(&W, &sub) == STATUS_IO_DEVICE_ERROR, "fault during stopping/suspended returns error");
+        CHECK(g_RecoverCalls == 0 && W.W5.Recoveries == 0 && W.W5.RecoveryFails == 0 &&
+              W.W5.RecoveryRateLimited == 0 && W.W5Recovery.Count == 0 && W.W5.Disabled == 1,
+              "recovery skipped cleanly when ResetState != EpiRunning");
+
+        // TOCTOU race: skip check passed, then EpiWarmRestartFromWorker returns STATUS_DEVICE_BUSY.
+        W = {};
+        g_MockSkipRecovery = FALSE;
+        g_RecoverRet = STATUS_DEVICE_BUSY;
+        CHECK(EpiW5Execute(&W, &sub) == STATUS_IO_DEVICE_ERROR, "TOCTOU busy returns error");
+        CHECK(g_RecoverCalls == 1 && W.W5.Recoveries == 0 && W.W5.RecoveryFails == 0 &&
+              W.W5.RecoveryRateLimited == 0 && W.W5Recovery.Count == 0 && W.W5.Disabled == 1,
+              "STATUS_DEVICE_BUSY skips recovery cleanly without consuming rate limit");
+
+        // Non-recoverable STATUS_CANCELLED (external mailbox Close during StopDevice/D3): never attempts recovery.
+        W = {};
+        g_RecoverCalls = 0;
+        g_RecoverRet = STATUS_SUCCESS;
+        g_OnWake = []() {
+            EPI_W5_JOB job = {};
+            if (EpiW5Take(&job)) { EpiW5Close(); }
+        };
+        CHECK(EpiW5Execute(&W, &sub) == STATUS_CANCELLED, "external close returns STATUS_CANCELLED");
+        CHECK(g_RecoverCalls == 0 && W.W5.Recoveries == 0 && W.W5.RecoveryFails == 0 && W.W5.Disabled == 1,
+              "STATUS_CANCELLED does not trigger auto-recovery");
+        EpiW5Close();
     }
 
     if (g_Fails == 0) { printf("w5_test: ALL PASS\n"); return 0; }

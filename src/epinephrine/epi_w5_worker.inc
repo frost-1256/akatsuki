@@ -48,6 +48,9 @@ VOID EpiW5Complete(const EPI_W5_JOB* Job)
         g_W5Request->Job.Status = (Job != NULL && Job->Status != STATUS_PENDING) ? Job->Status : STATUS_UNSUCCESSFUL;
         g_W5Request->Job.GpuUs = (Job != NULL) ? Job->GpuUs : 0;
         g_W5Request->Job.CpProtect = (Job != NULL) ? Job->CpProtect : 0;
+        g_W5Request->Job.FaultFsr = (Job != NULL) ? Job->FaultFsr : 0;
+        g_W5Request->Job.FaultFsynr0 = (Job != NULL) ? Job->FaultFsynr0 : 0;
+        g_W5Request->Job.FaultAddr = (Job != NULL) ? Job->FaultAddr : 0;
         KeSetEvent(&g_W5Request->Done, 0, FALSE);
         g_W5Request = NULL;
         g_W5Taken = FALSE;
@@ -117,6 +120,90 @@ static VOID EpiRenderDropped(_Inout_ EPI_WDDM* W, _Inout_opt_ EPI_RENDER_STATE* 
     InterlockedIncrement(&State->Dropped);
 }
 
+#ifndef EPI_W5_GPU_QUARANTINED
+#define EPI_W5_GPU_QUARANTINED() FALSE
+#endif
+#ifndef EPI_W5_SKIP_RECOVERY
+#define EPI_W5_SKIP_RECOVERY(W) FALSE
+#endif
+#ifndef EPI_W5_RECOVER_GPU
+#define EPI_W5_RECOVER_GPU(W, OutWarm) STATUS_NOT_SUPPORTED
+#endif
+
+static BOOLEAN EpiW5IsRecoverableFault(NTSTATUS Status)
+{
+    return (Status == STATUS_IO_DEVICE_ERROR ||
+            Status == STATUS_ACCESS_VIOLATION ||
+            Status == STATUS_IO_TIMEOUT) ? TRUE : FALSE;
+}
+
+static VOID EpiW5RecoveryRatePrune(_Inout_ EPI_W5_RECOVERY_STATE* R, ULONGLONG Now)
+{
+    ULONG kept = 0;
+    for (ULONG i = 0; i < R->Count && i < EPI_W5_RECOVER_MAX_COUNT; ++i)
+    {
+        if (Now >= R->Window[i] && (Now - R->Window[i]) < EPI_W5_RECOVER_WINDOW_100NS)
+        {
+            R->Window[kept++] = R->Window[i];
+        }
+    }
+    R->Count = kept;
+}
+
+static BOOLEAN EpiW5RecoveryRateCanProceed(_Inout_ EPI_W5_RECOVERY_STATE* R, ULONGLONG Now)
+{
+    EpiW5RecoveryRatePrune(R, Now);
+    return (R->Count < EPI_W5_RECOVER_MAX_COUNT) ? TRUE : FALSE;
+}
+
+static VOID EpiW5RecoveryRateRecord(_Inout_ EPI_W5_RECOVERY_STATE* R, ULONGLONG Now)
+{
+    EpiW5RecoveryRatePrune(R, Now);
+    if (R->Count < EPI_W5_RECOVER_MAX_COUNT)
+    {
+        R->Window[R->Count++] = Now;
+    }
+}
+
+// Worker-context automatic warm-restart recovery after a recoverable W-5a user-IB fault.
+// Runs ON the WDDM worker thread (never waits on WorkerIdle). Rate-limited to 3 recoveries
+// in any 60-second window; fails closed cleanly to CPU/WARP with W->W5.Disabled = 1 otherwise.
+static VOID EpiW5TryRecover(_Inout_ EPI_WDDM* W, NTSTATUS Status)
+{
+    if (!EpiW5IsRecoverableFault(Status)) { return; }
+    if (EPI_W5_SKIP_RECOVERY(W)) { return; }
+    if (EPI_W5_GPU_QUARANTINED())
+    {
+        InterlockedIncrement(reinterpret_cast<volatile LONG*>(&W->W5.RecoveryFails));
+        return;
+    }
+    ULONGLONG qpc = 0;
+    const ULONGLONG now = KeQueryInterruptTimePrecise(&qpc);
+    if (!EpiW5RecoveryRateCanProceed(&W->W5Recovery, now))
+    {
+        InterlockedIncrement(reinterpret_cast<volatile LONG*>(&W->W5.RecoveryRateLimited));
+        return;
+    }
+
+    NTSTATUS warm = STATUS_NOT_FOUND;
+    const NTSTATUS rec = EPI_W5_RECOVER_GPU(W, &warm);
+    if (rec == STATUS_DEVICE_BUSY || rec == STATUS_NOT_SUPPORTED)
+    {
+        // Adapter is stopping, suspended, exiting, or in Deep Standby (or host test without recovery wired).
+        return;
+    }
+    EpiW5RecoveryRateRecord(&W->W5Recovery, now);
+    W->W5YieldAfterRecover = TRUE;
+    if (NT_SUCCESS(rec) && NT_SUCCESS(warm))
+    {
+        InterlockedIncrement(reinterpret_cast<volatile LONG*>(&W->W5.Recoveries));
+    }
+    else
+    {
+        InterlockedIncrement(reinterpret_cast<volatile LONG*>(&W->W5.RecoveryFails));
+    }
+}
+
 // Executes a user-mode virtual render command buffer (PM4 IB1) on the GPU owner thread when W-5a is open.
 // STATUS_SUCCESS: the GPU owner executed the IB1 to the end. Any other status: it did not run, or it failed.
 static NTSTATUS EpiW5Execute(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
@@ -163,6 +250,7 @@ static NTSTATUS EpiW5Execute(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
     req.Job.SubmissionFenceId = S->Fence;
     req.Job.Flags = 0;
     req.Job.Status = STATUS_PENDING;
+    req.Job.ProcessId = S->ProcessId;
 
     KeAcquireSpinLock(&g_W5Lock, &irql);
     const BOOLEAN queued = g_W5Open && g_W5Request == NULL;
@@ -190,5 +278,15 @@ static NTSTATUS EpiW5Execute(_Inout_ EPI_WDDM* W, _In_ const EPI_DMA_SUB* S)
 
     InterlockedIncrement(reinterpret_cast<volatile LONG*>(&W->W5.Failed));
     InterlockedExchange(reinterpret_cast<volatile LONG*>(&W->W5.Disabled), 1);
+    W->W5.LastFaultStatus = static_cast<ULONG>(req.Job.Status);
+    W->W5.LastFaultPid = S->ProcessId;
+    W->W5.LastFaultContextId = S->ContextId;
+    W->W5.LastFaultFence = S->Fence;
+    W->W5.LastFaultFsr = req.Job.FaultFsr;
+    W->W5.LastFaultFsynr0 = req.Job.FaultFsynr0;
+    W->W5.LastFaultCpProtect = req.Job.CpProtect;
+    W->W5.LastFaultAddrLo = static_cast<ULONG>(req.Job.FaultAddr);
+    W->W5.LastFaultAddrHi = static_cast<ULONG>(req.Job.FaultAddr >> 32);
+    EpiW5TryRecover(W, req.Job.Status);
     return req.Job.Status;
 }

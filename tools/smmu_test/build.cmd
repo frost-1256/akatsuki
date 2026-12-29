@@ -87,4 +87,8 @@ if not "%errorlevel%"=="0" exit /b 1
 cl /nologo /EHsc /W4 /WX /std:c++17 /I"%~dp0." /Fo"%OUT%\\" /Fe"%OUT%\profile_test.exe" "%~dp0profile_test.cxx"
 if not "%errorlevel%"=="0" exit /b 1
 "%OUT%\profile_test.exe"
+if not "%errorlevel%"=="0" exit /b 1
+cl /nologo /EHsc /W4 /WX /std:c++17 /I"%~dp0." /Fo"%OUT%\\" /Fe"%OUT%\turnip_zombie_test.exe" "%~dp0turnip_zombie_test.cxx"
+if not "%errorlevel%"=="0" exit /b 1
+"%OUT%\turnip_zombie_test.exe"
 exit /b %errorlevel%

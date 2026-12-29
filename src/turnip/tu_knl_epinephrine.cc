@@ -22,6 +22,7 @@
 #include "tu_cs.h"
 #include "tu_device.h"
 #include "tu_knl.h"
+#include "tu_knl_epinephrine_zombie.h"
 #include "tu_queue.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -135,6 +136,9 @@ struct epi_physical_device {
    bool has_kmd_gpu_info;
 };
 
+#define EPI_ZOMBIE_MAX_COUNT 256u
+#define EPI_ZOMBIE_MAX_BYTES (128ull << 20)
+
 struct epi_device {
    D3DKMT_HANDLE hAdapter;
    D3DKMT_HANDLE hDevice;
@@ -145,7 +149,11 @@ struct epi_device {
    D3DKMT_HANDLE hRenderFence;
    volatile uint64_t *render_fence_cpu;
    uint64_t render_fence_val;
+   int32_t gpu_fence_broken;
+   int32_t zombie_count_hint;
    mtx_t submit_mutex;
+   mtx_t zombie_mutex;
+   struct epi_zombie_queue zombies;
 };
 
 struct epi_submit_entry {
@@ -179,6 +187,92 @@ static inline void
 epi_memory_barrier(void)
 {
    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+static inline uint64_t
+epi_read_completed_fence(const struct epi_device *edev)
+{
+   if (!edev->render_fence_cpu)
+      return 0;
+   uint64_t v = *edev->render_fence_cpu;
+   epi_memory_barrier();
+   return v;
+}
+
+static void
+epi_destroy_alloc_now(struct epi_device *edev, D3DKMT_HANDLE hAlloc, bool mapped)
+{
+   if (!edev || !hAlloc)
+      return;
+   if (mapped) {
+      D3DKMT_UNLOCK2 ul = {};
+      ul.hDevice = edev->hDevice;
+      ul.hAllocation = hAlloc;
+      D3DKMTUnlock2(&ul);
+   }
+   D3DKMT_EVICT ev = {};
+   ev.hDevice = edev->hDevice;
+   ev.NumAllocations = 1;
+   ev.AllocationList = &hAlloc;
+   D3DKMTEvict(&ev);
+
+   D3DKMT_DESTROYALLOCATION2 da = {};
+   da.hDevice = edev->hDevice;
+   da.phAllocationList = &hAlloc;
+   da.AllocationCount = 1;
+   D3DKMTDestroyAllocation2(&da);
+}
+
+static bool
+epi_has_zombies(struct epi_device *edev)
+{
+   if (!edev)
+      return false;
+   mtx_lock(&edev->zombie_mutex);
+   bool has = edev->zombies.count > 0;
+   mtx_unlock(&edev->zombie_mutex);
+   return has;
+}
+
+static VkResult
+epi_wait_fence_val(struct epi_device *edev, uint64_t val, uint64_t abs_timeout_ns);
+
+/* Reaps deferred BOs whose GPU fence has completed. When wait_all is false,
+ * this is non-blocking and lock-free whenever no zombies are pending.
+ */
+static void
+epi_reap_zombies(struct epi_device *edev, bool wait_all)
+{
+   if (!edev || p_atomic_read(&edev->gpu_fence_broken) != 0)
+      return;
+   if (!wait_all && p_atomic_read(&edev->zombie_count_hint) == 0)
+      return;
+
+   if (wait_all) {
+      mtx_lock(&edev->zombie_mutex);
+      const struct epi_zombie_bo *tail = epi_zombie_queue_peek_tail(&edev->zombies);
+      const uint64_t target = tail ? tail->fence : 0;
+      mtx_unlock(&edev->zombie_mutex);
+      if (target == 0)
+         return;
+      if (epi_wait_fence_val(edev, target, UINT64_MAX) != VK_SUCCESS)
+         return;
+   }
+
+   struct epi_zombie_bo batch[32];
+   for (;;) {
+      const uint64_t completed = epi_read_completed_fence(edev);
+      mtx_lock(&edev->zombie_mutex);
+      size_t n = epi_zombie_queue_pop_completed(&edev->zombies, completed, batch, ARRAY_SIZE(batch));
+      p_atomic_set(&edev->zombie_count_hint, (int32_t)edev->zombies.count);
+      mtx_unlock(&edev->zombie_mutex);
+      if (n == 0)
+         break;
+      for (size_t i = 0; i < n; ++i)
+         epi_destroy_alloc_now(edev, (D3DKMT_HANDLE)batch[i].hAlloc, batch[i].mapped);
+      if (n < ARRAY_SIZE(batch))
+         break;
+   }
 }
 
 static VkResult
@@ -449,6 +543,8 @@ epi_device_init(struct tu_device *dev)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    mtx_init(&edev->submit_mutex, mtx_plain);
+   mtx_init(&edev->zombie_mutex, mtx_plain);
+   epi_zombie_queue_init(&edev->zombies);
 
    D3DKMT_OPENADAPTERFROMLUID oa = {};
    oa.AdapterLuid = epdev->adapter_luid;
@@ -538,6 +634,8 @@ fail:
       D3DKMT_CLOSEADAPTER ca = { edev->hAdapter };
       D3DKMTCloseAdapter(&ca);
    }
+   epi_zombie_queue_fini(&edev->zombies);
+   mtx_destroy(&edev->zombie_mutex);
    mtx_destroy(&edev->submit_mutex);
    vk_free(&dev->vk.alloc, edev);
    return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
@@ -550,8 +648,31 @@ epi_device_finish(struct tu_device *dev)
    if (!edev)
       return;
 
-   if (edev->render_fence_val > 0)
-      (void)epi_wait_fence_val(edev, edev->render_fence_val, UINT64_MAX);
+   mtx_lock(&edev->submit_mutex);
+   const uint64_t final_fence = edev->render_fence_val;
+   const bool fence_broken = (p_atomic_read(&edev->gpu_fence_broken) != 0);
+   mtx_unlock(&edev->submit_mutex);
+
+   bool gpu_idle = !fence_broken;
+   if (gpu_idle && final_fence > 0) {
+      if (epi_wait_fence_val(edev, final_fence, UINT64_MAX) != VK_SUCCESS)
+         gpu_idle = false;
+   }
+
+   if (gpu_idle) {
+      struct epi_zombie_bo batch[32];
+      for (;;) {
+         mtx_lock(&edev->zombie_mutex);
+         size_t n = epi_zombie_queue_pop_all(&edev->zombies, batch, ARRAY_SIZE(batch));
+         p_atomic_set(&edev->zombie_count_hint, (int32_t)edev->zombies.count);
+         mtx_unlock(&edev->zombie_mutex);
+         if (n == 0)
+            break;
+         for (size_t i = 0; i < n; ++i)
+            epi_destroy_alloc_now(edev, (D3DKMT_HANDLE)batch[i].hAlloc, batch[i].mapped);
+      }
+   }
+   epi_zombie_queue_fini(&edev->zombies);
 
    if (edev->hRenderFence) {
       D3DKMT_DESTROYSYNCHRONIZATIONOBJECT ds = { edev->hRenderFence };
@@ -573,6 +694,7 @@ epi_device_finish(struct tu_device *dev)
       D3DKMT_CLOSEADAPTER ca = { edev->hAdapter };
       D3DKMTCloseAdapter(&ca);
    }
+   mtx_destroy(&edev->zombie_mutex);
    mtx_destroy(&edev->submit_mutex);
    vk_free(&dev->vk.alloc, edev);
    dev->epi_dev = NULL;
@@ -672,6 +794,8 @@ epi_bo_init(struct tu_device *dev, struct vk_object_base *base,
    if (!bo)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   epi_reap_zombies(edev, false);
+
    struct epi_alloc_desc desc = {};
    desc.magic = EPI_ALLOC_MAGIC;
    /* Uncached aperture-only memory, so the 128 MB contiguous VidMem stays free for scanout primaries. */
@@ -682,77 +806,96 @@ epi_bo_init(struct tu_device *dev, struct vk_object_base *base,
    desc.format = D3DDDIFMT_A8R8G8B8;
    desc.size_bytes = (uint32_t)alloc_size;
 
-   D3DDDI_ALLOCATIONINFO2 ai = {};
-   ai.pPrivateDriverData = &desc;
-   ai.PrivateDriverDataSize = sizeof(desc);
+   D3DKMT_HANDLE hAlloc = 0;
+   D3DGPU_VIRTUAL_ADDRESS mapped_va = 0;
+   VkResult fail_res = VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
-   D3DKMT_CREATEALLOCATION ca = {};
-   ca.hDevice = edev->hDevice;
-   ca.NumAllocations = 1;
-   ca.pAllocationInfo2 = &ai;
-   NTSTATUS st = D3DKMTCreateAllocation2(&ca);
-   if (!NT_SUCCESS(st)) {
-      mesa_loge("epinephrine: CreateAllocation2(%llu, %s) failed 0x%08x",
-                (unsigned long long)alloc_size, name ? name : "", (unsigned)st);
-      vk_free(&dev->vk.alloc, bo);
-      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   for (int attempt = 0; attempt < 2; ++attempt) {
+      D3DDDI_ALLOCATIONINFO2 ai = {};
+      ai.pPrivateDriverData = &desc;
+      ai.PrivateDriverDataSize = sizeof(desc);
+
+      D3DKMT_CREATEALLOCATION ca = {};
+      ca.hDevice = edev->hDevice;
+      ca.NumAllocations = 1;
+      ca.pAllocationInfo2 = &ai;
+      NTSTATUS st = D3DKMTCreateAllocation2(&ca);
+      if (!NT_SUCCESS(st)) {
+         if (attempt == 0 && epi_has_zombies(edev)) {
+            epi_reap_zombies(edev, true);
+            continue;
+         }
+         mesa_loge("epinephrine: CreateAllocation2(%llu, %s) failed 0x%08x",
+                   (unsigned long long)alloc_size, name ? name : "", (unsigned)st);
+         fail_res = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         break;
+      }
+
+      hAlloc = ai.hAllocation;
+
+      D3DDDI_MAKERESIDENT mr = {};
+      mr.hPagingQueue = edev->hPagingQueue;
+      mr.NumAllocations = 1;
+      mr.AllocationList = &hAlloc;
+      mr.Flags.MustSucceed = 1;
+      st = D3DKMTMakeResident(&mr);
+      if (st == STATUS_PENDING || (NT_SUCCESS(st) && mr.PagingFenceValue > 0))
+         st = epi_wait_paging_fence(edev, mr.PagingFenceValue);
+      if (!NT_SUCCESS(st)) {
+         D3DKMT_DESTROYALLOCATION2 da = {};
+         da.hDevice = edev->hDevice;
+         da.phAllocationList = &hAlloc;
+         da.AllocationCount = 1;
+         D3DKMTDestroyAllocation2(&da);
+         hAlloc = 0;
+         if (attempt == 0 && epi_has_zombies(edev)) {
+            epi_reap_zombies(edev, true);
+            continue;
+         }
+         mesa_loge("epinephrine: MakeResident(%s) failed 0x%08x", name ? name : "", (unsigned)st);
+         fail_res = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         break;
+      }
+
+      D3DDDI_MAPGPUVIRTUALADDRESS m = {};
+      m.hPagingQueue = edev->hPagingQueue;
+      m.hAllocation = hAlloc;
+      m.BaseAddress = client_iova;
+      if (client_iova == 0 && (flags & TU_BO_ALLOC_REPLAYABLE)) {
+         m.MinimumAddress = 0x100000000ull;
+         m.MaximumAddress = (1ull << 36) - 65536ull;
+      }
+      m.SizeInPages = alloc_size / 4096ull;
+      m.Protection.Write = (flags & TU_BO_ALLOC_GPU_READ_ONLY) ? 0u : 1u;
+      st = D3DKMTMapGpuVirtualAddress(&m);
+      if (st == STATUS_PENDING || (NT_SUCCESS(st) && m.PagingFenceValue > 0))
+         st = epi_wait_paging_fence(edev, m.PagingFenceValue);
+      if (!NT_SUCCESS(st) || m.VirtualAddress == 0) {
+         epi_destroy_alloc_now(edev, hAlloc, false);
+         hAlloc = 0;
+         if (attempt == 0 && epi_has_zombies(edev)) {
+            epi_reap_zombies(edev, true);
+            continue;
+         }
+         mesa_loge("epinephrine: MapGpuVirtualAddress(%s, base=0x%llx) failed 0x%08x",
+                   name ? name : "", (unsigned long long)client_iova, (unsigned)st);
+         fail_res = client_iova ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS
+                                : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         break;
+      }
+
+      mapped_va = m.VirtualAddress;
+      break;
    }
 
-   D3DKMT_HANDLE hAlloc = ai.hAllocation;
-
-   D3DDDI_MAKERESIDENT mr = {};
-   mr.hPagingQueue = edev->hPagingQueue;
-   mr.NumAllocations = 1;
-   mr.AllocationList = &hAlloc;
-   mr.Flags.MustSucceed = 1;
-   st = D3DKMTMakeResident(&mr);
-   if (st == STATUS_PENDING || (NT_SUCCESS(st) && mr.PagingFenceValue > 0))
-      st = epi_wait_paging_fence(edev, mr.PagingFenceValue);
-   if (!NT_SUCCESS(st)) {
-      mesa_loge("epinephrine: MakeResident(%s) failed 0x%08x", name ? name : "", (unsigned)st);
-      D3DKMT_DESTROYALLOCATION2 da = {};
-      da.hDevice = edev->hDevice;
-      da.phAllocationList = &hAlloc;
-      da.AllocationCount = 1;
-      D3DKMTDestroyAllocation2(&da);
+   if (!hAlloc || !mapped_va) {
       vk_free(&dev->vk.alloc, bo);
-      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-   }
-
-   D3DDDI_MAPGPUVIRTUALADDRESS m = {};
-   m.hPagingQueue = edev->hPagingQueue;
-   m.hAllocation = hAlloc;
-   m.BaseAddress = client_iova;
-   if (client_iova == 0 && (flags & TU_BO_ALLOC_REPLAYABLE)) {
-      m.MinimumAddress = 0x100000000ull;
-      m.MaximumAddress = (1ull << 36) - 65536ull;
-   }
-   m.SizeInPages = alloc_size / 4096ull;
-   m.Protection.Write = (flags & TU_BO_ALLOC_GPU_READ_ONLY) ? 0u : 1u;
-   st = D3DKMTMapGpuVirtualAddress(&m);
-   if (st == STATUS_PENDING || (NT_SUCCESS(st) && m.PagingFenceValue > 0))
-      st = epi_wait_paging_fence(edev, m.PagingFenceValue);
-   if (!NT_SUCCESS(st) || m.VirtualAddress == 0) {
-      mesa_loge("epinephrine: MapGpuVirtualAddress(%s, base=0x%llx) failed 0x%08x",
-                name ? name : "", (unsigned long long)client_iova, (unsigned)st);
-      D3DKMT_EVICT ev = {};
-      ev.hDevice = edev->hDevice;
-      ev.NumAllocations = 1;
-      ev.AllocationList = &hAlloc;
-      D3DKMTEvict(&ev);
-      D3DKMT_DESTROYALLOCATION2 da = {};
-      da.hDevice = edev->hDevice;
-      da.phAllocationList = &hAlloc;
-      da.AllocationCount = 1;
-      D3DKMTDestroyAllocation2(&da);
-      vk_free(&dev->vk.alloc, bo);
-      return vk_error(dev, client_iova ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS
-                                       : VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return vk_error(dev, fail_res);
    }
 
    bo->gem_handle = hAlloc;
    bo->size = alloc_size;
-   bo->iova = m.VirtualAddress;
+   bo->iova = mapped_va;
    bo->map = NULL;
    bo->name = name;
    bo->refcnt = 1;
@@ -852,29 +995,63 @@ epi_bo_finish(struct tu_device *dev, struct tu_bo *bo)
       return;
 
    struct epi_device *edev = static_cast<struct epi_device *>(dev->epi_dev);
-   if (edev && bo->gem_handle) {
-      if (bo->map) {
-         D3DKMT_UNLOCK2 ul = {};
-         ul.hDevice = edev->hDevice;
-         ul.hAllocation = bo->gem_handle;
-         D3DKMTUnlock2(&ul);
-         bo->map = NULL;
-      }
-      D3DKMT_HANDLE hAlloc = bo->gem_handle;
-      D3DKMT_EVICT ev = {};
-      ev.hDevice = edev->hDevice;
-      ev.NumAllocations = 1;
-      ev.AllocationList = &hAlloc;
-      D3DKMTEvict(&ev);
+   const D3DKMT_HANDLE hAlloc = bo->gem_handle;
+   const uint64_t bo_size = bo->size;
+   const bool mapped = (bo->map != NULL);
+   vk_free(&dev->vk.alloc, bo);
 
-      D3DKMT_DESTROYALLOCATION2 da = {};
-      da.hDevice = edev->hDevice;
-      da.phAllocationList = &hAlloc;
-      da.AllocationCount = 1;
-      D3DKMTDestroyAllocation2(&da);
+   if (!edev || !hAlloc)
+      return;
+
+   /* D3DKMTSubmitCommand has no allocation list under WDDM 2.3 GpuMmu, so VidMm
+    * unmaps Level-3 PTEs immediately on Evict/DestroyAllocation2. Snapshot the
+    * latest submitted fence under submit_mutex and defer teardown until the GPU
+    * completes it, preventing premature SMMU translation faults with zero stall.
+    */
+   mtx_lock(&edev->submit_mutex);
+   const uint64_t pending_fence = edev->render_fence_val;
+   const bool fence_broken = (p_atomic_read(&edev->gpu_fence_broken) != 0);
+   mtx_unlock(&edev->submit_mutex);
+
+   if (fence_broken)
+      return;
+
+   const uint64_t completed = epi_read_completed_fence(edev);
+   if (pending_fence == 0 || completed >= pending_fence) {
+      epi_destroy_alloc_now(edev, hAlloc, mapped);
+      epi_reap_zombies(edev, false);
+      return;
    }
 
-   vk_free(&dev->vk.alloc, bo);
+   struct epi_zombie_bo ready[32];
+   size_t ready_n = 0;
+   bool pushed = false;
+   uint64_t pressure_fence = 0;
+
+   mtx_lock(&edev->zombie_mutex);
+   ready_n = epi_zombie_queue_pop_completed(&edev->zombies, completed, ready, ARRAY_SIZE(ready));
+   pushed = epi_zombie_queue_push(&edev->zombies, (uint32_t)hAlloc, pending_fence, bo_size, mapped);
+   p_atomic_set(&edev->zombie_count_hint, (int32_t)edev->zombies.count);
+   if (pushed)
+      (void)epi_zombie_queue_needs_pressure_wait(&edev->zombies,
+                                                 EPI_ZOMBIE_MAX_COUNT,
+                                                 EPI_ZOMBIE_MAX_BYTES,
+                                                 &pressure_fence);
+   mtx_unlock(&edev->zombie_mutex);
+
+   for (size_t i = 0; i < ready_n; ++i)
+      epi_destroy_alloc_now(edev, (D3DKMT_HANDLE)ready[i].hAlloc, ready[i].mapped);
+
+   if (!pushed) {
+      if (epi_wait_fence_val(edev, pending_fence, UINT64_MAX) == VK_SUCCESS)
+         epi_destroy_alloc_now(edev, hAlloc, mapped);
+      return;
+   }
+
+   if (pressure_fence > 0) {
+      if (epi_wait_fence_val(edev, pressure_fence, UINT64_MAX) == VK_SUCCESS)
+         epi_reap_zombies(edev, false);
+   }
 }
 
 static void *
@@ -1062,6 +1239,10 @@ epi_queue_submit(struct tu_queue *queue, void *_submit,
    if (count > 0 || bind_count == 0) {
       struct epi_submit_entry *entries =
          static_cast<struct epi_submit_entry *>(sub->entries.data);
+      bool submitted_any = false;
+      NTSTATUS submit_err = 0;
+      uint64_t err_va = 0;
+      uint32_t err_bytes = 0;
 
       for (unsigned i = 0; i < count; ++i) {
          D3DKMT_SUBMITCOMMAND sc = {};
@@ -1071,27 +1252,47 @@ epi_queue_submit(struct tu_queue *queue, void *_submit,
          sc.BroadcastContext[0] = edev->hContext;
          NTSTATUS st = D3DKMTSubmitCommand(&sc);
          if (!NT_SUCCESS(st)) {
+            submit_err = st;
+            err_va = entries[i].gpuva;
+            err_bytes = entries[i].size;
+            break;
+         }
+         submitted_any = true;
+      }
+
+      if (submit_err == 0 || submitted_any) {
+         uint64_t next_fence = edev->render_fence_val + 1;
+         D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 sig = {};
+         sig.ObjectCount = 1;
+         sig.ObjectHandleArray = &edev->hRenderFence;
+         sig.BroadcastContextCount = 1;
+         sig.BroadcastContextArray = &edev->hContext;
+         sig.MonitoredFenceValueArray = &next_fence;
+         NTSTATUS st = D3DKMTSignalSynchronizationObjectFromGpu2(&sig);
+         if (NT_SUCCESS(st)) {
+            edev->render_fence_val = next_fence;
+            fence_val = next_fence;
+         } else {
+            if (submitted_any)
+               p_atomic_set(&edev->gpu_fence_broken, 1);
             mtx_unlock(&edev->submit_mutex);
-            return vk_device_set_lost(&dev->vk, "D3DKMTSubmitCommand(va=0x%llx, bytes=%u) failed 0x%08x",
-                                      (unsigned long long)entries[i].gpuva, entries[i].size, (unsigned)st);
+            if (submit_err != 0)
+               return vk_device_set_lost(&dev->vk, "D3DKMTSubmitCommand(va=0x%llx, bytes=%u) failed 0x%08x",
+                                         (unsigned long long)err_va, err_bytes, (unsigned)submit_err);
+            return vk_device_set_lost(&dev->vk, "D3DKMTSignalSynchronizationObjectFromGpu2 failed 0x%08x",
+                                      (unsigned)st);
          }
       }
 
-      fence_val = ++edev->render_fence_val;
-      D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 sig = {};
-      sig.ObjectCount = 1;
-      sig.ObjectHandleArray = &edev->hRenderFence;
-      sig.BroadcastContextCount = 1;
-      sig.BroadcastContextArray = &edev->hContext;
-      sig.MonitoredFenceValueArray = &fence_val;
-      NTSTATUS st = D3DKMTSignalSynchronizationObjectFromGpu2(&sig);
-      if (!NT_SUCCESS(st)) {
+      if (submit_err != 0) {
          mtx_unlock(&edev->submit_mutex);
-         return vk_device_set_lost(&dev->vk, "D3DKMTSignalSynchronizationObjectFromGpu2 failed 0x%08x",
-                                   (unsigned)st);
+         return vk_device_set_lost(&dev->vk, "D3DKMTSubmitCommand(va=0x%llx, bytes=%u) failed 0x%08x",
+                                   (unsigned long long)err_va, err_bytes, (unsigned)submit_err);
       }
    }
    mtx_unlock(&edev->submit_mutex);
+
+   epi_reap_zombies(edev, false);
 
    p_atomic_set(&queue->fence, (int)(uint32_t)fence_val);
 
@@ -1202,16 +1403,20 @@ epi_sparse_vma_finish(struct tu_device *device, struct tu_sparse_vma *vma)
    if (edev) {
       mtx_lock(&edev->submit_mutex);
       uint64_t fv = edev->render_fence_val;
+      bool fence_broken = (p_atomic_read(&edev->gpu_fence_broken) != 0);
       mtx_unlock(&edev->submit_mutex);
 
-      if (fv > 0)
-         (void)epi_wait_fence_val(edev, fv, UINT64_MAX);
+      VkResult wr = VK_SUCCESS;
+      if (!fence_broken && fv > 0)
+         wr = epi_wait_fence_val(edev, fv, UINT64_MAX);
 
-      D3DKMT_FREEGPUVIRTUALADDRESS f = {};
-      f.hAdapter = edev->hAdapter;
-      f.BaseAddress = vma->epi.iova;
-      f.Size = vma->epi.size;
-      D3DKMTFreeGpuVirtualAddress(&f);
+      if (!fence_broken && wr == VK_SUCCESS) {
+         D3DKMT_FREEGPUVIRTUALADDRESS f = {};
+         f.hAdapter = edev->hAdapter;
+         f.BaseAddress = vma->epi.iova;
+         f.Size = vma->epi.size;
+         D3DKMTFreeGpuVirtualAddress(&f);
+      }
    }
 
    vma->epi.iova = 0;
