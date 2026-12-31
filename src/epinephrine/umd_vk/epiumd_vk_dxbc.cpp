@@ -410,3 +410,61 @@ bool EpiVkCompileShader(const EpiVkShaderSource& src, const EpiVkShaderVariant& 
         snprintf(errBuf, errBufSize, "%s (dwords=%u)", log.text[0] ? log.text : "unknown error", (UINT)src.code.size());
     return ok;
 }
+
+static bool CompileContainerToSpirv(EpiVkStage stage, const void* dxbcBytes, size_t dxbcSize,
+                                    const EpiVkShaderCaps& caps, EpiVkCompiledShader* out)
+{
+    if (!dxbcBytes || dxbcSize < 32u) {
+        util::Logger::err("invalid container");
+        return false;
+    }
+    dxbc::Converter::Options convOpts = {};
+    convOpts.includeDebugNames = false;
+    convOpts.boundCheckShaderIo = true;
+    convOpts.lowerIcb = false;
+    auto irOpt = dxbc::compileShaderToIr(dxbcBytes, dxbcSize, convOpts);
+    if (!irOpt) return false;
+    ir::Builder& builder = *irOpt;
+
+    const ir::CompileOptions options = LegalizeOptions(caps);
+    ir::legalizeIr(builder, options);
+
+    {
+        ir::LowerIoPass pass(builder);
+        if (stage == EpiVkStage::Ps) pass.resolveUnwrittenPsOutputs();
+        if (stage != EpiVkStage::Cs) pass.lowerSampleCountToSpecConstant(EPI_VK_SPEC_SAMPLES);
+    }
+
+    EpiVkResourceMapping mapping(stage);
+    mapping.AddKinds(builder);
+
+    spirv::SpirvBuilder::Options spvOpts = {};
+    spvOpts.includeDebugNames = false;
+    spvOpts.maxCbvCount = -1;
+    spvOpts.maxTessFactor = caps.maxTessFactor;
+    spvOpts.supportsZeroInfNanPreserveF32 = caps.szInfNan32;
+    if (caps.independentDenorms && caps.rte32 && caps.denormFlush32) {
+        spvOpts.supportedRoundModesF32 |= ir::RoundMode::eNearestEven;
+        if (caps.rtz32) spvOpts.supportedRoundModesF32 |= ir::RoundMode::eZero;
+        spvOpts.supportedDenormModesF32 |= ir::DenormMode::eFlush;
+        if (caps.denormPreserve32) spvOpts.supportedDenormModesF32 |= ir::DenormMode::ePreserve;
+    }
+
+    spirv::SpirvBuilder spvBuilder(builder, mapping, spvOpts);
+    spvBuilder.buildSpirvBinary();
+    out->spirv = spvBuilder.getSpirvBinary();
+    out->bindings = std::move(mapping.bindings);
+    if (out->spirv.empty()) util::Logger::err("empty SPIR-V");
+    return !out->spirv.empty();
+}
+
+bool EpiVkCompileDxbcContainer(EpiVkStage stage, const void* dxbcBytes, size_t dxbcSize, const EpiVkShaderCaps& caps,
+                               EpiVkCompiledShader* outShader, char* errBuf, size_t errBufSize)
+{
+    *outShader = EpiVkCompiledShader();
+    ErrorLog log;
+    const bool ok = CompileContainerToSpirv(stage, dxbcBytes, dxbcSize, caps, outShader);
+    if (!ok && errBuf && errBufSize)
+        snprintf(errBuf, errBufSize, "%s (bytes=%zu)", log.text[0] ? log.text : "unknown error", dxbcSize);
+    return ok;
+}

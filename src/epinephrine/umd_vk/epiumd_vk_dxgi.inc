@@ -50,6 +50,23 @@ static HRESULT BlitTexture(EpiVkDevice* d, const EpiVkBlit& b)
     const LONG sw = b.srcRect.right - b.srcRect.left, sh = b.srcRect.bottom - b.srcRect.top;
     const LONG dw = b.dstRect.right - b.dstRect.left, dh = b.dstRect.bottom - b.dstRect.top;
     if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return S_OK;
+    if (src->isNv12 || dst->isNv12) {
+        if (!src->isNv12 || !dst->isNv12 || sw != dw || sh != dh) return DXGI_DDI_ERR_UNSUPPORTED;
+        const UINT dm = b.dstSub % dst->mipLevels, dl = b.dstSub / dst->mipLevels;
+        const UINT sm = b.srcSub % src->mipLevels, sl = b.srcSub / src->mipLevels;
+        const bool whole = dst != src && dst->mipLevels * dst->arraySize == 1u && b.dstRect.left == 0 && b.dstRect.top == 0 &&
+                           (UINT)dw == dst->width && (UINT)dh == dst->height;
+        if (!PrepareCopy(d, dst, src, whole)) return d->deviceLost ? D3DDDIERR_DEVICEREMOVED : E_FAIL;
+        const VkImageSubresourceLayers ss = { VK_IMAGE_ASPECT_COLOR_BIT, sm, sl, 1 }, ds = { VK_IMAGE_ASPECT_COLOR_BIT, dm, dl, 1 };
+        const VkImageCopy yc = { ss, { b.srcRect.left, b.srcRect.top, 0 }, ds, { b.dstRect.left, b.dstRect.top, 0 }, { (uint32_t)sw, (uint32_t)sh, 1 } };
+        const VkImageCopy uvc = { ss, { b.srcRect.left / 2, b.srcRect.top / 2, 0 }, ds, { b.dstRect.left / 2, b.dstRect.top / 2, 0 },
+                                  { EpiVkNv12UvDim((uint32_t)sw), EpiVkNv12UvDim((uint32_t)sh), 1 } };
+        d->vk.CmdCopyImage(d->cmd, src->b.img, VK_IMAGE_LAYOUT_GENERAL, dst->b.img, VK_IMAGE_LAYOUT_GENERAL, 1, &yc);
+        d->vk.CmdCopyImage(d->cmd, src->b.nv12UvImg, VK_IMAGE_LAYOUT_GENERAL, dst->b.nv12UvImg, VK_IMAGE_LAYOUT_GENERAL, 1, &uvc);
+        ImageWritten(dst);
+        ++d->cntCopies;
+        return S_OK;
+    }
     const UINT dm = b.dstSub % dst->mipLevels, dl = b.dstSub / dst->mipLevels;
     const UINT sm = b.srcSub % src->mipLevels, sl = b.srcSub / src->mipLevels;
     const bool sameSize = sw == dw && sh == dh;
@@ -204,7 +221,7 @@ static HRESULT PresentOne(EpiVkDevice* d, EpiVkResource* src, EpiVkResource* dst
     // A window without flip model: DXGI hands over its redirection surface, which DWM reads at any time. The copy into
     // it happens in one piece after the GPU is done, and the trailer keeps DWM from reading in the middle of it.
     const bool copy = dst && dst != src && dst->b.hAlloc && !dst->b.blitted && src->b.img && src->samples == 1u &&
-                      dst->fmtInfo.blockBytes == 4u && src->fmtInfo.blockW == 1u;
+                      !src->isNv12 && !dst->isNv12 && dst->fmtInfo.blockBytes == 4u && src->fmtInfo.blockW == 1u;
     EpiVkBltPlacement area = {};
     bool byCpu = false;
     if (copy) {

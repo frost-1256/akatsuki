@@ -141,6 +141,9 @@ static inline EpiVkFormatInfo EpiVkGetFormatInfo(DXGI_FORMAT fmt)
         return { VK_FORMAT_R8G8B8A8_SINT, 1, 1, 4, VK_IMAGE_ASPECT_COLOR_BIT, id, false, false, false };
     case DXGI_FORMAT_A8_UNORM:
         return { VK_FORMAT_R8_UNORM, 1, 1, 1, VK_IMAGE_ASPECT_COLOR_BIT, a8, true, false, false };
+    case DXGI_FORMAT_NV12:
+        // Y plane is R8_UNORM (W x H); UV plane is stored in EpiVkResBody::nv12UvImg as R8G8_UNORM (W/2 x H/2).
+        return { VK_FORMAT_R8_UNORM, 1, 1, 1, VK_IMAGE_ASPECT_COLOR_BIT, id, false, false, false };
     case DXGI_FORMAT_R8_UNORM:
     case DXGI_FORMAT_R8_TYPELESS:
         return { VK_FORMAT_R8_UNORM, 1, 1, 1, VK_IMAGE_ASPECT_COLOR_BIT, id, false, false, false };
@@ -292,6 +295,8 @@ static inline EpiVkFormatInfo EpiVkGetFormatInfo(DXGI_FORMAT fmt)
         return { VK_FORMAT_UNDEFINED, 1, 1, 4, VK_IMAGE_ASPECT_COLOR_BIT, id, false, false, false };
     }
 }
+
+static inline bool EpiVkIsNv12(DXGI_FORMAT fmt) { return fmt == DXGI_FORMAT_NV12; }
 
 // Names for reading one aspect of a depth buffer. Such a view is never a depth buffer itself.
 static inline bool EpiVkIsDepthReadFormat(DXGI_FORMAT f)
@@ -474,6 +479,7 @@ static inline uint32_t EpiVkSparseMutableFormatList(DXGI_FORMAT fmt, VkFormat ou
 // Requires power-of-2 texel/block byte size (64 KiB tile divisibility) and single-plane Turnip TILE6_3 layout.
 static inline bool EpiVkFormatSupportsTiled(DXGI_FORMAT fmt)
 {
+    if (EpiVkIsNv12(fmt)) return false;
     const EpiVkFormatInfo f = EpiVkGetFormatInfo(fmt);
     if (f.vkFmt == VK_FORMAT_UNDEFINED || EpiVkIsTypelessFormat(fmt) || EpiVkIsDepthReadFormat(fmt)) return false;
     if (f.blockBytes != 1u && f.blockBytes != 2u && f.blockBytes != 4u && f.blockBytes != 8u && f.blockBytes != 16u) {
@@ -488,6 +494,7 @@ static inline bool EpiVkFormatSupportsTiled(DXGI_FORMAT fmt)
 static inline bool EpiVkFormatSupportsTypedUavLoad(DXGI_FORMAT fmt, VkFormatFeatureFlags imgFeats,
                                                    VkFormatFeatureFlags bufFeats, bool hasReadWithoutFormat)
 {
+    if (EpiVkIsNv12(fmt)) return false;
     const EpiVkFormatInfo f = EpiVkGetFormatInfo(fmt);
     if (f.vkFmt == VK_FORMAT_UNDEFINED || f.isA8 || f.isSrgb || EpiVkIsTypelessFormat(fmt)) return false;
     if (f.aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) return false;
@@ -751,6 +758,9 @@ static inline VkFormat EpiVkWithSrgb(VkFormat f)
     return f == VK_FORMAT_R8G8B8A8_UNORM ? VK_FORMAT_R8G8B8A8_SRGB : f == VK_FORMAT_B8G8R8A8_UNORM ? VK_FORMAT_B8G8R8A8_SRGB : f;
 }
 
+static const D3DDDIFORMAT EPI_D3DDDIFMT_NV12 =
+    static_cast<D3DDDIFORMAT>((UINT)'N' | ((UINT)'V' << 8) | ((UINT)'1' << 16) | ((UINT)'2' << 24));
+
 static inline D3DDDIFORMAT EpiVkDdiFormat(DXGI_FORMAT f)
 {
     switch (f) {
@@ -764,6 +774,8 @@ static inline D3DDDIFORMAT EpiVkDdiFormat(DXGI_FORMAT f)
         return D3DDDIFMT_A2B10G10R10;
     case DXGI_FORMAT_R16G16B16A16_FLOAT:
         return D3DDDIFMT_A16B16G16R16F;
+    case DXGI_FORMAT_NV12:
+        return EPI_D3DDDIFMT_NV12;
     default:
         return D3DDDIFMT_UNKNOWN;
     }

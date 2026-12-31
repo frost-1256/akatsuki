@@ -127,6 +127,10 @@ struct EpiVkResBody {
     VkImage img = VK_NULL_HANDLE;
     EpiVkSubAlloc imgAlloc;
     uint64_t imgBytes = 0;
+    // Dual-plane NV12 UV plane (VK_FORMAT_R8G8_UNORM, ceil(W/2) x ceil(H/2), same mips/arrayLayers).
+    VkImage nv12UvImg = VK_NULL_HANDLE;
+    EpiVkSubAlloc nv12UvAlloc;
+    uint64_t nv12UvBytes = 0;
     bool imgReady = false;        // has defined contents and is in VK_IMAGE_LAYOUT_GENERAL
     uint64_t passId = 0;          // render pass that has the image as an attachment
 
@@ -191,6 +195,7 @@ struct EpiVkResource {
     UINT byteStride = 0;
     bool isBuffer = false;
     bool isStaging = false;       // staging texture: linear memory, no image
+    bool isNv12 = false;          // DXGI_FORMAT_NV12: img = Y (R8_UNORM), nv12UvImg = UV (R8G8_UNORM)
     bool isTiled = false;         // D3DWDDM1_3DDI_RESOURCE_MISC_TILED
     bool isTilePool = false;      // D3DWDDM1_3DDI_RESOURCE_MISC_TILE_POOL
     bool msrtssCapable = false;   // created with VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT
@@ -216,6 +221,7 @@ struct EpiVkView {
     UINT baseMip = 0, mipCount = 1;
     UINT baseLayer = 0, layerCount = 1;     // depth slices for render targets and UAVs of 3D textures
     bool readOnlyDepth = false, readOnlyStencil = false;
+    bool isNv12Uv = false;        // UV plane (R8G8_*) view of an NV12 texture
 
     // Buffers
     bool raw = false, structured = false;
@@ -412,6 +418,30 @@ struct EpiVkFrameSlot {
     bool inFlight = false;
 };
 
+#include "epiumd_vk_video_backend.h"
+
+struct EpiVkVpPipeEntry {
+    VkFormat dstFmt = VK_FORMAT_UNDEFINED;
+    bool blend = false;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+};
+
+struct EpiVkVideoState {
+    bool initTried = false;
+    bool ready = false;
+    bool decodeProbed = false;
+    bool decodeEnabled = false;
+    EpiVideoBackend backend;
+    EpiVideoBackendCaps backendCaps;
+    VkShaderModule vs = VK_NULL_HANDLE;
+    VkShaderModule ps = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkSampler sampler = VK_NULL_HANDLE;
+    std::vector<EpiVkShaderBinding> bindings;
+    std::vector<EpiVkVpPipeEntry> pipes;
+};
+
 struct EpiVkDevice {
     ULONG magic = 0x564B5645u; // 'EVKV'
     EpiVkAdapter* adapter = nullptr;
@@ -561,7 +591,10 @@ struct EpiVkDevice {
 
     // Counters for diagnostics
     LONG cntDraws = 0, cntDispatches = 0, cntClears = 0, cntCopies = 0, cntPresents = 0, cntSubmits = 0, cntPipelines = 0,
-         cntPasses = 0, cntStale = 0;
+         cntPasses = 0, cntStale = 0, cntVpBlts = 0;
+
+    // Video Processor / Decoder DDI state (epiumd_vk_video.inc)
+    EpiVkVideoState video;
 };
 
 HRESULT EpiVkCreateDeviceImpl(EpiVkAdapter* a, D3D10DDIARG_CREATEDEVICE* p);

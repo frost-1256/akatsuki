@@ -44,6 +44,12 @@ static bool CreateTilePool(EpiVkDevice* d, EpiVkResource* r);
 static bool CreateTiledBuffer(EpiVkDevice* d, EpiVkResource* r);
 static void ReleaseTiledResource(EpiVkDevice* d, EpiVkResource* r);
 
+template <typename Table, typename Fn> void FillTable(Table* t, Fn stub)
+{
+    void** slots = reinterpret_cast<void**>(t);
+    for (size_t i = 0; i < sizeof(*t) / sizeof(void*); ++i) slots[i] = reinterpret_cast<void*>(stub);
+}
+
 #include "epiumd_vk_cmd.inc"
 #include "epiumd_vk_mem.inc"
 #include "epiumd_vk_query.inc"
@@ -52,6 +58,7 @@ static void ReleaseTiledResource(EpiVkDevice* d, EpiVkResource* r);
 #include "epiumd_vk_tiled.inc"
 #include "epiumd_vk_pipe.inc"
 #include "epiumd_vk_dxgi.inc"
+#include "epiumd_vk_video.inc"
 
 // ---- Vulkan device ----
 
@@ -530,6 +537,7 @@ void APIENTRY VkDestroyDevice(D3D10DDI_HDEVICE hDev)
         for (auto& kv : d->computeCache) DiscardPipeline(d, kv.second);
         d->pipeCache.clear();
         d->computeCache.clear();
+        EpiVkVideoDestroy(d);
         StoreDiscard(d, d->bltStore);
         Discard(d, VK_OBJECT_TYPE_IMAGE, d->bltImg);
         DiscardSubAlloc(d, d->bltImgAlloc);
@@ -568,6 +576,7 @@ void APIENTRY VkDestroyDevice(D3D10DDI_HDEVICE hDev)
 // that cannot be one of these claims any.
 VkSampleCountFlags SampleCounts(EpiVkDevice* d, DXGI_FORMAT fmt)
 {
+    if (EpiVkIsNv12(fmt)) return 0u;
     const EpiVkFormatInfo f = EpiVkGetFormatInfo(fmt);
     if (f.vkFmt == VK_FORMAT_UNDEFINED || f.blockW != 1u || EpiVkIsDepthReadFormat(fmt)) return 0;
     const bool depth = (f.aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
@@ -580,8 +589,20 @@ VkSampleCountFlags SampleCounts(EpiVkDevice* d, DXGI_FORMAT fmt)
 void APIENTRY VkCheckFormatSupport(D3D10DDI_HDEVICE hDev, DXGI_FORMAT fmt, UINT* pSupport)
 {
     EpiVkDevice* d = Dev(hDev);
-    const EpiVkFormatInfo f = EpiVkGetFormatInfo(fmt);
     *pSupport = 0;
+    if (EpiVkIsNv12(fmt)) {
+        const VkFormatFeatureFlags yFf = FormatProps(d, VK_FORMAT_R8_UNORM).optimalTilingFeatures;
+        const VkFormatFeatureFlags uvFf = FormatProps(d, VK_FORMAT_R8G8_UNORM).optimalTilingFeatures;
+        if ((yFf & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) && (uvFf & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
+            // Do not advertise RENDERTARGET on NV12: epiumd_vk exposes dual-plane SRVs, decoder output,
+            // and VideoProcessor input, while NV12 RTV/VPOV output targets are not implemented.
+            *pSupport = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
+                        D3D11_1DDI_FORMAT_SUPPORT_DECODER_OUTPUT |
+                        D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT;
+        }
+        return;
+    }
+    const EpiVkFormatInfo f = EpiVkGetFormatInfo(fmt);
     if (f.vkFmt == VK_FORMAT_UNDEFINED) return;
     const VkFormatProperties p = FormatProps(d, f.vkFmt);
     const VkFormatFeatureFlags img = p.optimalTilingFeatures, buf = p.bufferFeatures;
@@ -633,6 +654,10 @@ void APIENTRY VkCheckFormatSupport(D3D10DDI_HDEVICE hDev, DXGI_FORMAT fmt, UINT*
 void APIENTRY VkCheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDev, DXGI_FORMAT fmt, UINT samples, UINT flags, UINT* pNum)
 {
     EpiVkDevice* d = Dev(hDev);
+    if (EpiVkIsNv12(fmt)) {
+        *pNum = (flags == 0 && samples == 1u) ? 1u : 0u;
+        return;
+    }
     const EpiVkFormatInfo f = EpiVkGetFormatInfo(fmt);
     const bool known = f.vkFmt != VK_FORMAT_UNDEFINED;
     if (flags == D3DWDDM1_3DDI_CHECK_MULTISAMPLE_QUALITY_LEVELS_TILED_RESOURCE) {
@@ -668,12 +693,6 @@ void APIENTRY VkCheckCounterInfo(D3D10DDI_HDEVICE, D3D10DDI_COUNTER_INFO* pInfo)
 void APIENTRY VkCheckDirectFlipSupport(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, D3D10DDI_HRESOURCE, UINT, BOOL* pSup) { *pSup = FALSE; }
 
 // ---- Function tables ----
-
-template <typename Table, typename Fn> void FillTable(Table* t, Fn stub)
-{
-    void** slots = reinterpret_cast<void**>(t);
-    for (size_t i = 0; i < sizeof(*t) / sizeof(void*); ++i) slots[i] = reinterpret_cast<void*>(stub);
-}
 
 #define EPI_VK_STAGE_FUNCS(f, X, S) \
     f->pfn##X##SetShader = VkSetShader<EpiVkStage::S>; \
@@ -926,6 +945,7 @@ HRESULT EpiVkCreateDeviceImpl(EpiVkAdapter* a, D3D10DDIARG_CREATEDEVICE* p)
 
     FillDeviceFuncs(p->pWDDM2_0DeviceFuncs);
     FillDxgiFuncs(p->DXGIBaseDDI.pDXGIDDIBaseFunctions5);
+    if (p->ppfnRetrieveSubObject) *p->ppfnRetrieveSubObject = VkRetrieveSubObject;
     d->ready = true;
     EpiVkLogVerbose("CreateDevice S_OK (Adreno Turnip WDDM 2.0, ctx=%p pq=0x%X)", d->hContext, d->hPagingQueue);
     return S_OK;

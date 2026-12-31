@@ -56,3 +56,7 @@ static const uint32_t EPI_VK_SPEC_SAMPLES = 0u;   // specialization constant: sa
 
 bool EpiVkCompileShader(const EpiVkShaderSource& src, const EpiVkShaderVariant& variant, const EpiVkShaderCaps& caps,
                         EpiVkCompiledShader* outShader, char* errBuf, size_t errBufSize);
+
+// Compiles a raw DXBC container (e.g. compiled offline with fxc.exe) into SPIR-V using the same binding layout.
+bool EpiVkCompileDxbcContainer(EpiVkStage stage, const void* dxbcBytes, size_t dxbcSize, const EpiVkShaderCaps& caps,
+                               EpiVkCompiledShader* outShader, char* errBuf, size_t errBufSize);

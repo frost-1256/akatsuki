@@ -260,6 +260,70 @@ static bool CreateImage(EpiVkDevice* d, EpiVkResource* r)
         EpiVkLog("Unsupported DXGI_FORMAT %u for %ux%u", (UINT)r->format, r->width, r->height);
         return false;
     }
+    if (r->isNv12) {
+        if (r->isTiled || r->samples > 1u || r->dim == D3D10DDIRESOURCE_TEXTURE1D || r->dim == D3D10DDIRESOURCE_TEXTURE3D) {
+            EpiVkLog("CreateImage(NV12) refused: tiled=%d samples=%u dim=%u", (int)r->isTiled, r->samples, (UINT)r->dim);
+            return false;
+        }
+        const VkFormat yFmts[2] = { VK_FORMAT_R8_UNORM, VK_FORMAT_R8_UINT };
+        const VkFormat uvFmts[2] = { VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_UINT };
+        const VkFormatFeatureFlags yFf = FormatProps(d, VK_FORMAT_R8_UNORM).optimalTilingFeatures;
+        const VkFormatFeatureFlags uvFf = FormatProps(d, VK_FORMAT_R8G8_UNORM).optimalTilingFeatures;
+        const bool needRt = (r->bindFlags & D3D10_DDI_BIND_RENDER_TARGET) != 0u;
+
+        auto makePlane = [&](VkFormat fmt, const VkFormat fmtList[2], VkFormatFeatureFlags ff,
+                             UINT w, UINT h, VkImage* outImg, EpiVkSubAlloc* outAlloc, uint64_t* outBytes) -> VkResult {
+            VkImageFormatListCreateInfo fli = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO };
+            fli.viewFormatCount = 2u;
+            fli.pViewFormats = fmtList;
+            VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+            ici.pNext = &fli;
+            ici.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+            ici.imageType = VK_IMAGE_TYPE_2D;
+            ici.format = fmt;
+            ici.extent = { w, h, 1u };
+            ici.mipLevels = r->mipLevels;
+            ici.arrayLayers = r->arraySize;
+            ici.samples = VK_SAMPLE_COUNT_1_BIT;
+            ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+            if (needRt || (ff & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) ici.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkResult vr = d->vk.CreateImage(d->dev, &ici, nullptr, outImg);
+            if (vr == VK_SUCCESS) {
+                VkMemoryRequirements mr = {};
+                d->vk.GetImageMemoryRequirements(d->dev, *outImg, &mr);
+                const uint32_t memType = FindMemType(d->memProps, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                *outBytes = mr.size;
+                *outAlloc = AllocSubAlloc(d, mr, memType, EpiVkMemClass::OptimalImage, /*hostMap=*/false);
+                if (!outAlloc->Valid()) vr = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+                else vr = d->vk.BindImageMemory(d->dev, *outImg, reinterpret_cast<VkDeviceMemory>(outAlloc->memHandle), outAlloc->offset);
+            }
+            if (vr != VK_SUCCESS) {
+                if (*outImg) { d->vk.DestroyImage(d->dev, *outImg, nullptr); *outImg = VK_NULL_HANDLE; }
+                if (outAlloc->Valid()) { FreeSubAlloc(d, *outAlloc); *outAlloc = EpiVkSubAlloc(); }
+            }
+            return vr;
+        };
+
+        EpiVkResBody& b = r->b;
+        VkResult vr = makePlane(VK_FORMAT_R8_UNORM, yFmts, yFf, r->width, r->height, &b.img, &b.imgAlloc, &b.imgBytes);
+        if (vr == VK_SUCCESS) {
+            vr = makePlane(VK_FORMAT_R8G8_UNORM, uvFmts, uvFf,
+                           EpiVkNv12UvDim(r->width), EpiVkNv12UvDim(r->height),
+                           &b.nv12UvImg, &b.nv12UvAlloc, &b.nv12UvBytes);
+        }
+        if (vr != VK_SUCCESS) {
+            EpiVkLog("no NV12 image %ux%u mips=%u layers=%u -> %d", r->width, r->height, r->mipLevels, r->arraySize, (int)vr);
+            if (b.img) { d->vk.DestroyImage(d->dev, b.img, nullptr); b.img = VK_NULL_HANDLE; }
+            if (b.imgAlloc.Valid()) { FreeSubAlloc(d, b.imgAlloc); b.imgAlloc = EpiVkSubAlloc(); }
+            if (b.nv12UvImg) { d->vk.DestroyImage(d->dev, b.nv12UvImg, nullptr); b.nv12UvImg = VK_NULL_HANDLE; }
+            if (b.nv12UvAlloc.Valid()) { FreeSubAlloc(d, b.nv12UvAlloc); b.nv12UvAlloc = EpiVkSubAlloc(); }
+            return false;
+        }
+        return true;
+    }
     const VkFormatFeatureFlags ff = FormatProps(d, r->fmtInfo.vkFmt).optimalTilingFeatures;
     const bool depth = (r->fmtInfo.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
     VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
@@ -360,24 +424,35 @@ static void InitImage(EpiVkDevice* d, EpiVkResource* r, bool overwrite)
     EpiVkResBody& b = r->b;
     EndRendering(d);
     if (!EnsureCmd(d)) return;
-    VkImageMemoryBarrier ib = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
-    ib.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    ib.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    ib.image = b.img;
-    ib.subresourceRange = { r->fmtInfo.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS };
+    VkImageMemoryBarrier ib[2] = {};
+    ib[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    ib[0].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    ib[0].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    ib[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    ib[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ib[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ib[0].image = b.img;
+    ib[0].subresourceRange = { r->fmtInfo.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS };
+    uint32_t barCount = 1u;
+    if (b.nv12UvImg) {
+        ib[1] = ib[0];
+        ib[1].image = b.nv12UvImg;
+        ib[1].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS };
+        barCount = 2u;
+    }
     d->vk.CmdPipelineBarrier(d->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
-                             0, nullptr, 0, nullptr, 1, &ib);
+                             0, nullptr, 0, nullptr, barCount, ib);
     b.imgReady = true;
     if (overwrite || r->isTiled || r->fmtInfo.blockW != 1u) return;
     if (r->fmtInfo.aspect & VK_IMAGE_ASPECT_COLOR_BIT) {
         const VkClearColorValue zero = {};
-        d->vk.CmdClearColorImage(d->cmd, b.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &ib.subresourceRange);
+        d->vk.CmdClearColorImage(d->cmd, b.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &ib[0].subresourceRange);
+        if (b.nv12UvImg) {
+            d->vk.CmdClearColorImage(d->cmd, b.nv12UvImg, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &ib[1].subresourceRange);
+        }
     } else {
         const VkClearDepthStencilValue zero = {};
-        d->vk.CmdClearDepthStencilImage(d->cmd, b.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &ib.subresourceRange);
+        d->vk.CmdClearDepthStencilImage(d->cmd, b.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &ib[0].subresourceRange);
     }
     Touch(d, b, true);
 }
@@ -543,6 +618,38 @@ static bool ReadSurface(EpiVkResBody& b, uint8_t* dst, UINT dstPitch, UINT rowBy
     }
 }
 
+static uint64_t Nv12SurfaceSliceBytes(const EpiVkResource* r, UINT pitch)
+{
+    return EpiVkAlignUp((uint64_t)pitch * (r->height + EpiVkNv12UvDim(r->height)), 256u);
+}
+
+static void RecordNv12BufferCopy(EpiVkDevice* d, const EpiVkResource* r, VkBuffer buf, uint64_t baseOffset, UINT pitch, bool toImage)
+{
+    const uint64_t sliceBytes = Nv12SurfaceSliceBytes(r, pitch);
+    const UINT uvW = EpiVkNv12UvDim(r->width), uvH = EpiVkNv12UvDim(r->height);
+    const uint64_t uvOff = EpiVkNv12UvOffset(pitch, r->height);
+    for (UINT layer = 0; layer < r->arraySize; ++layer) {
+        const uint64_t off = baseOffset + (uint64_t)layer * sliceBytes;
+        VkBufferImageCopy yReg = {};
+        yReg.bufferOffset = off;
+        yReg.bufferRowLength = pitch;
+        yReg.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1 };
+        yReg.imageExtent = { r->width, r->height, 1 };
+        VkBufferImageCopy uvReg = {};
+        uvReg.bufferOffset = off + uvOff;
+        uvReg.bufferRowLength = pitch / 2u;
+        uvReg.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1 };
+        uvReg.imageExtent = { uvW, uvH, 1 };
+        if (toImage) {
+            d->vk.CmdCopyBufferToImage(d->cmd, buf, r->b.img, VK_IMAGE_LAYOUT_GENERAL, 1, &yReg);
+            d->vk.CmdCopyBufferToImage(d->cmd, buf, r->b.nv12UvImg, VK_IMAGE_LAYOUT_GENERAL, 1, &uvReg);
+        } else {
+            d->vk.CmdCopyImageToBuffer(d->cmd, r->b.img, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &yReg);
+            d->vk.CmdCopyImageToBuffer(d->cmd, r->b.nv12UvImg, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &uvReg);
+        }
+    }
+}
+
 // KMD surface -> image
 static void SyncKmdToImage(EpiVkDevice* d, EpiVkResource* r)
 {
@@ -552,12 +659,40 @@ static void SyncKmdToImage(EpiVkDevice* d, EpiVkResource* r)
         if (b.trailer) b.stampSeen = b.trailer->Stamp;
         if (!BeginTransfer(d, &b.use, &b.kmdUse)) return;
         Touch(d, b, true);
-        const VkBufferImageCopy reg = SurfaceRegion(r, 0, b.kmdPitch);
-        d->vk.CmdCopyBufferToImage(d->cmd, b.kmdBuf, b.img, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
+        if (r->isNv12) {
+            RecordNv12BufferCopy(d, r, b.kmdBuf, 0, b.kmdPitch, true);
+        } else {
+            const VkBufferImageCopy reg = SurfaceRegion(r, 0, b.kmdPitch);
+            d->vk.CmdCopyBufferToImage(d->cmd, b.kmdBuf, b.img, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
+        }
         b.kmdDirtyToImg = false;
         return;
     }
     if (!b.kmdMap) { b.kmdDirtyToImg = false; return; }
+
+    if (r->isNv12) {
+        const UINT pitch = EpiVkNv12RowPitch(r->width);
+        const uint64_t sliceBytes = Nv12SurfaceSliceBytes(r, pitch);
+        const uint64_t totalBytes = sliceBytes * r->arraySize;
+        if (!StoreReserve(d, b.store, totalBytes, 256u)) return;
+        const UINT uvH = EpiVkNv12UvDim(r->height);
+        const UINT uvRowBytes = EpiVkNv12UvDim(r->width) * 2u;
+        const uint64_t kmdSliceBytes = Nv12SurfaceSliceBytes(r, b.kmdPitch);
+        for (UINT layer = 0; layer < r->arraySize; ++layer) {
+            const uint8_t* srcSlice = b.kmdMap + (size_t)layer * kmdSliceBytes;
+            uint8_t* dstSlice = b.store.map + (size_t)layer * sliceBytes;
+            CopyRows(dstSlice, pitch, srcSlice, b.kmdPitch, r->width, r->height);
+            CopyRows(dstSlice + EpiVkNv12UvOffset(pitch, r->height), pitch,
+                     srcSlice + EpiVkNv12UvOffset(b.kmdPitch, r->height), b.kmdPitch, uvRowBytes, uvH);
+        }
+        b.staleReads = 0;
+        if (!BeginTransfer(d, &b.use, nullptr)) return;
+        Touch(d, b, true);
+        RecordNv12BufferCopy(d, r, b.store.buf, b.store.offset, pitch, true);
+        StoreMarkUse(b.store, d->serial);
+        b.kmdDirtyToImg = false;
+        return;
+    }
 
     const UINT rowBytes = RowBytes(r, 0), rows = Rows(r, 0), pitch = EpiVkLinearPitch(rowBytes, r->fmtInfo.blockBytes);
     if (!StoreReserve(d, b.store, (uint64_t)pitch * rows, EpiVkLinearAlign(r->fmtInfo.blockBytes))) return;
@@ -582,13 +717,29 @@ static void SyncImageToKmd(EpiVkDevice* d, EpiVkResource* r)
     if (b.kmdBuf) {
         if (!BeginTransfer(d, &b.kmdUse, &b.use)) return;
         Touch(d, b, false);
-        const VkBufferImageCopy reg = SurfaceRegion(r, 0, b.kmdPitch);
-        d->vk.CmdCopyImageToBuffer(d->cmd, b.img, VK_IMAGE_LAYOUT_GENERAL, b.kmdBuf, 1, &reg);
+        if (r->isNv12) {
+            RecordNv12BufferCopy(d, r, b.kmdBuf, 0, b.kmdPitch, false);
+        } else {
+            const VkBufferImageCopy reg = SurfaceRegion(r, 0, b.kmdPitch);
+            d->vk.CmdCopyImageToBuffer(d->cmd, b.img, VK_IMAGE_LAYOUT_GENERAL, b.kmdBuf, 1, &reg);
+        }
         StampSurface(d, b);
         b.imgDirtyToKmd = false;
         return;
     }
     if (!b.kmdMap) return;
+    if (r->isNv12) {
+        const UINT pitch = EpiVkNv12RowPitch(r->width);
+        const uint64_t totalBytes = Nv12SurfaceSliceBytes(r, pitch) * r->arraySize;
+        if (!StoreReserve(d, b.store, totalBytes, 256u)) return;
+        if (!BeginTransfer(d, nullptr, &b.use)) return;
+        Touch(d, b, false);
+        RecordNv12BufferCopy(d, r, b.store.buf, b.store.offset, pitch, false);
+        StoreMarkUse(b.store, d->serial);
+        b.imgDirtyToKmd = false;
+        b.cpuPublish = true;
+        return;
+    }
     const UINT rows = Rows(r, 0), pitch = EpiVkLinearPitch(RowBytes(r, 0), r->fmtInfo.blockBytes);
     if (!StoreReserve(d, b.store, (uint64_t)pitch * rows, EpiVkLinearAlign(r->fmtInfo.blockBytes))) return;
     if (!BeginTransfer(d, nullptr, &b.use)) return;
@@ -621,6 +772,29 @@ static void FinishPublish(EpiVkResource* r)
     EpiVkResBody& b = r->b;
     if (!b.cpuPublish) return;
     b.cpuPublish = false;
+    if (r->isNv12) {
+        const UINT pitch = EpiVkNv12RowPitch(r->width);
+        const UINT uvH = EpiVkNv12UvDim(r->height);
+        const UINT uvRowBytes = EpiVkNv12UvDim(r->width) * 2u;
+        const uint64_t srcSliceBytes = Nv12SurfaceSliceBytes(r, pitch);
+        const uint64_t kmdSliceBytes = Nv12SurfaceSliceBytes(r, b.kmdPitch);
+        const LONG token = b.trailer ? EpiVkWriteBegin(&b.trailer->Writer) : 0;
+        for (UINT layer = 0; layer < r->arraySize; ++layer) {
+            const uint8_t* srcSlice = b.store.map + (size_t)layer * srcSliceBytes;
+            uint8_t* dstSlice = b.kmdMap + (size_t)layer * kmdSliceBytes;
+            CopyRows(dstSlice, b.kmdPitch, srcSlice, pitch, r->width, r->height);
+            CopyRows(dstSlice + EpiVkNv12UvOffset(b.kmdPitch, r->height), b.kmdPitch,
+                     srcSlice + EpiVkNv12UvOffset(pitch, r->height), pitch, uvRowBytes, uvH);
+        }
+        if (b.trailer) {
+            const uint64_t stamp = NewStamp();
+            MemoryBarrier();
+            b.trailer->Stamp = stamp;
+            EpiVkWriteEnd(&b.trailer->Writer, token);
+            b.stampSeen = stamp;
+        }
+        return;
+    }
     const UINT rowBytes = RowBytes(r, 0);
     const uint64_t stamp = WriteSurface(b, 0, 0, r->fmtInfo.blockBytes, b.store.map, EpiVkLinearPitch(rowBytes, r->fmtInfo.blockBytes), rowBytes, Rows(r, 0));
     if (stamp) b.stampSeen = stamp;
@@ -722,11 +896,140 @@ static void UpdateBuffer(EpiVkDevice* d, EpiVkResource* r, uint64_t off, uint64_
     }
 }
 
+static void UploadTextureNv12Planes(EpiVkDevice* d, EpiVkResource* r, UINT layer,
+                                    const uint8_t* ySrc, UINT yStride,
+                                    const uint8_t* uvSrc, UINT uvStride,
+                                    UINT width, UINT height)
+{
+    if (!d || !r || !r->isNv12 || !ySrc || !uvSrc || layer >= r->arraySize) return;
+    const UINT copyW = std::min(width, r->width);
+    const UINT copyH = std::min(height, r->height);
+    if (copyW == 0u || copyH == 0u) return;
+    const UINT uvW = EpiVkNv12UvDim(copyW), uvH = EpiVkNv12UvDim(copyH);
+    const UINT uvRowBytes = uvW * 2u;
+    const bool whole = (r->mipLevels == 1u && r->arraySize == 1u && copyW == r->width && copyH == r->height);
+    if (!EnsureImage(d, r, whole)) return;
+
+    const UINT yPitch = EpiVkLinearPitch(copyW, 1u);
+    const UINT yStrip = std::max<UINT>(1u, (UINT)(EPI_VK_STRIP_BYTES / yPitch));
+    bool started = false;
+    for (UINT y0 = 0; y0 < copyH; y0 += yStrip) {
+        const UINT n = std::min(yStrip, copyH - y0);
+        uint64_t off = 0;
+        uint8_t* p = RingAlloc(d, (uint64_t)yPitch * n, 256u, &off);
+        if (!p) return;
+        CopyRows(p, yPitch, ySrc + (uint64_t)y0 * yStride, yStride, copyW, n);
+        VkBufferImageCopy reg = {};
+        reg.bufferOffset = off;
+        reg.bufferRowLength = yPitch;
+        reg.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, layer, 1u };
+        reg.imageOffset = { 0, (int32_t)y0, 0 };
+        reg.imageExtent = { copyW, n, 1u };
+        if (!started) { if (!BeginTransfer(d, &r->b.use, nullptr)) return; started = true; }
+        else { EndRendering(d); if (!EnsureCmd(d)) return; }
+        Touch(d, r->b, true);
+        d->vk.CmdCopyBufferToImage(d->cmd, d->ring.buf, r->b.img, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
+    }
+
+    const UINT uvPitch = EpiVkLinearPitch(uvRowBytes, 2u);
+    const UINT uvStrip = std::max<UINT>(1u, (UINT)(EPI_VK_STRIP_BYTES / uvPitch));
+    for (UINT y0 = 0; y0 < uvH; y0 += uvStrip) {
+        const UINT n = std::min(uvStrip, uvH - y0);
+        uint64_t off = 0;
+        uint8_t* p = RingAlloc(d, (uint64_t)uvPitch * n, 256u, &off);
+        if (!p) return;
+        CopyRows(p, uvPitch, uvSrc + (uint64_t)y0 * uvStride, uvStride, uvRowBytes, n);
+        VkBufferImageCopy reg = {};
+        reg.bufferOffset = off;
+        reg.bufferRowLength = uvPitch / 2u;
+        reg.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, layer, 1u };
+        reg.imageOffset = { 0, (int32_t)y0, 0 };
+        reg.imageExtent = { uvW, n, 1u };
+        if (!started) { if (!BeginTransfer(d, &r->b.use, nullptr)) return; started = true; }
+        else { EndRendering(d); if (!EnsureCmd(d)) return; }
+        Touch(d, r->b, true);
+        d->vk.CmdCopyBufferToImage(d->cmd, d->ring.buf, r->b.nv12UvImg, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
+    }
+    ImageWritten(r);
+}
+
 static void UploadTexture(EpiVkDevice* d, EpiVkResource* r, UINT sub, const D3D10_DDI_BOX* box, const void* data,
                           UINT srcRowPitch, UINT srcSlicePitch)
 {
     const UINT mip = sub % r->mipLevels, layer = sub / r->mipLevels;
     if (!data || layer >= r->arraySize || r->samples > 1u) return;
+    if (r->isNv12) {
+        const UINT mw = EpiVkMipDim(r->width, mip), mh = EpiVkMipDim(r->height, mip);
+        D3D10_DDI_BOX a = { 0, 0, 0, (LONG)mw, (LONG)mh, 1 };
+        if (box) a = *box;
+        if (a.right <= a.left || a.bottom <= a.top || a.back <= a.front) return;
+        const UINT bx = (UINT)a.left, by = (UINT)a.top;
+        const UINT bw = std::min<UINT>((UINT)(a.right - a.left), mw - bx);
+        const UINT bh = std::min<UINT>((UINT)(a.bottom - a.top), mh - by);
+        const UINT uvX = bx / 2u, uvY = by / 2u;
+        const UINT uvW = EpiVkNv12UvDim(bw), uvH = EpiVkNv12UvDim(bh);
+        const UINT uvRowBytes = uvW * 2u;
+        const UINT rowPitch = srcRowPitch ? srcRowPitch : bw;
+        const uint8_t* ySrc = static_cast<const uint8_t*>(data);
+        const uint8_t* uvSrc = ySrc + (uint64_t)rowPitch * bh;
+
+        if (r->isStaging) {
+            EpiVkStore& st = r->b.store;
+            if (r->b.lastUse > d->completed) EnsureSerialDone(d, r->b.lastUse, "update staging nv12");
+            if (d->deviceLost || !st.map) return;
+            const EpiVkLinearSub l = EpiVkNv12LinearSubresource(r->width, r->height, r->mipLevels, sub);
+            CopyRows(st.map + l.offset + (uint64_t)by * l.rowPitch + bx, l.rowPitch, ySrc, rowPitch, bw, bh);
+            CopyRows(st.map + l.offset + EpiVkNv12UvOffset(l.rowPitch, mh) + (uint64_t)uvY * l.rowPitch + uvX * 2u,
+                     l.rowPitch, uvSrc, rowPitch, uvRowBytes, uvH);
+            return;
+        }
+        const bool whole = r->mipLevels == 1u && r->arraySize == 1u && bx == 0 && by == 0 && bw == mw && bh == mh;
+        if (!EnsureImage(d, r, whole)) return;
+
+        // Upload Y plane
+        const UINT yPitch = EpiVkLinearPitch(bw, 1u);
+        const UINT yStrip = std::max<UINT>(1u, (UINT)(EPI_VK_STRIP_BYTES / yPitch));
+        bool started = false;
+        for (UINT y0 = 0; y0 < bh; y0 += yStrip) {
+            const UINT n = std::min(yStrip, bh - y0);
+            uint64_t off = 0;
+            uint8_t* p = RingAlloc(d, (uint64_t)yPitch * n, 256u, &off);
+            if (!p) return;
+            CopyRows(p, yPitch, ySrc + (uint64_t)y0 * rowPitch, rowPitch, bw, n);
+            VkBufferImageCopy reg = {};
+            reg.bufferOffset = off;
+            reg.bufferRowLength = yPitch;
+            reg.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1 };
+            reg.imageOffset = { (int32_t)bx, (int32_t)(by + y0), 0 };
+            reg.imageExtent = { bw, n, 1 };
+            if (!started) { if (!BeginTransfer(d, &r->b.use, nullptr)) return; started = true; }
+            else { EndRendering(d); if (!EnsureCmd(d)) return; }
+            Touch(d, r->b, true);
+            d->vk.CmdCopyBufferToImage(d->cmd, d->ring.buf, r->b.img, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
+        }
+        // Upload UV plane
+        const UINT uvPitch = EpiVkLinearPitch(uvRowBytes, 2u);
+        const UINT uvStrip = std::max<UINT>(1u, (UINT)(EPI_VK_STRIP_BYTES / uvPitch));
+        for (UINT y0 = 0; y0 < uvH; y0 += uvStrip) {
+            const UINT n = std::min(uvStrip, uvH - y0);
+            uint64_t off = 0;
+            uint8_t* p = RingAlloc(d, (uint64_t)uvPitch * n, 256u, &off);
+            if (!p) return;
+            CopyRows(p, uvPitch, uvSrc + (uint64_t)y0 * rowPitch, rowPitch, uvRowBytes, n);
+            VkBufferImageCopy reg = {};
+            reg.bufferOffset = off;
+            reg.bufferRowLength = uvPitch / 2u;
+            reg.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1 };
+            reg.imageOffset = { (int32_t)uvX, (int32_t)(uvY + y0), 0 };
+            reg.imageExtent = { uvW, n, 1 };
+            if (!started) { if (!BeginTransfer(d, &r->b.use, nullptr)) return; started = true; }
+            else { EndRendering(d); if (!EnsureCmd(d)) return; }
+            Touch(d, r->b, true);
+            d->vk.CmdCopyBufferToImage(d->cmd, d->ring.buf, r->b.nv12UvImg, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
+        }
+        ImageWritten(r);
+        return;
+    }
     const EpiVkFormatInfo& f = r->fmtInfo;
     const UINT mw = EpiVkMipDim(r->width, mip), mh = EpiVkMipDim(r->height, mip), md = MipDepth(r, mip);
     D3D10_DDI_BOX a = { 0, 0, 0, (LONG)mw, (LONG)mh, (LONG)md };

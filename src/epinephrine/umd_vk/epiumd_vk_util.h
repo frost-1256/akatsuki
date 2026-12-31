@@ -596,3 +596,100 @@ static inline bool EpiVkCanCoalesceBufSpan(const EpiVkSparseBufSpan& prev,
     if (prev.memHandle == 0u && memHandle == 0u) return true;
     return prev.memHandle != 0u && prev.memHandle == memHandle && (prev.memOffset + prev.size == memOff);
 }
+
+// ---- NV12 dual-plane linear layout helpers (pure C++, host-testable) ----
+
+static inline uint32_t EpiVkNv12UvDim(uint32_t d) { return (d + 1u) / 2u; }
+static inline uint32_t EpiVkNv12RowPitch(uint32_t width) { return EpiVkLinearPitch(width, 1u); }
+
+// D3D11 NV12 linear layout for one mip level:
+//   Y plane:  [0, rowPitch * mh)                   width=mw,   height=mh,   1 B/px
+//   UV plane: [rowPitch * mh, rowPitch * (mh+uvH)) width=uvW,  height=uvH,  2 B/px (interleaved CbCr)
+static inline EpiVkLinearSub EpiVkNv12LinearMip(uint32_t width, uint32_t height, uint32_t mip)
+{
+    const uint32_t mw = EpiVkMipDim(width, mip);
+    const uint32_t mh = EpiVkMipDim(height, mip);
+    const uint32_t uvH = EpiVkNv12UvDim(mh);
+    EpiVkLinearSub s = {};
+    s.rowPitch = EpiVkNv12RowPitch(mw);
+    s.rows = mh + uvH;
+    s.slices = 1u;
+    s.slicePitch = s.rowPitch * s.rows;
+    s.bytes = (uint64_t)s.slicePitch;
+    return s;
+}
+
+static inline uint64_t EpiVkNv12UvOffset(uint32_t rowPitch, uint32_t mipHeight)
+{
+    return (uint64_t)rowPitch * mipHeight;
+}
+
+static inline EpiVkLinearSub EpiVkNv12LinearSubresource(uint32_t width, uint32_t height, uint32_t mips, uint32_t sub)
+{
+    const uint32_t mCount = mips ? mips : 1u;
+    const uint32_t mip = sub % mCount, layer = sub / mCount;
+    uint64_t layerBytes = 0, mipOffset = 0;
+    for (uint32_t m = 0; m < mCount; ++m) {
+        if (m == mip) mipOffset = layerBytes;
+        layerBytes += EpiVkAlignUp(EpiVkNv12LinearMip(width, height, m).bytes, 256u);
+    }
+    EpiVkLinearSub s = EpiVkNv12LinearMip(width, height, mip);
+    s.offset = layerBytes * layer + mipOffset;
+    return s;
+}
+
+static inline uint64_t EpiVkNv12LinearTotal(uint32_t width, uint32_t height, uint32_t mips, uint32_t layers)
+{
+    const uint32_t mCount = mips ? mips : 1u;
+    const uint32_t lCount = layers ? layers : 1u;
+    const EpiVkLinearSub last = EpiVkNv12LinearSubresource(width, height, mCount, mCount * lCount - 1u);
+    return EpiVkAlignUp(last.offset + last.bytes, 256u);
+}
+
+// ---- Video Processor YCbCr -> RGB matrix helpers (pure C++, host-testable) ----
+
+enum class EpiVkYcbcrMatrix : uint8_t { Bt601 = 0, Bt709 = 1, Bt2020 = 2 };
+
+struct EpiVkVideoMatrix {
+    float rowR[4];
+    float rowG[4];
+    float rowB[4];
+    float outRgbScale; // 0 = full range [0..1] passthrough
+    float outRgbBias;
+};
+
+static inline EpiVkVideoMatrix EpiVkBuildYuvToRgbMatrix(EpiVkYcbcrMatrix mat, bool fullRangeIn, bool fullRangeOut)
+{
+    float crR = 1.402f, cbG = -0.344136286f, crG = -0.714136286f, cbB = 1.772f;
+    if (mat == EpiVkYcbcrMatrix::Bt709) {
+        crR = 1.5748f; cbG = -0.187324273f; crG = -0.468124273f; cbB = 1.8556f;
+    } else if (mat == EpiVkYcbcrMatrix::Bt2020) {
+        crR = 1.4746f; cbG = -0.164553127f; crG = -0.571353127f; cbB = 1.8814f;
+    }
+    const float yScale = fullRangeIn ? 1.0f : (255.0f / 219.0f);
+    const float yBias  = fullRangeIn ? 0.0f : (-16.0f / 219.0f);
+    const float cScale = fullRangeIn ? 1.0f : (255.0f / 224.0f);
+    const float cBias  = fullRangeIn ? (-128.0f / 255.0f) : (-128.0f / 224.0f);
+
+    EpiVkVideoMatrix m = {};
+    m.rowR[0] = yScale; m.rowR[1] = 0.0f;          m.rowR[2] = crR * cScale; m.rowR[3] = yBias + crR * cBias;
+    m.rowG[0] = yScale; m.rowG[1] = cbG * cScale;  m.rowG[2] = crG * cScale; m.rowG[3] = yBias + (cbG + crG) * cBias;
+    m.rowB[0] = yScale; m.rowB[1] = cbB * cScale;  m.rowB[2] = 0.0f;         m.rowB[3] = yBias + cbB * cBias;
+    m.outRgbScale = fullRangeOut ? 0.0f : (219.0f / 255.0f);
+    m.outRgbBias  = fullRangeOut ? 0.0f : (16.0f / 255.0f);
+    return m;
+}
+
+static inline void EpiVkEvalYuvToRgb(const EpiVkVideoMatrix& m, float y, float u, float v, float outRgb[3])
+{
+    auto sat = [](float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); };
+    float r = sat(m.rowR[0] * y + m.rowR[1] * u + m.rowR[2] * v + m.rowR[3]);
+    float g = sat(m.rowG[0] * y + m.rowG[1] * u + m.rowG[2] * v + m.rowG[3]);
+    float b = sat(m.rowB[0] * y + m.rowB[1] * u + m.rowB[2] * v + m.rowB[3]);
+    if (m.outRgbScale > 0.0f) {
+        r = sat(r * m.outRgbScale + m.outRgbBias);
+        g = sat(g * m.outRgbScale + m.outRgbBias);
+        b = sat(b * m.outRgbScale + m.outRgbBias);
+    }
+    outRgb[0] = r; outRgb[1] = g; outRgb[2] = b;
+}

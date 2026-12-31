@@ -18,6 +18,7 @@ static uint64_t NowUs()
 
 static void SetError(EpiVkDevice* d, HRESULT hr)
 {
+    if (hr != DXGI_DDI_ERR_WASSTILLDRAWING) EpiVkLog("SetError hr=0x%08X", (UINT)hr);
     if (d->um) d->um->pfnSetErrorCb(d->hRtCoreLayer, hr);
 }
 

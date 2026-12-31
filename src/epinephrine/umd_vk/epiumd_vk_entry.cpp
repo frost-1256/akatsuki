@@ -93,7 +93,10 @@ static HRESULT APIENTRY EpiVkGetCaps(D3D10DDI_HADAPTER hAdapter, const D3D10_2DD
 
     switch (p->Type) {
     case D3D11DDICAPS_THREADING:
-        if (!p->pData || p->DataSize != sizeof(D3D11DDI_THREADING_CAPS)) return E_UNEXPECTED;
+        if (!p->pData || p->DataSize != sizeof(D3D11DDI_THREADING_CAPS)) {
+            EpiVkLog("GetCaps(THREADING) size mismatch %u vs %zu", p->DataSize, sizeof(D3D11DDI_THREADING_CAPS));
+            return E_UNEXPECTED;
+        }
         static_cast<D3D11DDI_THREADING_CAPS*>(p->pData)->Caps = 0;
         return S_OK;
     case D3D11DDICAPS_3DPIPELINESUPPORT:

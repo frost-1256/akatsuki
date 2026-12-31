@@ -37,7 +37,7 @@ static VkImageView CreateTargetView(EpiVkDevice* d, VkImage img, VkFormat format
 // Vulkan view of a texture. RotateResourceIdentities can change the image behind a D3D view.
 static VkImageView ImageView(EpiVkDevice* d, EpiVkView* v)
 {
-    const VkImage img = v->res ? v->res->b.img : VK_NULL_HANDLE;
+    const VkImage img = v->res ? (v->isNv12Uv ? v->res->b.nv12UvImg : v->res->b.img) : VK_NULL_HANDLE;
     if (v->viewedImg == img) return v->imgView;
     Discard(d, VK_OBJECT_TYPE_IMAGE_VIEW, v->imgView);
     v->viewedImg = img;
@@ -114,6 +114,14 @@ static EpiVkView* InitView(void* mem, EpiVkViewKind kind, D3D10DDI_HRESOURCE hRe
     v->res = Res(hRes);
     v->dim = dim;
     v->format = format;
+    if (v->res && v->res->isNv12) {
+        if (format == DXGI_FORMAT_UNKNOWN || format == DXGI_FORMAT_NV12) v->format = DXGI_FORMAT_R8_UNORM;
+        v->isNv12Uv = (v->format == DXGI_FORMAT_R8G8_UNORM || v->format == DXGI_FORMAT_R8G8_UINT ||
+                       v->format == DXGI_FORMAT_R8G8_SNORM || v->format == DXGI_FORMAT_R8G8_SINT ||
+                       v->format == DXGI_FORMAT_R8G8_TYPELESS);
+        v->fmtInfo = EpiVkGetFormatInfo(v->format);
+        return v;
+    }
     if (format == DXGI_FORMAT_UNKNOWN && v->res && !v->res->isBuffer) v->format = v->res->format;
     v->fmtInfo = EpiVkGetFormatInfo(v->format);
     if (v->res && !v->res->isBuffer) v->fmtInfo = EpiVkViewFormat(v->format, v->res->fmtInfo);
@@ -251,7 +259,10 @@ struct EpiVkClear {
 
 static EpiVkTargets BoundTargets(const EpiVkDevice* d) { return { d->rtv, d->rtvCount, d->dsv }; }
 
-static bool HasImage(const EpiVkView* v) { return v && v->res && v->res->b.img; }
+static bool HasImage(const EpiVkView* v)
+{
+    return v && v->res && (v->isNv12Uv ? v->res->b.nv12UvImg : v->res->b.img);
+}
 static bool DsvWrites(const EpiVkView* v) { return !v->readOnlyDepth || (!v->readOnlyStencil && (v->fmtInfo.aspect & VK_IMAGE_ASPECT_STENCIL_BIT)); }
 
 struct EpiVkPassSize { UINT width, height, layers; };
@@ -263,7 +274,10 @@ static EpiVkPassSize PassSize(const EpiVkTargets& t)
     for (UINT i = 0; i <= t.count; ++i) {
         const EpiVkView* v = i < t.count ? t.rtv[i] : t.dsv;
         if (!HasImage(v)) continue;
-        const EpiVkPassSize n = { EpiVkMipDim(v->res->width, v->baseMip), EpiVkMipDim(v->res->height, v->baseMip), v->layerCount };
+        UINT w = EpiVkMipDim(v->res->width, v->baseMip);
+        UINT h = EpiVkMipDim(v->res->height, v->baseMip);
+        if (v->isNv12Uv) { w = EpiVkNv12UvDim(w); h = EpiVkNv12UvDim(h); }
+        const EpiVkPassSize n = { w, h, v->layerCount };
         if (s.width == 0) { s = n; continue; }
         s = { std::min(s.width, n.width), std::min(s.height, n.height), std::min(s.layers, n.layers) };
     }
@@ -384,7 +398,8 @@ static void ClearTarget(EpiVkDevice* d, EpiVkView* v, const EpiVkClear& c, const
 {
     if (!HasImage(v) || d->deviceLost || ImageView(d, v) == VK_NULL_HANDLE) return;
     ++d->cntClears;
-    const UINT width = EpiVkMipDim(v->res->width, v->baseMip), height = EpiVkMipDim(v->res->height, v->baseMip);
+    UINT width = EpiVkMipDim(v->res->width, v->baseMip), height = EpiVkMipDim(v->res->height, v->baseMip);
+    if (v->isNv12Uv) { width = EpiVkNv12UvDim(width); height = EpiVkNv12UvDim(height); }
     UINT slot = 0;
     while (slot < d->rtvCount && d->rtv[slot] != v) ++slot;
     const bool bound = slot < d->rtvCount || d->dsv == v;
@@ -497,6 +512,7 @@ static void ClearImageView(EpiVkDevice* d, const EpiVkView* v, const VkClearColo
     target.baseMip = v->baseMip;
     target.baseLayer = v->baseLayer;
     target.layerCount = v->layerCount;
+    target.isNv12Uv = v->isNv12Uv;
     EpiVkClear c = { &target, VK_IMAGE_ASPECT_COLOR_BIT, {} };
     c.value.color = value;
     ClearTarget(d, &target, c, rects, numRects);

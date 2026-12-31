@@ -4,6 +4,21 @@
 #pragma warning(disable : 4201 4324 4471)
 #include "../../src/epinephrine/umd_vk/epiumd_vk_fmt.h"
 #include "../../src/epinephrine/umd_vk/epiumd_vk_alloc.h"
+#include "../../src/epinephrine/umd_vk/epiumd_vk_video_backend.h"
+#include "../../src/epinephrine/umd_vk/epiumd_vk_vpu_abi.h"
+#include "../../src/epinephrine/umd_vk/epiumd_vk_h264_dxva.h"
+#include <dxva.h>
+
+static_assert(sizeof(EpiDxvaPicParamsH264) == sizeof(DXVA_PicParams_H264), "H264 PicParams size mismatch");
+static_assert(offsetof(EpiDxvaPicParamsH264, RefFrameList) == offsetof(DXVA_PicParams_H264, RefFrameList), "RefFrameList offset");
+static_assert(offsetof(EpiDxvaPicParamsH264, pic_init_qp_minus26) == offsetof(DXVA_PicParams_H264, pic_init_qp_minus26), "qp offset");
+static_assert(offsetof(EpiDxvaPicParamsH264, SliceGroupMap) == offsetof(DXVA_PicParams_H264, SliceGroupMap), "SliceGroupMap offset");
+static_assert(sizeof(EpiDxvaQmatrixH264) == sizeof(DXVA_Qmatrix_H264), "H264 Qmatrix size mismatch");
+static_assert(sizeof(EpiDxvaSliceH264Short) == sizeof(DXVA_Slice_H264_Short), "H264 SliceShort size mismatch");
+static_assert(sizeof(EpiDxvaPicParamsVP9) == sizeof(DXVA_PicParams_VP9), "VP9 PicParams size mismatch");
+static_assert(offsetof(EpiDxvaPicParamsVP9, width) == offsetof(DXVA_PicParams_VP9, width), "VP9 width offset");
+static_assert(offsetof(EpiDxvaPicParamsVP9, ref_frame_map) == offsetof(DXVA_PicParams_VP9, ref_frame_map), "VP9 ref_frame_map offset");
+static_assert(offsetof(EpiDxvaPicParamsVP9, StatusReportFeedbackNumber) == offsetof(DXVA_PicParams_VP9, StatusReportFeedbackNumber), "VP9 status offset");
 
 #include <map>
 #include <math.h>
@@ -859,6 +874,221 @@ static void TestTiledHelpersAndFormats()
     CHECK(!EpiVkCanCoalesceBufSpan(nullSpan, 2u * EPI_VK_TILE_BYTES, 0x100u, 0u));              // NULL -> mapped
 }
 
+static void TestNv12AndVideoHelpers()
+{
+    // 1. Format info & safety guards
+    CHECK(EpiVkIsNv12(DXGI_FORMAT_NV12));
+    CHECK(!EpiVkIsNv12(DXGI_FORMAT_R8_UNORM));
+    const EpiVkFormatInfo nv12 = EpiVkGetFormatInfo(DXGI_FORMAT_NV12);
+    CHECK(nv12.vkFmt == VK_FORMAT_R8_UNORM && nv12.blockW == 1u && nv12.blockH == 1u && nv12.blockBytes == 1u);
+    CHECK(!EpiVkFormatSupportsTiled(DXGI_FORMAT_NV12));
+    CHECK(!EpiVkFormatSupportsTypedUavLoad(DXGI_FORMAT_NV12, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT,
+                                           VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT, true));
+    CHECK(EpiVkDdiFormat(DXGI_FORMAT_NV12) == static_cast<D3DDDIFORMAT>(0x3231564Eu));
+
+    // 2. NV12 linear layout (64-byte row pitch, 256-byte slice alignment, UV right after Y*H)
+    CHECK(EpiVkNv12UvDim(1080u) == 540u);
+    CHECK(EpiVkNv12UvDim(1081u) == 541u);
+    CHECK(EpiVkNv12RowPitch(1920u) == 1920u);
+    CHECK(EpiVkNv12RowPitch(100u) == 128u);
+    const EpiVkLinearSub hd = EpiVkNv12LinearMip(1920u, 1080u, 0u);
+    CHECK(hd.rowPitch == 1920u && hd.rows == 1620u && hd.bytes == 3110400ULL);
+    CHECK(EpiVkNv12UvOffset(hd.rowPitch, 1080u) == 1920ULL * 1080ULL);
+    const EpiVkLinearSub s0 = EpiVkNv12LinearSubresource(100u, 10u, 1u, 0u);
+    const EpiVkLinearSub s1 = EpiVkNv12LinearSubresource(100u, 10u, 1u, 1u);
+    CHECK(s0.offset == 0u && s0.rowPitch == 128u && s0.rows == 15u && s0.bytes == 1920ULL);
+    CHECK(s1.offset == 2048ULL && (s1.offset % 256u) == 0u);
+    CHECK(EpiVkNv12LinearTotal(100u, 10u, 1u, 4u) == 4ULL * 2048ULL);
+
+    // 3. YCbCr -> RGB matrix accuracy (within 1.5/255)
+    auto isNear = [](float a, float b) { return fabsf(a - b) <= (1.5f / 255.0f); };
+    float rgb[3] = {};
+    const EpiVkVideoMatrix m709s = EpiVkBuildYuvToRgbMatrix(EpiVkYcbcrMatrix::Bt709, false, true);
+    EpiVkEvalYuvToRgb(m709s, 16.0f / 255.0f, 128.0f / 255.0f, 128.0f / 255.0f, rgb);
+    CHECK(isNear(rgb[0], 0.0f) && isNear(rgb[1], 0.0f) && isNear(rgb[2], 0.0f));
+    EpiVkEvalYuvToRgb(m709s, 235.0f / 255.0f, 128.0f / 255.0f, 128.0f / 255.0f, rgb);
+    CHECK(isNear(rgb[0], 1.0f) && isNear(rgb[1], 1.0f) && isNear(rgb[2], 1.0f));
+    // BT.709 studio pure red: Y=63, U=102, V=240
+    EpiVkEvalYuvToRgb(m709s, 63.0f / 255.0f, 102.0f / 255.0f, 240.0f / 255.0f, rgb);
+    CHECK(isNear(rgb[0], 1.0f) && isNear(rgb[1], 0.0f) && isNear(rgb[2], 0.0f));
+    // BT.709 studio pure green: Y=173, U=42, V=26
+    EpiVkEvalYuvToRgb(m709s, 173.0f / 255.0f, 42.0f / 255.0f, 26.0f / 255.0f, rgb);
+    CHECK(isNear(rgb[0], 0.0f) && isNear(rgb[1], 1.0f) && isNear(rgb[2], 0.0f));
+    // BT.709 studio pure blue: Y=32, U=240, V=118
+    EpiVkEvalYuvToRgb(m709s, 32.0f / 255.0f, 240.0f / 255.0f, 118.0f / 255.0f, rgb);
+    CHECK(isNear(rgb[0], 0.0f) && isNear(rgb[1], 0.0f) && isNear(rgb[2], 1.0f));
+
+    // BT.601 studio pure red: Y=81, U=90, V=240
+    const EpiVkVideoMatrix m601s = EpiVkBuildYuvToRgbMatrix(EpiVkYcbcrMatrix::Bt601, false, true);
+    EpiVkEvalYuvToRgb(m601s, 81.0f / 255.0f, 90.0f / 255.0f, 240.0f / 255.0f, rgb);
+    CHECK(isNear(rgb[0], 1.0f) && isNear(rgb[1], 0.0f) && isNear(rgb[2], 0.0f));
+
+    // BT.709 full range black/white
+    const EpiVkVideoMatrix m709f = EpiVkBuildYuvToRgbMatrix(EpiVkYcbcrMatrix::Bt709, true, true);
+    EpiVkEvalYuvToRgb(m709f, 0.0f, 128.0f / 255.0f, 128.0f / 255.0f, rgb);
+    CHECK(isNear(rgb[0], 0.0f) && isNear(rgb[1], 0.0f) && isNear(rgb[2], 0.0f));
+    EpiVkEvalYuvToRgb(m709f, 1.0f, 128.0f / 255.0f, 128.0f / 255.0f, rgb);
+    CHECK(isNear(rgb[0], 1.0f) && isNear(rgb[1], 1.0f) && isNear(rgb[2], 1.0f));
+
+    // 4. Studio RGB output scaling
+    const EpiVkVideoMatrix mStudioOut = EpiVkBuildYuvToRgbMatrix(EpiVkYcbcrMatrix::Bt709, false, false);
+    EpiVkEvalYuvToRgb(mStudioOut, 16.0f / 255.0f, 128.0f / 255.0f, 128.0f / 255.0f, rgb);
+    CHECK(isNear(rgb[0], 16.0f / 255.0f) && isNear(rgb[1], 16.0f / 255.0f) && isNear(rgb[2], 16.0f / 255.0f));
+    EpiVkEvalYuvToRgb(mStudioOut, 235.0f / 255.0f, 128.0f / 255.0f, 128.0f / 255.0f, rgb);
+    CHECK(isNear(rgb[0], 235.0f / 255.0f) && isNear(rgb[1], 235.0f / 255.0f) && isNear(rgb[2], 235.0f / 255.0f));
+
+    // 5. SoC-agnostic EpiVideoBackend capability counting
+    EpiVideoBackendCaps bc = {};
+    CHECK(EpiVideoCountProfiles(bc) == 0u);
+    bc.codecMask = EPI_VDEC_CODEC_VP9 | EPI_VDEC_CODEC_H264;
+    bc.outputFormatMask = EPI_VDEC_FMT_NV12;
+    bc.supportsRawBitstream = false;
+    CHECK(EpiVideoCountProfiles(bc) == 0u);
+    bc.supportsRawBitstream = true;
+    CHECK(EpiVideoCountProfiles(bc) == 2u);
+    bc.codecMask |= EPI_VDEC_CODEC_HEVC;
+    CHECK(EpiVideoCountProfiles(bc) == 2u);
+    bc.outputFormatMask = 0u;
+    CHECK(EpiVideoCountProfiles(bc) == 0u);
+}
+
+static void TestH264DxvaAssembler()
+{
+    // 1. Exp-Golomb ue(v)/se(v) roundtrip
+    {
+        EpiH264BitWriter bw;
+        const uint32_t ues[] = { 0u, 1u, 2u, 3u, 7u, 15u, 63u, 127u, 255u, 1024u };
+        const int32_t  ses[] = { 0, 1, -1, 2, -2, -26, 25, 127, -128 };
+        for (uint32_t v : ues) bw.WriteUe(v);
+        for (int32_t  v : ses) bw.WriteSe(v);
+        bw.WriteRbspTrailingBits();
+        EpiH264BitReader br(bw.buf.data(), bw.buf.size());
+        for (uint32_t v : ues) CHECK(br.ReadUe() == v);
+        for (int32_t  v : ses) CHECK(br.ReadSe() == v);
+    }
+
+    // 2. Emulation prevention insertion & removal
+    {
+        const uint8_t rbsp[] = { 0x00, 0x00, 0x00, 0x00, 0x01, 0xAA, 0x00, 0x00, 0x02, 0x00, 0x00, 0x03, 0x04 };
+        std::vector<uint8_t> annexb;
+        EpiH264EmitAnnexBNalu(annexb, 0x67u, rbsp, sizeof(rbsp));
+        CHECK(annexb.size() > 5u + sizeof(rbsp));
+        // Scan payload: never contains 00 00 00, 00 00 01, or 00 00 02
+        int zeros = 0;
+        for (size_t i = 5u; i < annexb.size(); ++i) {
+            if (zeros == 2) CHECK(annexb[i] >= 0x03u);
+            zeros = (annexb[i] == 0x00u) ? (zeros + 1) : 0;
+        }
+        // Roundtrip read back through EpiH264BitReader
+        EpiH264BitReader br(annexb.data() + 5u, annexb.size() - 5u);
+        for (size_t i = 0; i < sizeof(rbsp); ++i) CHECK(br.ReadBits(8) == rbsp[i]);
+    }
+
+    // 3. High profile 1080p (1920x1088 coded -> 1920x1080 cropped) SPS/PPS bit-level roundtrip
+    {
+        EpiDxvaPicParamsH264 pp = {};
+        pp.wFrameWidthInMbsMinus1 = 119u; // 1920
+        pp.wFrameHeightInMbsMinus1 = 67u; // 1088
+        pp.num_ref_frames = 4u;
+        pp.chroma_format_idc = 1u;
+        pp.frame_mbs_only_flag = 1u;
+        pp.transform_8x8_mode_flag = 1u;
+        pp.entropy_coding_mode_flag = 1u;
+        pp.direct_8x8_inference_flag = 1u;
+        pp.log2_max_frame_num_minus4 = 0u;
+        pp.pic_order_cnt_type = 0u;
+        pp.log2_max_pic_order_cnt_lsb_minus4 = 2u;
+        pp.num_ref_idx_l0_active_minus1 = 3u;
+        pp.num_ref_idx_l1_active_minus1 = 1u;
+        pp.weighted_pred_flag = 1u;
+        pp.weighted_bipred_idc = 2u;
+        pp.pic_init_qp_minus26 = -4;
+        pp.chroma_qp_index_offset = -2;
+        pp.second_chroma_qp_index_offset = 1;
+        pp.deblocking_filter_control_present_flag = 1u;
+
+        std::vector<uint8_t> sps, pps;
+        EpiH264BuildSpsRbsp(pp, 1920u, 1080u, true, sps);
+        EpiH264BuildPpsRbsp(pp, nullptr, 3u, true, false, pps);
+
+        EpiH264BitReader sr(sps.data(), sps.size());
+        CHECK(sr.ReadBits(8) == 100u); // High profile
+        CHECK(sr.ReadBits(8) == 0u);   // constraints
+        CHECK(sr.ReadBits(8) == 40u);  // Level 4.0 (120*68=8160<=8192, *4=32640<=32768)
+        CHECK(sr.ReadUe() == 0u);      // sps_id
+        CHECK(sr.ReadUe() == 1u);      // chroma_format_idc=4:2:0
+        CHECK(sr.ReadUe() == 0u && sr.ReadUe() == 0u); // 8-bit
+        CHECK(sr.ReadBit() == 0u && sr.ReadBit() == 0u); // bypass & scaling
+        CHECK(sr.ReadUe() == 0u);      // log2_max_frame_num_minus4
+        CHECK(sr.ReadUe() == 0u);      // poc_type
+        CHECK(sr.ReadUe() == 2u);      // log2_max_pic_order_cnt_lsb_minus4
+        CHECK(sr.ReadUe() == 4u);      // max_num_ref_frames
+        CHECK(sr.ReadBit() == 0u);     // gaps allowed
+        CHECK(sr.ReadUe() == 119u && sr.ReadUe() == 67u);
+        CHECK(sr.ReadBit() == 1u && sr.ReadBit() == 1u); // frame_mbs_only, direct_8x8
+        CHECK(sr.ReadBit() == 1u);     // cropping enabled
+        CHECK(sr.ReadUe() == 0u && sr.ReadUe() == 0u && sr.ReadUe() == 0u && sr.ReadUe() == 4u); // cropBottom=4 (8 px)
+
+        EpiH264BitReader pr(pps.data(), pps.size());
+        CHECK(pr.ReadUe() == 3u);      // pps_id=3
+        CHECK(pr.ReadUe() == 0u);      // sps_id=0
+        CHECK(pr.ReadBit() == 1u);     // CABAC
+        CHECK(pr.ReadBit() == 0u);     // bottom_field_poc
+        CHECK(pr.ReadUe() == 0u);      // slice groups
+        CHECK(pr.ReadUe() == 3u && pr.ReadUe() == 1u);
+        CHECK(pr.ReadBit() == 1u && pr.ReadBits(2) == 2u);
+        CHECK(pr.ReadSe() == -4 && pr.ReadSe() == 0 && pr.ReadSe() == -2);
+        CHECK(pr.ReadBit() == 1u && pr.ReadBit() == 0u && pr.ReadBit() == 0u);
+        CHECK(pr.ReadBit() == 1u && pr.ReadBit() == 0u && pr.ReadSe() == 1); // 8x8, no scaling, second_chroma_qp
+    }
+
+    // 4. Assembler: IDR emits SPS+PPS, identical P-frame omits them, PPS change re-emits them, 3B/4B start codes handled
+    {
+        EpiDxvaPicParamsH264 pp = {};
+        pp.wFrameWidthInMbsMinus1 = 19u; // 320
+        pp.wFrameHeightInMbsMinus1 = 14u; // 240
+        pp.num_ref_frames = 2u;
+        pp.frame_mbs_only_flag = 1u;
+
+        // Build synthetic IDR slice (nal_type=5, first_mb=0, slice_type=7 (I), pps_id=3)
+        EpiH264BitWriter idrBw;
+        idrBw.WriteUe(0u); idrBw.WriteUe(7u); idrBw.WriteUe(3u); idrBw.WriteBits(0xABu, 8);
+        std::vector<uint8_t> idrBs;
+        idrBs.push_back(0x00u); idrBs.push_back(0x00u); idrBs.push_back(0x01u); // 3-byte start code
+        idrBs.push_back(0x65u);
+        idrBs.insert(idrBs.end(), idrBw.buf.begin(), idrBw.buf.end());
+
+        EpiDxvaSliceH264Short sl = { 0u, (uint32_t)idrBs.size(), 0u };
+        EpiH264DxvaAssembler asmblr;
+        std::vector<uint8_t> out;
+        bool emittedHdr = false, isIdr = false;
+        CHECK(asmblr.Assemble(pp, nullptr, &sl, 1u, idrBs.data(), idrBs.size(), 320u, 240u, out, &emittedHdr, &isIdr));
+        CHECK(emittedHdr && isIdr);
+        CHECK(out.size() > 10u && out[0] == 0u && out[1] == 0u && out[2] == 0u && out[3] == 1u && out[4] == 0x67u);
+
+        // Build non-IDR P slice with same pps_id=3
+        EpiH264BitWriter pBw;
+        pBw.WriteUe(0u); pBw.WriteUe(0u); pBw.WriteUe(3u); pBw.WriteBits(0xCDu, 8);
+        std::vector<uint8_t> pBs = { 0x00u, 0x00u, 0x00u, 0x01u, 0x41u };
+        pBs.insert(pBs.end(), pBw.buf.begin(), pBw.buf.end());
+        EpiDxvaSliceH264Short pSl = { 0u, (uint32_t)pBs.size(), 0u };
+        CHECK(asmblr.Assemble(pp, nullptr, &pSl, 1u, pBs.data(), pBs.size(), 320u, 240u, out, &emittedHdr, &isIdr));
+        CHECK(!emittedHdr && !isIdr);
+        CHECK(out[4] == 0x41u);
+
+        // Change qp -> re-emits SPS+PPS
+        pp.pic_init_qp_minus26 = 2;
+        CHECK(asmblr.Assemble(pp, nullptr, &pSl, 1u, pBs.data(), pBs.size(), 320u, 240u, out, &emittedHdr, &isIdr));
+        CHECK(emittedHdr && !isIdr);
+        CHECK(out[4] == 0x67u);
+    }
+
+    // 5. ABI v5 sanity
+    CHECK(EPI_VPU_ABI_VERSION == 5u);
+    CHECK(EPI_VPU_IOCTL_DEC_DEQUEUE != 0u);
+    CHECK((EPI_VPU_IOCTL_DEC_DEQUEUE & 3u) == METHOD_OUT_DIRECT);
+}
+
 int main()
 {
     const auto colorFlags = EpiVkImageBaseFlags(false, 1);
@@ -888,6 +1118,8 @@ int main()
     TestSubAllocator();
     TestFeatureLevel12Caps();
     TestTiledHelpersAndFormats();
+    TestNv12AndVideoHelpers();
+    TestH264DxvaAssembler();
     printf("umd_vk_test: %d checks, %d failures\n", g_Checks, g_Fails);
     return g_Fails ? 1 : 0;
 }
