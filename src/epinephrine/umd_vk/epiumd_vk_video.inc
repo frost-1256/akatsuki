@@ -4,6 +4,7 @@
 
 #include "epiumd_vk_video_shaders.h"
 #include "epiumd_vk_h264_dxva.h"
+#include "epiumd_vk_hevc_dxva.h"
 #include "epiumd_vk_video_vpu.inc"
 
 // {463707f8-a1d0-4585-876d-83aa6d60b89e} D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0
@@ -12,6 +13,9 @@ static const GUID EPI_GUID_VP9_VLD_PROFILE0 =
 // {1b81be68-a0c7-11d3-b984-00c04f2e73c5} D3D11_DECODER_PROFILE_H264_VLD_NOFGT
 static const GUID EPI_GUID_H264_VLD_NOFGT =
     { 0x1b81be68u, 0xa0c7u, 0x11d3u, { 0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5 } };
+// {5b11d51b-2f4c-4452-bcc3-09f2a1160cc0} D3D11_DECODER_PROFILE_HEVC_VLD_MAIN
+static const GUID EPI_GUID_HEVC_VLD_MAIN =
+    { 0x5b11d51bu, 0x2f4cu, 0x4452u, { 0xbc, 0xc3, 0x09, 0xf2, 0xa1, 0x16, 0x0c, 0xc0 } };
 // {1b81bed0-a0c7-11d3-b984-00c04f2e73c5} DXVA_NoEncrypt
 static const GUID EPI_GUID_DXVA_NOENCRYPT =
     { 0x1b81bed0u, 0xa0c7u, 0x11d3u, { 0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5 } };
@@ -99,7 +103,7 @@ struct EpiVkVideoDecoder {
     SRWLOCK lock = SRWLOCK_INIT;
     D3D11_1DDI_VIDEO_DECODER_DESC desc = {};
     D3D11_1DDI_VIDEO_DECODER_CONFIG config = {};
-    uint32_t codec = 0; // EPI_VDEC_CODEC_VP9 or EPI_VDEC_CODEC_H264
+    uint32_t codec = 0; // EPI_VDEC_CODEC_VP9, EPI_VDEC_CODEC_H264, or EPI_VDEC_CODEC_HEVC
     void* session = nullptr;
     EpiVideoSessionInfo sessionInfo = {};
     EpiVkResource* activeOutput = nullptr;
@@ -117,6 +121,12 @@ struct EpiVkVideoDecoder {
     EpiDxvaQmatrixH264 h264Qm = {};
     std::vector<EpiDxvaSliceH264Short> h264Slices;
     EpiH264DxvaAssembler h264Asm;
+    bool hasHevcPic = false;
+    EpiDxvaPicParamsHEVC hevcPic = {};
+    bool hasHevcQm = false;
+    EpiDxvaQmatrixHEVC hevcQm = {};
+    std::vector<EpiDxvaSliceShort> hevcSlices;
+    EpiHevcDxvaAssembler hevcAsm;
     std::vector<uint8_t> auBuf;
 };
 
@@ -466,6 +476,7 @@ static uint32_t CodecFromProfileGuid(const GUID* g)
     if (!g) return 0u;
     if (memcmp(g, &EPI_GUID_VP9_VLD_PROFILE0, sizeof(GUID)) == 0) return EPI_VDEC_CODEC_VP9;
     if (memcmp(g, &EPI_GUID_H264_VLD_NOFGT, sizeof(GUID)) == 0)   return EPI_VDEC_CODEC_H264;
+    if (memcmp(g, &EPI_GUID_HEVC_VLD_MAIN, sizeof(GUID)) == 0)    return EPI_VDEC_CODEC_HEVC;
     return 0u;
 }
 
@@ -520,6 +531,9 @@ static VOID APIENTRY VkGetVideoDecoderProfile(D3D10DDI_HDEVICE hDev, UINT idx, G
     }
     if (d->video.backendCaps.codecMask & EPI_VDEC_CODEC_H264) {
         if (cur++ == idx) { *pProfile = EPI_GUID_H264_VLD_NOFGT; return; }
+    }
+    if (d->video.backendCaps.codecMask & EPI_VDEC_CODEC_HEVC) {
+        if (cur++ == idx) { *pProfile = EPI_GUID_HEVC_VLD_MAIN; return; }
     }
 }
 
@@ -577,8 +591,8 @@ static VOID APIENTRY VkGetVideoDecoderConfig(D3D10DDI_HDEVICE hDev, const D3D11_
     pCfg->guidConfigBitstreamEncryption = EPI_GUID_DXVA_NOENCRYPT;
     pCfg->guidConfigMBcontrolEncryption = EPI_GUID_DXVA_NOENCRYPT;
     pCfg->guidConfigResidDiffEncryption = EPI_GUID_DXVA_NOENCRYPT;
-    // VP9 uses raw compressed frames (1); H.264 uses DXVA short slice control + bitstream (2).
-    pCfg->ConfigBitstreamRaw = (codec == EPI_VDEC_CODEC_H264) ? 2u : 1u;
+    // VP9 uses raw compressed frames (1); H.264/HEVC use DXVA short slice control + bitstream (2).
+    pCfg->ConfigBitstreamRaw = (codec == EPI_VDEC_CODEC_H264 || codec == EPI_VDEC_CODEC_HEVC) ? 2u : 1u;
     pCfg->ConfigMinRenderTargetBuffCount = (USHORT)std::max<UINT>(d->video.backendCaps.minDpbBuffers, 4u);
     EpiVkLogVerbose("GetVideoDecoderConfig idx=%u codec=0x%X raw=%u minRT=%u",
                     idx, codec, pCfg->ConfigBitstreamRaw, (UINT)pCfg->ConfigMinRenderTargetBuffCount);
@@ -596,6 +610,7 @@ static VOID APIENTRY VkGetVideoDecoderBufferTypeCount(D3D10DDI_HDEVICE hDev, con
     const uint32_t codec = CodecFromProfileGuid(&pDesc->Guid);
     if (codec == EPI_VDEC_CODEC_VP9)       *pCount = 2u;
     else if (codec == EPI_VDEC_CODEC_H264) *pCount = 4u;
+    else if (codec == EPI_VDEC_CODEC_HEVC) *pCount = 4u;
     EpiVkLogVerbose("GetVideoDecoderBufferTypeCount codec=0x%X -> %u", codec, *pCount);
 }
 
@@ -613,6 +628,11 @@ static VOID APIENTRY VkGetVideoDecoderBufferInfo(D3D10DDI_HDEVICE hDev, const D3
     } else if (codec == EPI_VDEC_CODEC_H264) {
         if (idx == 0u)      { pInfo->Type = D3D11_1DDI_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS;          pInfo->Size = sizeof(EpiDxvaPicParamsH264); }
         else if (idx == 1u) { pInfo->Type = D3D11_1DDI_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX; pInfo->Size = sizeof(EpiDxvaQmatrixH264); }
+        else if (idx == 2u) { pInfo->Type = D3D11_1DDI_VIDEO_DECODER_BUFFER_SLICE_CONTROL;               pInfo->Size = 64u * 1024u; }
+        else if (idx == 3u) { pInfo->Type = D3D11_1DDI_VIDEO_DECODER_BUFFER_BITSTREAM;                   pInfo->Size = 2u * 1024u * 1024u; }
+    } else if (codec == EPI_VDEC_CODEC_HEVC) {
+        if (idx == 0u)      { pInfo->Type = D3D11_1DDI_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS;          pInfo->Size = sizeof(EpiDxvaPicParamsHEVC); }
+        else if (idx == 1u) { pInfo->Type = D3D11_1DDI_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX; pInfo->Size = sizeof(EpiDxvaQmatrixHEVC); }
         else if (idx == 2u) { pInfo->Type = D3D11_1DDI_VIDEO_DECODER_BUFFER_SLICE_CONTROL;               pInfo->Size = 64u * 1024u; }
         else if (idx == 3u) { pInfo->Type = D3D11_1DDI_VIDEO_DECODER_BUFFER_BITSTREAM;                   pInfo->Size = 2u * 1024u * 1024u; }
     }
@@ -726,6 +746,9 @@ static HRESULT APIENTRY VkVideoDecoderBeginFrame(D3D10DDI_HDEVICE, D3D11_1DDI_HD
     dec->hasH264Pic = false;
     dec->hasH264Qm = false;
     dec->h264Slices.clear();
+    dec->hasHevcPic = false;
+    dec->hasHevcQm = false;
+    dec->hevcSlices.clear();
     ReleaseSRWLockExclusive(&dec->lock);
     return S_OK;
 }
@@ -775,12 +798,18 @@ static HRESULT SubmitDecoderBuffersCommon(EpiVkDevice* d, D3D11_1DDI_HDECODE hDe
             } else if (dec->codec == EPI_VDEC_CODEC_H264 && b.size >= sizeof(EpiDxvaPicParamsH264)) {
                 memcpy(&dec->h264Pic, ptr, sizeof(dec->h264Pic));
                 dec->hasH264Pic = true;
+            } else if (dec->codec == EPI_VDEC_CODEC_HEVC && b.size >= sizeof(EpiDxvaPicParamsHEVC)) {
+                memcpy(&dec->hevcPic, ptr, sizeof(dec->hevcPic));
+                dec->hasHevcPic = true;
             }
             break;
         case D3D11_1DDI_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX:
             if (dec->codec == EPI_VDEC_CODEC_H264 && b.size >= sizeof(EpiDxvaQmatrixH264)) {
                 memcpy(&dec->h264Qm, ptr, sizeof(dec->h264Qm));
                 dec->hasH264Qm = true;
+            } else if (dec->codec == EPI_VDEC_CODEC_HEVC && b.size >= sizeof(EpiDxvaQmatrixHEVC)) {
+                memcpy(&dec->hevcQm, ptr, sizeof(dec->hevcQm));
+                dec->hasHevcQm = true;
             }
             break;
         case D3D11_1DDI_VIDEO_DECODER_BUFFER_SLICE_CONTROL:
@@ -788,6 +817,10 @@ static HRESULT SubmitDecoderBuffersCommon(EpiVkDevice* d, D3D11_1DDI_HDECODE hDe
                 const size_t n = b.size / sizeof(EpiDxvaSliceH264Short);
                 dec->h264Slices.resize(n);
                 memcpy(dec->h264Slices.data(), ptr, n * sizeof(EpiDxvaSliceH264Short));
+            } else if (dec->codec == EPI_VDEC_CODEC_HEVC && b.size >= sizeof(EpiDxvaSliceShort)) {
+                const size_t n = b.size / sizeof(EpiDxvaSliceShort);
+                dec->hevcSlices.resize(n);
+                memcpy(dec->hevcSlices.data(), ptr, n * sizeof(EpiDxvaSliceShort));
             }
             break;
         case D3D11_1DDI_VIDEO_DECODER_BUFFER_BITSTREAM:
@@ -814,6 +847,20 @@ static HRESULT SubmitDecoderBuffersCommon(EpiVkDevice* d, D3D11_1DDI_HDECODE hDe
             if (dec->hasH264Pic && !dec->h264Slices.empty()) {
                 if (dec->h264Asm.Assemble(dec->h264Pic, dec->hasH264Qm ? &dec->h264Qm : nullptr,
                                           dec->h264Slices.data(), dec->h264Slices.size(),
+                                          bsPtr, bsSize, dec->desc.SampleWidth, dec->desc.SampleHeight,
+                                          dec->auBuf)) {
+                    submitPtr = dec->auBuf.data();
+                    submitSize = dec->auBuf.size();
+                }
+            }
+            ok = d->video.backend.SubmitAccessUnit(d->video.backend.ctx, dec->session, submitPtr, submitSize,
+                                                   seq * 16667ULL, tag, 0u, &subRes);
+        } else if (dec->codec == EPI_VDEC_CODEC_HEVC) {
+            const uint8_t* submitPtr = bsPtr;
+            size_t submitSize = bsSize;
+            if (dec->hasHevcPic && !dec->hevcSlices.empty()) {
+                if (dec->hevcAsm.Assemble(dec->hevcPic, dec->hasHevcQm ? &dec->hevcQm : nullptr,
+                                          dec->hevcSlices.data(), dec->hevcSlices.size(),
                                           bsPtr, bsSize, dec->desc.SampleWidth, dec->desc.SampleHeight,
                                           dec->auBuf)) {
                     submitPtr = dec->auBuf.data();

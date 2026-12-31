@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-// Standalone ARM64 D3D11 Video & NV12 verification test for epiumd_vk.dll (Phase 1 + Phase 2a/2b).
+// Standalone ARM64 D3D11 Video & NV12 verification test for epiumd_vk.dll (Phase 1 + Phase 2a/2b/2c).
 //
-// Usage: epivideotest.exe [--warp] [--vp9 <file.ivf>] [--h264 <file.h264>] [--max-frames N]
+// Usage: epivideotest.exe [--warp] [--vp9 <file.ivf>] [--h264 <file.h264>] [--hevc <file.h265>] [--max-frames N]
 #include <windows.h>
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
@@ -16,6 +16,7 @@
 #include <wrl/client.h>
 
 #include "../../src/epinephrine/umd_vk/epiumd_vk_h264_dxva.h"
+#include "../../src/epinephrine/umd_vk/epiumd_vk_hevc_dxva.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -1115,17 +1116,538 @@ static void TestDecodeH264AnnexB(ID3D11Device* dev, ID3D11DeviceContext* ctx, co
     else LogFail("DecodeH264", "no frames decoded");
 }
 
+// ---- Phase 2c: HEVC (H.265) Annex-B D3D11VA CLI Test ----
+static std::vector<NaluSpan> SplitAnnexBHevc(const std::vector<uint8_t>& buf)
+{
+    std::vector<NaluSpan> out;
+    size_t i = 0;
+    size_t curStart = SIZE_MAX;
+    while (i + 3u <= buf.size()) {
+        size_t sc = 0;
+        if (i + 4u <= buf.size() && buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 0 && buf[i + 3] == 1) sc = 4;
+        else if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1) sc = 3;
+        if (sc) {
+            if (curStart != SIZE_MAX && i > curStart) {
+                out.push_back({ curStart, i - curStart, (uint8_t)((buf[curStart] >> 1) & 0x3Fu) });
+            }
+            i += sc;
+            curStart = i;
+            continue;
+        }
+        ++i;
+    }
+    if (curStart != SIZE_MAX && buf.size() > curStart) {
+        out.push_back({ curStart, buf.size() - curStart, (uint8_t)((buf[curStart] >> 1) & 0x3Fu) });
+    }
+    return out;
+}
+
+struct HevcParsedStRps {
+    std::vector<int32_t> neg;
+    std::vector<uint8_t> negUsed;
+    std::vector<int32_t> pos;
+    std::vector<uint8_t> posUsed;
+};
+
+static bool ParseHevcStRpsSet(EpiHevcRawBitReader& br, uint32_t stRpsIdx, uint32_t numSpsSets,
+                              std::vector<HevcParsedStRps>& sets, HevcParsedStRps& out)
+{
+    out = {};
+    uint32_t interPred = (stRpsIdx != 0u) ? br.ReadBit() : 0u;
+    if (interPred) {
+        const uint32_t deltaIdxM1 = (stRpsIdx == numSpsSets) ? br.ReadUe() : 0u;
+        const uint32_t deltaRpsSign = br.ReadBit();
+        const uint32_t absDeltaRpsM1 = br.ReadUe();
+        if (deltaIdxM1 + 1u > stRpsIdx) return false;
+        const uint32_t refIdx = stRpsIdx - (deltaIdxM1 + 1u);
+        if (refIdx >= sets.size()) return false;
+        const HevcParsedStRps& ref = sets[refIdx];
+        const int32_t deltaRps = (1 - 2 * (int32_t)deltaRpsSign) * (int32_t)(absDeltaRpsM1 + 1u);
+        const size_t nNeg = ref.neg.size();
+        const size_t nPos = ref.pos.size();
+        std::vector<uint8_t> used(nNeg + nPos + 1u, 0u), useDelta(nNeg + nPos + 1u, 1u);
+        for (size_t j = 0; j <= nNeg + nPos; ++j) {
+            used[j] = (uint8_t)br.ReadBit();
+            if (!used[j]) useDelta[j] = (uint8_t)br.ReadBit();
+        }
+        std::vector<std::pair<int32_t, uint8_t>> negs, poss;
+        for (size_t j = 0; j < nNeg; ++j) {
+            if (!used[j] && !useDelta[j]) continue;
+            const int32_t dPoc = ref.neg[j] + deltaRps;
+            if (dPoc < 0) negs.push_back({ dPoc, used[j] });
+            else if (dPoc > 0) poss.push_back({ dPoc, used[j] });
+        }
+        for (size_t j = 0; j < nPos; ++j) {
+            const size_t k = nNeg + j;
+            if (!used[k] && !useDelta[k]) continue;
+            const int32_t dPoc = ref.pos[j] + deltaRps;
+            if (dPoc < 0) negs.push_back({ dPoc, used[k] });
+            else if (dPoc > 0) poss.push_back({ dPoc, used[k] });
+        }
+        const size_t k0 = nNeg + nPos;
+        if (used[k0] || useDelta[k0]) {
+            if (deltaRps < 0) negs.push_back({ deltaRps, used[k0] });
+            else if (deltaRps > 0) poss.push_back({ deltaRps, used[k0] });
+        }
+        std::sort(negs.begin(), negs.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::sort(poss.begin(), poss.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (const auto& e : negs) { out.neg.push_back(e.first); out.negUsed.push_back(e.second); }
+        for (const auto& e : poss) { out.pos.push_back(e.first); out.posUsed.push_back(e.second); }
+    } else {
+        const uint32_t nNeg = br.ReadUe();
+        const uint32_t nPos = br.ReadUe();
+        if (nNeg > 16u || nPos > 16u || br.eof) return false;
+        int32_t prev = 0;
+        for (uint32_t i = 0; i < nNeg; ++i) {
+            prev -= (int32_t)(br.ReadUe() + 1u);
+            out.neg.push_back(prev);
+            out.negUsed.push_back((uint8_t)br.ReadBit());
+        }
+        prev = 0;
+        for (uint32_t i = 0; i < nPos; ++i) {
+            prev += (int32_t)(br.ReadUe() + 1u);
+            out.pos.push_back(prev);
+            out.posUsed.push_back((uint8_t)br.ReadBit());
+        }
+    }
+    return !br.eof;
+}
+
+static void SkipHevcProfileTierLevel(EpiHevcRawBitReader& br, uint32_t maxSubLayersM1)
+{
+    (void)br.ReadBits(2);
+    (void)br.ReadBit();
+    (void)br.ReadBits(5);
+    (void)br.ReadBits(32);
+    (void)br.ReadBits(4);
+    (void)br.ReadBits(12);
+    (void)br.ReadBits(32);
+    (void)br.ReadBits(8);
+    uint8_t subProf[8] = {}, subLvl[8] = {};
+    for (uint32_t i = 0; i < maxSubLayersM1 && i < 8u; ++i) {
+        subProf[i] = (uint8_t)br.ReadBit();
+        subLvl[i] = (uint8_t)br.ReadBit();
+    }
+    if (maxSubLayersM1 > 0u) {
+        for (uint32_t i = maxSubLayersM1; i < 8u; ++i) (void)br.ReadBits(2);
+    }
+    for (uint32_t i = 0; i < maxSubLayersM1 && i < 8u; ++i) {
+        if (subProf[i]) {
+            (void)br.ReadBits(2); (void)br.ReadBit(); (void)br.ReadBits(5);
+            (void)br.ReadBits(32); (void)br.ReadBits(4); (void)br.ReadBits(12); (void)br.ReadBits(32);
+        }
+        if (subLvl[i]) (void)br.ReadBits(8);
+    }
+}
+
+static bool ParseHevcScalingListData(EpiHevcRawBitReader& br, EpiDxvaQmatrixHEVC& qm)
+{
+    for (int sizeId = 0; sizeId < 4; ++sizeId) {
+        const int step = (sizeId == 3) ? 3 : 1;
+        const int coefNum = (sizeId == 0) ? 16 : 64;
+        for (int matrixId = 0; matrixId < 6; matrixId += step) {
+            const uint32_t predMode = br.ReadBit();
+            uint8_t* dst = (sizeId == 0) ? qm.ucScalingLists0[matrixId]
+                         : (sizeId == 1) ? qm.ucScalingLists1[matrixId]
+                         : (sizeId == 2) ? qm.ucScalingLists2[matrixId]
+                                         : qm.ucScalingLists3[matrixId / 3];
+            if (!predMode) {
+                const uint32_t refDelta = br.ReadUe();
+                const int refId = matrixId - (int)refDelta * step;
+                if (refId >= 0 && refId < matrixId) {
+                    const uint8_t* src = (sizeId == 0) ? qm.ucScalingLists0[refId]
+                                       : (sizeId == 1) ? qm.ucScalingLists1[refId]
+                                       : (sizeId == 2) ? qm.ucScalingLists2[refId]
+                                                       : qm.ucScalingLists3[refId / 3];
+                    memcpy(dst, src, (size_t)coefNum);
+                    if (sizeId == 2) qm.ucScalingListDCCoefSizeID2[matrixId] = qm.ucScalingListDCCoefSizeID2[refId];
+                    if (sizeId == 3) qm.ucScalingListDCCoefSizeID3[matrixId / 3] = qm.ucScalingListDCCoefSizeID3[refId / 3];
+                } else {
+                    memset(dst, 16, (size_t)coefNum);
+                    if (sizeId == 2) qm.ucScalingListDCCoefSizeID2[matrixId] = 16u;
+                    if (sizeId == 3) qm.ucScalingListDCCoefSizeID3[matrixId / 3] = 16u;
+                }
+            } else {
+                int nextCoef = 8;
+                if (sizeId >= 2) {
+                    const int dc = br.ReadSe() + 8;
+                    if (sizeId == 2) qm.ucScalingListDCCoefSizeID2[matrixId] = (uint8_t)dc;
+                    else qm.ucScalingListDCCoefSizeID3[matrixId / 3] = (uint8_t)dc;
+                    nextCoef = dc;
+                }
+                for (int i = 0; i < coefNum; ++i) {
+                    nextCoef = (nextCoef + br.ReadSe() + 256) & 0xFF;
+                    dst[i] = (uint8_t)nextCoef;
+                }
+            }
+        }
+    }
+    return !br.eof;
+}
+
+static bool ParseHevcSps(const uint8_t* nalu, size_t len, EpiDxvaPicParamsHEVC& pp,
+                         EpiDxvaQmatrixHEVC& qm, bool& hasQm,
+                         std::vector<HevcParsedStRps>& stRpsSets, UINT& outW, UINT& outH)
+{
+    if (len < 6u) return false;
+    EpiHevcRawBitReader br(nalu + 2u, len - 2u);
+    (void)br.ReadBits(4); // vps_id
+    const uint32_t maxSubM1 = br.ReadBits(3);
+    (void)br.ReadBit();   // temporal_id_nesting
+    SkipHevcProfileTierLevel(br, maxSubM1);
+    (void)br.ReadUe();    // sps_id
+    pp.chroma_format_idc = (uint16_t)br.ReadUe();
+    if (pp.chroma_format_idc == 3u) pp.separate_colour_plane_flag = (uint16_t)br.ReadBit();
+    const uint32_t codedW = br.ReadUe();
+    const uint32_t codedH = br.ReadUe();
+    uint32_t cl = 0, cr = 0, ct = 0, cb = 0;
+    if (br.ReadBit()) {
+        cl = br.ReadUe(); cr = br.ReadUe(); ct = br.ReadUe(); cb = br.ReadUe();
+    }
+    pp.bit_depth_luma_minus8 = (uint16_t)br.ReadUe();
+    pp.bit_depth_chroma_minus8 = (uint16_t)br.ReadUe();
+    pp.log2_max_pic_order_cnt_lsb_minus4 = (uint16_t)br.ReadUe();
+    const uint32_t subOrderInfo = br.ReadBit();
+    const uint32_t startSub = subOrderInfo ? 0u : maxSubM1;
+    uint32_t maxReorder = 0u;
+    for (uint32_t i = startSub; i <= maxSubM1; ++i) {
+        pp.sps_max_dec_pic_buffering_minus1 = (uint8_t)br.ReadUe();
+        maxReorder = br.ReadUe();
+        (void)br.ReadUe();
+    }
+    pp.NoPicReorderingFlag = (maxReorder == 0u) ? 1u : 0u;
+    pp.log2_min_luma_coding_block_size_minus3 = (uint8_t)br.ReadUe();
+    pp.log2_diff_max_min_luma_coding_block_size = (uint8_t)br.ReadUe();
+    pp.log2_min_transform_block_size_minus2 = (uint8_t)br.ReadUe();
+    pp.log2_diff_max_min_transform_block_size = (uint8_t)br.ReadUe();
+    pp.max_transform_hierarchy_depth_inter = (uint8_t)br.ReadUe();
+    pp.max_transform_hierarchy_depth_intra = (uint8_t)br.ReadUe();
+
+    const uint32_t log2MinCb = (uint32_t)pp.log2_min_luma_coding_block_size_minus3 + 3u;
+    pp.PicWidthInMinCbsY = (uint16_t)(codedW >> log2MinCb);
+    pp.PicHeightInMinCbsY = (uint16_t)(codedH >> log2MinCb);
+    const UINT subW = (pp.chroma_format_idc == 1u || pp.chroma_format_idc == 2u) ? 2u : 1u;
+    const UINT subH = (pp.chroma_format_idc == 1u) ? 2u : 1u;
+    outW = codedW - (cl + cr) * subW;
+    outH = codedH - (ct + cb) * subH;
+
+    pp.scaling_list_enabled_flag = br.ReadBit();
+    hasQm = false;
+    if (pp.scaling_list_enabled_flag && br.ReadBit()) {
+        hasQm = ParseHevcScalingListData(br, qm);
+    }
+    pp.amp_enabled_flag = br.ReadBit();
+    pp.sample_adaptive_offset_enabled_flag = br.ReadBit();
+    pp.pcm_enabled_flag = br.ReadBit();
+    if (pp.pcm_enabled_flag) {
+        pp.pcm_sample_bit_depth_luma_minus1 = br.ReadBits(4);
+        pp.pcm_sample_bit_depth_chroma_minus1 = br.ReadBits(4);
+        pp.log2_min_pcm_luma_coding_block_size_minus3 = br.ReadUe();
+        pp.log2_diff_max_min_pcm_luma_coding_block_size = br.ReadUe();
+        pp.pcm_loop_filter_disabled_flag = br.ReadBit();
+    }
+
+    const uint32_t numSt = br.ReadUe();
+    pp.num_short_term_ref_pic_sets = (uint8_t)numSt;
+    stRpsSets.clear();
+    for (uint32_t i = 0; i < numSt; ++i) {
+        HevcParsedStRps set;
+        if (!ParseHevcStRpsSet(br, i, numSt, stRpsSets, set)) return false;
+        stRpsSets.push_back(std::move(set));
+    }
+    pp.long_term_ref_pics_present_flag = br.ReadBit();
+    pp.num_long_term_ref_pics_sps = 0u;
+    if (pp.long_term_ref_pics_present_flag) {
+        pp.num_long_term_ref_pics_sps = (uint8_t)br.ReadUe();
+        const int pocBits = (int)pp.log2_max_pic_order_cnt_lsb_minus4 + 4;
+        for (uint32_t i = 0; i < pp.num_long_term_ref_pics_sps; ++i) {
+            (void)br.ReadBits(pocBits);
+            (void)br.ReadBit();
+        }
+    }
+    pp.sps_temporal_mvp_enabled_flag = br.ReadBit();
+    pp.strong_intra_smoothing_enabled_flag = br.ReadBit();
+    return outW > 0u && outH > 0u && !br.eof;
+}
+
+static bool ParseHevcPps(const uint8_t* nalu, size_t len, EpiDxvaPicParamsHEVC& pp)
+{
+    if (len < 4u) return false;
+    EpiHevcRawBitReader br(nalu + 2u, len - 2u);
+    (void)br.ReadUe(); // pps_id
+    (void)br.ReadUe(); // sps_id
+    pp.dependent_slice_segments_enabled_flag = br.ReadBit();
+    pp.output_flag_present_flag = br.ReadBit();
+    pp.num_extra_slice_header_bits = br.ReadBits(3);
+    pp.sign_data_hiding_enabled_flag = br.ReadBit();
+    pp.cabac_init_present_flag = br.ReadBit();
+    pp.num_ref_idx_l0_default_active_minus1 = (uint8_t)br.ReadUe();
+    pp.num_ref_idx_l1_default_active_minus1 = (uint8_t)br.ReadUe();
+    pp.init_qp_minus26 = (int8_t)br.ReadSe();
+    pp.constrained_intra_pred_flag = br.ReadBit();
+    pp.transform_skip_enabled_flag = br.ReadBit();
+    pp.cu_qp_delta_enabled_flag = br.ReadBit();
+    pp.diff_cu_qp_delta_depth = pp.cu_qp_delta_enabled_flag ? (uint8_t)br.ReadUe() : 0u;
+    pp.pps_cb_qp_offset = (int8_t)br.ReadSe();
+    pp.pps_cr_qp_offset = (int8_t)br.ReadSe();
+    pp.pps_slice_chroma_qp_offsets_present_flag = br.ReadBit();
+    pp.weighted_pred_flag = br.ReadBit();
+    pp.weighted_bipred_flag = br.ReadBit();
+    pp.transquant_bypass_enabled_flag = br.ReadBit();
+    pp.tiles_enabled_flag = br.ReadBit();
+    pp.entropy_coding_sync_enabled_flag = br.ReadBit();
+    if (pp.tiles_enabled_flag) {
+        pp.num_tile_columns_minus1 = (uint8_t)br.ReadUe();
+        pp.num_tile_rows_minus1 = (uint8_t)br.ReadUe();
+        pp.uniform_spacing_flag = br.ReadBit();
+        if (!pp.uniform_spacing_flag) {
+            for (uint32_t i = 0; i < pp.num_tile_columns_minus1 && i < 19u; ++i)
+                pp.column_width_minus1[i] = (uint16_t)br.ReadUe();
+            for (uint32_t i = 0; i < pp.num_tile_rows_minus1 && i < 21u; ++i)
+                pp.row_height_minus1[i] = (uint16_t)br.ReadUe();
+        }
+        pp.loop_filter_across_tiles_enabled_flag = br.ReadBit();
+    }
+    pp.pps_loop_filter_across_slices_enabled_flag = br.ReadBit();
+    pp.deblocking_filter_override_enabled_flag = 0u;
+    pp.pps_deblocking_filter_disabled_flag = 0u;
+    pp.pps_beta_offset_div2 = 0;
+    pp.pps_tc_offset_div2 = 0;
+    if (br.ReadBit()) { // deblocking_filter_control_present_flag
+        pp.deblocking_filter_override_enabled_flag = br.ReadBit();
+        pp.pps_deblocking_filter_disabled_flag = br.ReadBit();
+        if (!pp.pps_deblocking_filter_disabled_flag) {
+            pp.pps_beta_offset_div2 = (int8_t)br.ReadSe();
+            pp.pps_tc_offset_div2 = (int8_t)br.ReadSe();
+        }
+    }
+    if (br.ReadBit()) { // pps_scaling_list_data_present_flag
+        EpiDxvaQmatrixHEVC tmp = {};
+        (void)ParseHevcScalingListData(br, tmp);
+    }
+    pp.lists_modification_present_flag = br.ReadBit();
+    pp.log2_parallel_merge_level_minus2 = (uint8_t)br.ReadUe();
+    pp.slice_segment_header_extension_present_flag = br.ReadBit();
+    return !br.eof;
+}
+
+static void TestDecodeHevcAnnexB(ID3D11Device* dev, ID3D11DeviceContext* ctx, const char* path, UINT maxFrames)
+{
+    Step("TestDecodeHevcAnnexB: %s", path);
+    std::vector<uint8_t> file;
+    if (!ReadFileBytes(path, file)) { LogFail("DecodeHEVC", "failed to read %s", path); return; }
+    const auto nalus = SplitAnnexBHevc(file);
+
+    EpiDxvaPicParamsHEVC pp = {};
+    EpiDxvaQmatrixHEVC qm = {};
+    bool hasQm = false;
+    std::vector<HevcParsedStRps> stRpsSets;
+    UINT w = 0, h = 0;
+    for (const auto& n : nalus) {
+        if (n.type == 33u && w == 0u) ParseHevcSps(file.data() + n.off, n.len, pp, qm, hasQm, stRpsSets, w, h);
+        else if (n.type == 34u) ParseHevcPps(file.data() + n.off, n.len, pp);
+    }
+    if (!w || !h) { LogFail("DecodeHEVC", "no valid HEVC SPS found in %s", path); return; }
+
+    ComPtr<ID3D11VideoDevice> vdev;
+    ComPtr<ID3D11VideoContext> vctx;
+    if (FAILED(dev->QueryInterface(IID_PPV_ARGS(&vdev))) || FAILED(ctx->QueryInterface(IID_PPV_ARGS(&vctx)))) {
+        LogFail("DecodeHEVC", "QI VideoDevice/VideoContext failed"); return;
+    }
+
+    D3D11_VIDEO_DECODER_DESC desc = {};
+    desc.Guid = { 0x5b11d51bu, 0x2f4cu, 0x4452u, { 0xbc, 0xc3, 0x09, 0xf2, 0xa1, 0x16, 0x0c, 0xc0 } };
+    desc.SampleWidth = w; desc.SampleHeight = h; desc.OutputFormat = DXGI_FORMAT_NV12;
+    UINT cfgCount = 0;
+    if (FAILED(vdev->GetVideoDecoderConfigCount(&desc, &cfgCount)) || cfgCount == 0) {
+        LogFail("DecodeHEVC", "GetVideoDecoderConfigCount=%u (check umd.cfg [umd] VideoDecode=1)", cfgCount); return;
+    }
+    D3D11_VIDEO_DECODER_CONFIG cfg = {};
+    if (FAILED(vdev->GetVideoDecoderConfig(&desc, 0, &cfg))) { LogFail("DecodeHEVC", "GetVideoDecoderConfig failed"); return; }
+    ComPtr<ID3D11VideoDecoder> dec;
+    HRESULT hrDec = vdev->CreateVideoDecoder(&desc, &cfg, &dec);
+    if (FAILED(hrDec) || !dec) {
+        LogFail("DecodeHEVC", "CreateVideoDecoder(%ux%u raw=%u minRT=%u) hr=0x%08lX",
+                desc.SampleWidth, desc.SampleHeight, cfg.ConfigBitstreamRaw, cfg.ConfigMinRenderTargetBuffCount,
+                (unsigned long)hrDec);
+        return;
+    }
+
+    const UINT poolSize = 8u;
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = poolSize;
+    td.Format = DXGI_FORMAT_NV12; td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE;
+    ComPtr<ID3D11Texture2D> pool;
+    if (FAILED(dev->CreateTexture2D(&td, nullptr, &pool)) || !pool) { LogFail("DecodeHEVC", "create NV12 pool failed"); return; }
+
+    D3D11_TEXTURE2D_DESC sd = td;
+    sd.ArraySize = 1; sd.Usage = D3D11_USAGE_STAGING; sd.BindFlags = 0; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> st;
+    if (FAILED(dev->CreateTexture2D(&sd, nullptr, &st)) || !st) { LogFail("DecodeHEVC", "create staging failed"); return; }
+
+    ComPtr<ID3D11VideoDecoderOutputView> ovs[poolSize];
+    for (UINT i = 0; i < poolSize; ++i) {
+        D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC ovd = {};
+        ovd.DecodeProfile = desc.Guid;
+        ovd.ViewDimension = D3D11_VDOV_DIMENSION_TEXTURE2D;
+        ovd.Texture2D.ArraySlice = i;
+        if (FAILED(vdev->CreateVideoDecoderOutputView(pool.Get(), &ovd, &ovs[i]))) {
+            LogFail("DecodeHEVC", "CreateVideoDecoderOutputView[%u] failed", i); return;
+        }
+    }
+
+    int32_t prevPocLsb = 0, prevPocMsb = 0;
+    UINT frames = 0;
+    UINT spsRpsCount = 0;
+
+    for (const auto& n : nalus) {
+        if (maxFrames > 0 && frames >= maxFrames) break;
+        if (n.type == 33u) { ParseHevcSps(file.data() + n.off, n.len, pp, qm, hasQm, stRpsSets, w, h); continue; }
+        if (n.type == 34u) { ParseHevcPps(file.data() + n.off, n.len, pp); continue; }
+        if (n.type > 31u || n.len < 4u) continue;
+
+        EpiHevcRawBitReader br(file.data() + n.off + 2u, n.len - 2u);
+        const uint32_t firstSlice = br.ReadBit();
+        if (!firstSlice) continue; // submit single-slice frames only in this harness
+        const bool isIrap = (n.type >= 16u && n.type <= 23u);
+        const bool isIdr = (n.type == 19u || n.type == 20u);
+        if (isIrap) (void)br.ReadBit(); // no_output_of_prior_pics_flag
+        (void)br.ReadUe();              // pps_id
+        for (uint32_t i = 0; i < pp.num_extra_slice_header_bits; ++i) (void)br.ReadBit();
+        const uint32_t sliceType = br.ReadUe();
+        if (pp.output_flag_present_flag) (void)br.ReadBit();
+        if (pp.separate_colour_plane_flag) (void)br.ReadBits(2);
+
+        int32_t poc = 0;
+        uint32_t spsRpsFlag = 0u;
+        HevcParsedStRps curRps;
+        if (!isIdr) {
+            const int pocBits = (int)pp.log2_max_pic_order_cnt_lsb_minus4 + 4;
+            const int32_t maxPocLsb = 1 << pocBits;
+            const int32_t pocLsb = (int32_t)br.ReadBits(pocBits);
+            int32_t pocMsb = prevPocMsb;
+            if ((pocLsb < prevPocLsb) && ((prevPocLsb - pocLsb) >= (maxPocLsb / 2))) pocMsb = prevPocMsb + maxPocLsb;
+            else if ((pocLsb > prevPocLsb) && ((pocLsb - prevPocLsb) > (maxPocLsb / 2))) pocMsb = prevPocMsb - maxPocLsb;
+            poc = pocMsb + pocLsb;
+            if (n.type != 0u && n.type != 2u && n.type != 4u && n.type != 6u) { // reference picture heuristic
+                prevPocLsb = pocLsb;
+                prevPocMsb = pocMsb;
+            }
+            spsRpsFlag = br.ReadBit();
+            if (spsRpsFlag) {
+                ++spsRpsCount;
+                const int idxBits = EpiHevcCeilLog2(pp.num_short_term_ref_pic_sets);
+                const uint32_t idx = (idxBits > 0) ? br.ReadBits(idxBits) : 0u;
+                if (idx < stRpsSets.size()) curRps = stRpsSets[idx];
+            } else {
+                ParseHevcStRpsSet(br, pp.num_short_term_ref_pic_sets, pp.num_short_term_ref_pic_sets, stRpsSets, curRps);
+            }
+        } else {
+            prevPocLsb = 0;
+            prevPocMsb = 0;
+        }
+
+        // Populate DXVA_PicParams_HEVC DPB lists from active parsed RPS + retained POCs.
+        pp.IrapPicFlag = isIrap ? 1u : 0u;
+        pp.IdrPicFlag = isIdr ? 1u : 0u;
+        pp.IntraPicFlag = (isIrap || sliceType == 2u) ? 1u : 0u;
+        pp.CurrPicOrderCntVal = poc;
+        const UINT slice = frames % poolSize;
+        pp.CurrPic.Index7Bits = (uint8_t)slice;
+        pp.CurrPic.AssociatedFlag = 0u;
+        memset(pp.RefPicList, 0xFF, sizeof(pp.RefPicList));
+        memset(pp.PicOrderCntValList, 0, sizeof(pp.PicOrderCntValList));
+        memset(pp.RefPicSetStCurrBefore, 0xFF, sizeof(pp.RefPicSetStCurrBefore));
+        memset(pp.RefPicSetStCurrAfter, 0xFF, sizeof(pp.RefPicSetStCurrAfter));
+        memset(pp.RefPicSetLtCurr, 0xFF, sizeof(pp.RefPicSetLtCurr));
+
+        uint8_t rplCount = 0u, beforeCount = 0u, afterCount = 0u;
+        auto addDpbRef = [&](int32_t refPoc, bool isBefore, bool used) {
+            if (rplCount >= 15u) return;
+            const uint8_t slot = rplCount++;
+            pp.RefPicList[slot].Index7Bits = slot;
+            pp.RefPicList[slot].AssociatedFlag = 0u;
+            pp.PicOrderCntValList[slot] = refPoc;
+            if (used && isBefore && beforeCount < 8u) pp.RefPicSetStCurrBefore[beforeCount++] = slot;
+            if (used && !isBefore && afterCount < 8u) pp.RefPicSetStCurrAfter[afterCount++] = slot;
+        };
+        for (size_t i = 0; i < curRps.neg.size(); ++i) addDpbRef(poc + curRps.neg[i], true, curRps.negUsed[i] != 0u);
+        for (size_t i = 0; i < curRps.pos.size(); ++i) addDpbRef(poc + curRps.pos[i], false, curRps.posUsed[i] != 0u);
+
+        if (FAILED(vctx->DecoderBeginFrame(dec.Get(), ovs[slice].Get(), 0, nullptr))) {
+            LogFail("DecodeHEVC", "DecoderBeginFrame[%u] failed", frames); return;
+        }
+        UINT ppSz = 0, qmSz = 0, scSz = 0, bsSz = 0;
+        void *ppPtr = nullptr, *qmPtr = nullptr, *scPtr = nullptr, *bsPtr = nullptr;
+        if (FAILED(vctx->GetDecoderBuffer(dec.Get(), D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS, &ppSz, &ppPtr)) ||
+            FAILED(vctx->GetDecoderBuffer(dec.Get(), D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL, &scSz, &scPtr)) ||
+            FAILED(vctx->GetDecoderBuffer(dec.Get(), D3D11_VIDEO_DECODER_BUFFER_BITSTREAM, &bsSz, &bsPtr))) {
+            LogFail("DecodeHEVC", "GetDecoderBuffer[%u] failed", frames); return;
+        }
+        memcpy(ppPtr, &pp, sizeof(pp));
+        std::vector<uint8_t> oneSlice = { 0, 0, 0, 1 };
+        oneSlice.insert(oneSlice.end(), file.data() + n.off, file.data() + n.off + n.len);
+        const UINT copySz = (oneSlice.size() <= bsSz) ? (UINT)oneSlice.size() : bsSz;
+        memcpy(bsPtr, oneSlice.data(), copySz);
+        EpiDxvaSliceShort sl = { 0u, copySz, 0u };
+        memcpy(scPtr, &sl, sizeof(sl));
+        vctx->ReleaseDecoderBuffer(dec.Get(), D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS);
+        vctx->ReleaseDecoderBuffer(dec.Get(), D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL);
+        vctx->ReleaseDecoderBuffer(dec.Get(), D3D11_VIDEO_DECODER_BUFFER_BITSTREAM);
+
+        UINT bufCount = 3u;
+        D3D11_VIDEO_DECODER_BUFFER_DESC bds[4] = {};
+        bds[0].BufferType = D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS; bds[0].DataSize = sizeof(pp);
+        bds[1].BufferType = D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL; bds[1].DataSize = sizeof(sl);
+        bds[2].BufferType = D3D11_VIDEO_DECODER_BUFFER_BITSTREAM; bds[2].DataSize = copySz;
+        if (hasQm && SUCCEEDED(vctx->GetDecoderBuffer(dec.Get(), D3D11_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX, &qmSz, &qmPtr)) &&
+            qmSz >= sizeof(qm)) {
+            memcpy(qmPtr, &qm, sizeof(qm));
+            vctx->ReleaseDecoderBuffer(dec.Get(), D3D11_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX);
+            bds[3].BufferType = D3D11_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX;
+            bds[3].DataSize = sizeof(qm);
+            bufCount = 4u;
+        }
+        if (FAILED(vctx->SubmitDecoderBuffers(dec.Get(), bufCount, bds))) {
+            LogFail("DecodeHEVC", "SubmitDecoderBuffers[%u] failed", frames); return;
+        }
+        if (FAILED(vctx->DecoderEndFrame(dec.Get()))) {
+            LogFail("DecodeHEVC", "DecoderEndFrame[%u] failed", frames); return;
+        }
+
+        ctx->CopySubresourceRegion(st.Get(), 0, 0, 0, 0, pool.Get(), slice, nullptr);
+        D3D11_MAPPED_SUBRESOURCE m = {};
+        if (SUCCEEDED(ctx->Map(st.Get(), 0, D3D11_MAP_READ, 0, &m)) && m.pData) {
+            const uint8_t* y = static_cast<const uint8_t*>(m.pData);
+            const uint8_t* uv = y + (size_t)m.RowPitch * h;
+            const uint64_t h64 = Fnv1aNv12(y, m.RowPitch, uv, m.RowPitch, w, h);
+            printf("  HEVC frame[%u] type=%u poc=%d spsRps=%u slice=%u %ux%u bytes=%u fnv1a=0x%016llX Y0=%u\n",
+                   frames, (UINT)n.type, poc, spsRpsFlag, slice, w, h, copySz, (unsigned long long)h64, y[0]);
+            ctx->Unmap(st.Get(), 0);
+        }
+        if (frames == 0) {
+            VerifyVpBlitFrame(dev, ctx, vdev.Get(), vctx.Get(), pool.Get(), slice, w, h, "DecodeHEVC_VpBlt");
+        }
+        ++frames;
+    }
+    if (frames > 0) LogPass("DecodeHEVC", "decoded %u frames (%ux%u, spsRpsInlined=%u)", frames, w, h, spsRpsCount);
+    else LogFail("DecodeHEVC", "no frames decoded");
+}
+
 int main(int argc, char** argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const char* vp9Path = nullptr;
     const char* h264Path = nullptr;
+    const char* hevcPath = nullptr;
     UINT maxFrames = 8u;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--warp") == 0) g_UseWarp = true;
         else if (strcmp(argv[i], "--vp9") == 0 && i + 1 < argc) vp9Path = argv[++i];
         else if (strcmp(argv[i], "--h264") == 0 && i + 1 < argc) h264Path = argv[++i];
+        else if (strcmp(argv[i], "--hevc") == 0 && i + 1 < argc) hevcPath = argv[++i];
         else if (strcmp(argv[i], "--max-frames") == 0 && i + 1 < argc) maxFrames = (UINT)strtoul(argv[++i], nullptr, 0);
     }
     printf("epivideotest (%s)\n", g_UseWarp ? "WARP" : "HARDWARE");
@@ -1147,6 +1669,7 @@ int main(int argc, char** argv)
 
     if (vp9Path)  TestDecodeVp9Ivf(dev.Get(), ctx.Get(), vp9Path, maxFrames);
     if (h264Path) TestDecodeH264AnnexB(dev.Get(), ctx.Get(), h264Path, maxFrames);
+    if (hevcPath) TestDecodeHevcAnnexB(dev.Get(), ctx.Get(), hevcPath, maxFrames);
 
     Step("Teardown");
     printf("RESULT: %d passed, %d failed\n", g_Pass, g_Fail);

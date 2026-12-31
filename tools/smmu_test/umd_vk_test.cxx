@@ -7,6 +7,7 @@
 #include "../../src/epinephrine/umd_vk/epiumd_vk_video_backend.h"
 #include "../../src/epinephrine/umd_vk/epiumd_vk_vpu_abi.h"
 #include "../../src/epinephrine/umd_vk/epiumd_vk_h264_dxva.h"
+#include "../../src/epinephrine/umd_vk/epiumd_vk_hevc_dxva.h"
 #include <dxva.h>
 
 static_assert(sizeof(EpiDxvaPicParamsH264) == sizeof(DXVA_PicParams_H264), "H264 PicParams size mismatch");
@@ -19,6 +20,62 @@ static_assert(sizeof(EpiDxvaPicParamsVP9) == sizeof(DXVA_PicParams_VP9), "VP9 Pi
 static_assert(offsetof(EpiDxvaPicParamsVP9, width) == offsetof(DXVA_PicParams_VP9, width), "VP9 width offset");
 static_assert(offsetof(EpiDxvaPicParamsVP9, ref_frame_map) == offsetof(DXVA_PicParams_VP9, ref_frame_map), "VP9 ref_frame_map offset");
 static_assert(offsetof(EpiDxvaPicParamsVP9, StatusReportFeedbackNumber) == offsetof(DXVA_PicParams_VP9, StatusReportFeedbackNumber), "VP9 status offset");
+
+static_assert(sizeof(EpiDxvaPicEntryHEVC) == sizeof(DXVA_PicEntry_HEVC), "HEVC PicEntry size mismatch");
+static_assert(sizeof(EpiDxvaPicParamsHEVC) == sizeof(DXVA_PicParams_HEVC), "HEVC PicParams size mismatch");
+#define EPI_HEVC_OFF_CHECK(field) \
+    static_assert(offsetof(EpiDxvaPicParamsHEVC, field) == offsetof(DXVA_PicParams_HEVC, field), "HEVC offset " #field)
+EPI_HEVC_OFF_CHECK(PicWidthInMinCbsY);
+EPI_HEVC_OFF_CHECK(PicHeightInMinCbsY);
+EPI_HEVC_OFF_CHECK(wFormatAndSequenceInfoFlags);
+EPI_HEVC_OFF_CHECK(CurrPic);
+EPI_HEVC_OFF_CHECK(sps_max_dec_pic_buffering_minus1);
+EPI_HEVC_OFF_CHECK(log2_min_luma_coding_block_size_minus3);
+EPI_HEVC_OFF_CHECK(log2_diff_max_min_luma_coding_block_size);
+EPI_HEVC_OFF_CHECK(log2_min_transform_block_size_minus2);
+EPI_HEVC_OFF_CHECK(log2_diff_max_min_transform_block_size);
+EPI_HEVC_OFF_CHECK(max_transform_hierarchy_depth_inter);
+EPI_HEVC_OFF_CHECK(max_transform_hierarchy_depth_intra);
+EPI_HEVC_OFF_CHECK(num_short_term_ref_pic_sets);
+EPI_HEVC_OFF_CHECK(num_long_term_ref_pics_sps);
+EPI_HEVC_OFF_CHECK(num_ref_idx_l0_default_active_minus1);
+EPI_HEVC_OFF_CHECK(num_ref_idx_l1_default_active_minus1);
+EPI_HEVC_OFF_CHECK(init_qp_minus26);
+EPI_HEVC_OFF_CHECK(ucNumDeltaPocsOfRefRpsIdx);
+EPI_HEVC_OFF_CHECK(wNumBitsForShortTermRPSInSlice);
+EPI_HEVC_OFF_CHECK(ReservedBits2);
+EPI_HEVC_OFF_CHECK(dwCodingParamToolFlags);
+EPI_HEVC_OFF_CHECK(dwCodingSettingPicturePropertyFlags);
+EPI_HEVC_OFF_CHECK(pps_cb_qp_offset);
+EPI_HEVC_OFF_CHECK(pps_cr_qp_offset);
+EPI_HEVC_OFF_CHECK(num_tile_columns_minus1);
+EPI_HEVC_OFF_CHECK(num_tile_rows_minus1);
+EPI_HEVC_OFF_CHECK(column_width_minus1);
+EPI_HEVC_OFF_CHECK(row_height_minus1);
+EPI_HEVC_OFF_CHECK(diff_cu_qp_delta_depth);
+EPI_HEVC_OFF_CHECK(pps_beta_offset_div2);
+EPI_HEVC_OFF_CHECK(pps_tc_offset_div2);
+EPI_HEVC_OFF_CHECK(log2_parallel_merge_level_minus2);
+EPI_HEVC_OFF_CHECK(CurrPicOrderCntVal);
+EPI_HEVC_OFF_CHECK(RefPicList);
+EPI_HEVC_OFF_CHECK(ReservedBits5);
+EPI_HEVC_OFF_CHECK(PicOrderCntValList);
+EPI_HEVC_OFF_CHECK(RefPicSetStCurrBefore);
+EPI_HEVC_OFF_CHECK(RefPicSetStCurrAfter);
+EPI_HEVC_OFF_CHECK(RefPicSetLtCurr);
+EPI_HEVC_OFF_CHECK(ReservedBits6);
+EPI_HEVC_OFF_CHECK(ReservedBits7);
+EPI_HEVC_OFF_CHECK(StatusReportFeedbackNumber);
+#undef EPI_HEVC_OFF_CHECK
+static_assert(sizeof(EpiDxvaQmatrixHEVC) == sizeof(DXVA_Qmatrix_HEVC), "HEVC Qmatrix size mismatch");
+static_assert(offsetof(EpiDxvaQmatrixHEVC, ucScalingLists1) == offsetof(DXVA_Qmatrix_HEVC, ucScalingLists1), "HEVC Qm1 offset");
+static_assert(offsetof(EpiDxvaQmatrixHEVC, ucScalingLists2) == offsetof(DXVA_Qmatrix_HEVC, ucScalingLists2), "HEVC Qm2 offset");
+static_assert(offsetof(EpiDxvaQmatrixHEVC, ucScalingLists3) == offsetof(DXVA_Qmatrix_HEVC, ucScalingLists3), "HEVC Qm3 offset");
+static_assert(offsetof(EpiDxvaQmatrixHEVC, ucScalingListDCCoefSizeID2) == offsetof(DXVA_Qmatrix_HEVC, ucScalingListDCCoefSizeID2), "HEVC QmDC2 offset");
+static_assert(offsetof(EpiDxvaQmatrixHEVC, ucScalingListDCCoefSizeID3) == offsetof(DXVA_Qmatrix_HEVC, ucScalingListDCCoefSizeID3), "HEVC QmDC3 offset");
+static_assert(sizeof(EpiDxvaSliceShort) == sizeof(DXVA_Slice_HEVC_Short), "HEVC SliceShort size mismatch");
+static_assert(offsetof(EpiDxvaSliceShort, SliceBytesInBuffer) == offsetof(DXVA_Slice_HEVC_Short, SliceBytesInBuffer), "HEVC SliceBytes offset");
+static_assert(offsetof(EpiDxvaSliceShort, wBadSliceChopping) == offsetof(DXVA_Slice_HEVC_Short, wBadSliceChopping), "HEVC wBadSliceChopping offset");
 
 #include <map>
 #include <math.h>
@@ -947,7 +1004,7 @@ static void TestNv12AndVideoHelpers()
     bc.supportsRawBitstream = true;
     CHECK(EpiVideoCountProfiles(bc) == 2u);
     bc.codecMask |= EPI_VDEC_CODEC_HEVC;
-    CHECK(EpiVideoCountProfiles(bc) == 2u);
+    CHECK(EpiVideoCountProfiles(bc) == 3u);
     bc.outputFormatMask = 0u;
     CHECK(EpiVideoCountProfiles(bc) == 0u);
 }
@@ -1089,6 +1146,396 @@ static void TestH264DxvaAssembler()
     CHECK((EPI_VPU_IOCTL_DEC_DEQUEUE & 3u) == METHOD_OUT_DIRECT);
 }
 
+static void TestHevcDxvaAssembler()
+{
+    auto readPtl = [](EpiH264BitReader& r, uint8_t& outProfile, uint8_t& outLevel) {
+        CHECK(r.ReadBits(2) == 0u);          // general_profile_space
+        CHECK(r.ReadBit() == 0u);            // general_tier_flag
+        outProfile = (uint8_t)r.ReadBits(5); // general_profile_idc
+        CHECK(r.ReadBits(32) == 0x60000000u);
+        CHECK(r.ReadBit() == 1u && r.ReadBit() == 0u && r.ReadBit() == 1u && r.ReadBit() == 1u);
+        CHECK(r.ReadBits(12) == 0u && r.ReadBits(32) == 0u);
+        outLevel = (uint8_t)r.ReadBits(8);
+    };
+
+    // 1. Emulation prevention insertion & removal with 2-byte HEVC NAL header
+    {
+        const uint8_t rbsp[] = { 0x00, 0x00, 0x00, 0x00, 0x01, 0x55, 0x00, 0x00, 0x02, 0x00, 0x00, 0x03, 0x07 };
+        std::vector<uint8_t> annexb;
+        EpiHevcEmitAnnexBNalu(annexb, 0x42u, 0x01u, rbsp, sizeof(rbsp));
+        CHECK(annexb.size() > 6u + sizeof(rbsp));
+        CHECK(annexb[4] == 0x42u && annexb[5] == 0x01u);
+        int zeros = 0;
+        for (size_t i = 6u; i < annexb.size(); ++i) {
+            if (zeros == 2) CHECK(annexb[i] >= 0x03u);
+            zeros = (annexb[i] == 0x00u) ? (zeros + 1) : 0;
+        }
+        EpiHevcRawBitReader br(annexb.data() + 6u, annexb.size() - 6u);
+        for (size_t i = 0; i < sizeof(rbsp); ++i) CHECK(br.ReadBits(8) == rbsp[i]);
+    }
+
+    // 2. VPS, SPS (1920x1088 coded -> 1920x1080 crop + custom Qmatrix + num_st_rps=0), and PPS roundtrip
+    {
+        EpiDxvaPicParamsHEVC pp = {};
+        pp.PicWidthInMinCbsY = 240u;  // 1920 with 8x8 MinCb
+        pp.PicHeightInMinCbsY = 136u; // 1088 with 8x8 MinCb
+        pp.chroma_format_idc = 1u;
+        pp.log2_max_pic_order_cnt_lsb_minus4 = 4u; // 8-bit POC LSB
+        pp.sps_max_dec_pic_buffering_minus1 = 4u;
+        pp.log2_min_luma_coding_block_size_minus3 = 0u;
+        pp.log2_diff_max_min_luma_coding_block_size = 3u; // CTB 64
+        pp.log2_min_transform_block_size_minus2 = 0u;
+        pp.log2_diff_max_min_transform_block_size = 3u;   // TB 32
+        pp.max_transform_hierarchy_depth_inter = 2u;
+        pp.max_transform_hierarchy_depth_intra = 2u;
+        pp.num_short_term_ref_pic_sets = 5u; // SPS must still emit 0
+        pp.num_ref_idx_l0_default_active_minus1 = 1u;
+        pp.num_ref_idx_l1_default_active_minus1 = 0u;
+        pp.init_qp_minus26 = -3;
+        pp.scaling_list_enabled_flag = 1u;
+        pp.amp_enabled_flag = 1u;
+        pp.sample_adaptive_offset_enabled_flag = 1u;
+        pp.sps_temporal_mvp_enabled_flag = 1u;
+        pp.strong_intra_smoothing_enabled_flag = 1u;
+        pp.sign_data_hiding_enabled_flag = 1u;
+        pp.cabac_init_present_flag = 1u;
+        pp.cu_qp_delta_enabled_flag = 1u;
+        pp.diff_cu_qp_delta_depth = 1u;
+        pp.pps_cb_qp_offset = -1;
+        pp.pps_cr_qp_offset = 2;
+        pp.pps_slice_chroma_qp_offsets_present_flag = 1u;
+        pp.weighted_pred_flag = 1u;
+        pp.tiles_enabled_flag = 1u;
+        pp.uniform_spacing_flag = 0u;
+        pp.num_tile_columns_minus1 = 1u;
+        pp.num_tile_rows_minus1 = 1u;
+        pp.column_width_minus1[0] = 14u;
+        pp.row_height_minus1[0] = 8u;
+        pp.loop_filter_across_tiles_enabled_flag = 1u;
+        pp.pps_loop_filter_across_slices_enabled_flag = 1u;
+        pp.deblocking_filter_override_enabled_flag = 1u;
+        pp.pps_deblocking_filter_disabled_flag = 0u;
+        pp.pps_beta_offset_div2 = -1;
+        pp.pps_tc_offset_div2 = 1;
+        pp.lists_modification_present_flag = 1u;
+        pp.log2_parallel_merge_level_minus2 = 1u;
+
+        EpiDxvaQmatrixHEVC qm = {};
+        for (int m = 0; m < 6; ++m) {
+            for (int i = 0; i < 16; ++i) qm.ucScalingLists0[m][i] = (uint8_t)(16 + m + i);
+            for (int i = 0; i < 64; ++i) qm.ucScalingLists1[m][i] = (uint8_t)(16 + (i & 7));
+            for (int i = 0; i < 64; ++i) qm.ucScalingLists2[m][i] = (uint8_t)(20 + (i & 3));
+            qm.ucScalingListDCCoefSizeID2[m] = (uint8_t)(16 + m);
+        }
+        for (int m = 0; m < 2; ++m) {
+            for (int i = 0; i < 64; ++i) qm.ucScalingLists3[m][i] = (uint8_t)(18 + m);
+            qm.ucScalingListDCCoefSizeID3[m] = (uint8_t)(17 + m);
+        }
+
+        std::vector<uint8_t> vps, sps, pps;
+        EpiHevcBuildVpsRbsp(pp, vps);
+        EpiHevcBuildSpsRbsp(pp, &qm, 1920u, 1080u, sps);
+        EpiHevcBuildPpsRbsp(pp, 2u, pps);
+
+        uint8_t prof = 0, lvl = 0;
+        EpiH264BitReader vr(vps.data(), vps.size());
+        CHECK(vr.ReadBits(4) == 0u && vr.ReadBit() == 1u && vr.ReadBit() == 1u);
+        CHECK(vr.ReadBits(6) == 0u && vr.ReadBits(3) == 0u && vr.ReadBit() == 1u && vr.ReadBits(16) == 0xFFFFu);
+        readPtl(vr, prof, lvl);
+        CHECK(prof == 1u && lvl == 120u); // Main profile, Level 4.0 (1920x1088)
+        CHECK(vr.ReadBit() == 0u && vr.ReadUe() == 4u && vr.ReadUe() == 4u && vr.ReadUe() == 0u);
+
+        EpiH264BitReader sr(sps.data(), sps.size());
+        CHECK(sr.ReadBits(4) == 0u && sr.ReadBits(3) == 0u && sr.ReadBit() == 1u);
+        readPtl(sr, prof, lvl);
+        CHECK(prof == 1u && lvl == 120u);
+        CHECK(sr.ReadUe() == 0u && sr.ReadUe() == 1u);       // sps_id=0, 4:2:0
+        CHECK(sr.ReadUe() == 1920u && sr.ReadUe() == 1088u); // coded dimensions
+        CHECK(sr.ReadBit() == 1u);                           // conformance_window_flag
+        CHECK(sr.ReadUe() == 0u && sr.ReadUe() == 0u && sr.ReadUe() == 0u && sr.ReadUe() == 4u);
+        CHECK(sr.ReadUe() == 0u && sr.ReadUe() == 0u && sr.ReadUe() == 4u);
+        CHECK(sr.ReadBit() == 0u && sr.ReadUe() == 4u && sr.ReadUe() == 4u && sr.ReadUe() == 0u);
+        CHECK(sr.ReadUe() == 0u && sr.ReadUe() == 3u && sr.ReadUe() == 0u && sr.ReadUe() == 3u);
+        CHECK(sr.ReadUe() == 2u && sr.ReadUe() == 2u);
+        CHECK(sr.ReadBit() == 1u && sr.ReadBit() == 1u);     // scaling_list_enabled + present
+        for (int sizeId = 0; sizeId < 4; ++sizeId) {
+            const int step = (sizeId == 3) ? 3 : 1;
+            const int coefNum = (sizeId == 0) ? 16 : 64;
+            for (int matrixId = 0; matrixId < 6; matrixId += step) {
+                CHECK(sr.ReadBit() == 1u);
+                int nextCoef = 8;
+                if (sizeId >= 2) {
+                    const int dc = sr.ReadSe() + 8;
+                    const int expDc = (sizeId == 2) ? qm.ucScalingListDCCoefSizeID2[matrixId]
+                                                    : qm.ucScalingListDCCoefSizeID3[matrixId / 3];
+                    CHECK(dc == expDc);
+                    nextCoef = dc;
+                }
+                for (int i = 0; i < coefNum; ++i) {
+                    nextCoef = (nextCoef + sr.ReadSe() + 256) & 0xFF;
+                    const int exp = (sizeId == 0) ? qm.ucScalingLists0[matrixId][i]
+                                  : (sizeId == 1) ? qm.ucScalingLists1[matrixId][i]
+                                  : (sizeId == 2) ? qm.ucScalingLists2[matrixId][i]
+                                                  : qm.ucScalingLists3[matrixId / 3][i];
+                    CHECK(nextCoef == exp);
+                }
+            }
+        }
+        CHECK(sr.ReadBit() == 1u && sr.ReadBit() == 1u && sr.ReadBit() == 0u); // amp, sao, !pcm
+        CHECK(sr.ReadUe() == 0u); // num_short_term_ref_pic_sets == 0!
+        CHECK(sr.ReadBit() == 0u && sr.ReadBit() == 1u && sr.ReadBit() == 1u); // !lt, tmvp, strong_intra
+
+        EpiH264BitReader pr(pps.data(), pps.size());
+        CHECK(pr.ReadUe() == 2u && pr.ReadUe() == 0u); // pps_id=2, sps_id=0
+        CHECK(pr.ReadBit() == 0u && pr.ReadBit() == 0u && pr.ReadBits(3) == 0u);
+        CHECK(pr.ReadBit() == 1u && pr.ReadBit() == 1u); // sign_data_hiding, cabac_init
+        CHECK(pr.ReadUe() == 1u && pr.ReadUe() == 0u && pr.ReadSe() == -3);
+        CHECK(pr.ReadBit() == 0u && pr.ReadBit() == 0u && pr.ReadBit() == 1u && pr.ReadUe() == 1u);
+        CHECK(pr.ReadSe() == -1 && pr.ReadSe() == 2 && pr.ReadBit() == 1u);
+        CHECK(pr.ReadBit() == 1u && pr.ReadBit() == 0u && pr.ReadBit() == 0u);
+        CHECK(pr.ReadBit() == 1u && pr.ReadBit() == 0u); // tiles=1, wpp=0
+        CHECK(pr.ReadUe() == 1u && pr.ReadUe() == 1u && pr.ReadBit() == 0u);
+        CHECK(pr.ReadUe() == 14u && pr.ReadUe() == 8u && pr.ReadBit() == 1u);
+        CHECK(pr.ReadBit() == 1u && pr.ReadBit() == 1u && pr.ReadBit() == 1u && pr.ReadBit() == 0u);
+        CHECK(pr.ReadSe() == -1 && pr.ReadSe() == 1);
+        CHECK(pr.ReadBit() == 0u && pr.ReadBit() == 1u && pr.ReadUe() == 1u && pr.ReadBit() == 0u);
+    }
+
+    // 3. Slice header short_term_ref_pic_set_sps_flag 1 -> 0 inlining with neg + pos + StFoll + untouched CABAC payload
+    {
+        EpiDxvaPicParamsHEVC pp = {};
+        pp.PicWidthInMinCbsY = 160u; // 1280x720
+        pp.PicHeightInMinCbsY = 90u;
+        pp.chroma_format_idc = 1u;
+        pp.log2_max_pic_order_cnt_lsb_minus4 = 4u; // 8-bit POC
+        pp.sps_max_dec_pic_buffering_minus1 = 6u;
+        pp.log2_min_luma_coding_block_size_minus3 = 0u;
+        pp.log2_diff_max_min_luma_coding_block_size = 3u;
+        pp.num_short_term_ref_pic_sets = 4u; // idx width = 2 bits
+        pp.num_ref_idx_l0_default_active_minus1 = 1u;
+        pp.num_ref_idx_l1_default_active_minus1 = 0u;
+        pp.sample_adaptive_offset_enabled_flag = 1u;
+        pp.sps_temporal_mvp_enabled_flag = 1u;
+        pp.cabac_init_present_flag = 1u;
+        pp.pps_loop_filter_across_slices_enabled_flag = 1u;
+        pp.CurrPicOrderCntVal = 10;
+        memset(pp.RefPicList, 0xFF, sizeof(pp.RefPicList));
+        memset(pp.RefPicSetStCurrBefore, 0xFF, sizeof(pp.RefPicSetStCurrBefore));
+        memset(pp.RefPicSetStCurrAfter, 0xFF, sizeof(pp.RefPicSetStCurrAfter));
+        memset(pp.RefPicSetLtCurr, 0xFF, sizeof(pp.RefPicSetLtCurr));
+        // Unsorted DPB entries: POC 6 (-4, StFoll), 9 (-1, used), 13 (+3, used), 8 (-2, used), 11 (+1, StFoll)
+        const int32_t pocs[5] = { 6, 9, 13, 8, 11 };
+        for (int i = 0; i < 5; ++i) {
+            pp.RefPicList[i].Index7Bits = (uint8_t)i;
+            pp.RefPicList[i].AssociatedFlag = 0u;
+            pp.PicOrderCntValList[i] = pocs[i];
+        }
+        pp.RefPicSetStCurrBefore[0] = 1u; // POC 9 (-1)
+        pp.RefPicSetStCurrBefore[1] = 3u; // POC 8 (-2)
+        pp.RefPicSetStCurrAfter[0] = 2u;  // POC 13 (+3)
+
+        // Build synthetic non-IDR TRAIL_R (type=1, hdr=0x02,0x01) B-slice with sps_flag=1, idx=2
+        EpiH264BitWriter sh;
+        sh.WriteBit(1u);       // first_slice_segment_in_pic_flag
+        sh.WriteUe(0u);        // pps_id = 0
+        sh.WriteUe(0u);        // slice_type = B (0)
+        sh.WriteBits(10u, 8);  // slice_pic_order_cnt_lsb
+        sh.WriteBit(1u);       // short_term_ref_pic_set_sps_flag = 1
+        sh.WriteBits(2u, 2);   // short_term_ref_pic_set_idx = 2
+        sh.WriteBit(1u);       // slice_temporal_mvp_enabled_flag
+        sh.WriteBit(1u);       // slice_sao_luma_flag
+        sh.WriteBit(0u);       // slice_sao_chroma_flag
+        sh.WriteBit(0u);       // num_ref_idx_active_override_flag
+        sh.WriteBit(0u);       // mvd_l1_zero_flag
+        sh.WriteBit(1u);       // cabac_init_flag
+        sh.WriteBit(1u);       // collocated_from_l0_flag
+        sh.WriteUe(0u);        // collocated_ref_idx (l0 active minus1 = 1)
+        sh.WriteUe(0u);        // five_minus_max_num_merge_cand
+        sh.WriteSe(-2);        // slice_qp_delta
+        sh.WriteBit(1u);       // slice_loop_filter_across_slices_enabled_flag
+        sh.WriteRbspTrailingBits();
+
+        // CABAC payload starting with 0x00, 0x00, 0x01 pattern to also verify EP seam safety.
+        const uint8_t cabacRbsp[] = { 0x00, 0x00, 0x01, 0x5A, 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x00, 0x00, 0x80 };
+        std::vector<uint8_t> inSlice;
+        inSlice.push_back(0x02u);
+        inSlice.push_back(0x01u);
+        int zc = 0;
+        EpiHevcEmitRbspWithEp(inSlice, sh.buf.data(), sh.buf.size(), zc);
+        EpiHevcEmitRbspWithEp(inSlice, cabacRbsp, sizeof(cabacRbsp), zc);
+
+        std::vector<uint8_t> outSlice;
+        bool rewritten = false;
+        CHECK(EpiHevcInlineSliceRps(pp, inSlice.data(), inSlice.size(), outSlice, &rewritten));
+        CHECK(rewritten);
+        CHECK(outSlice[0] == 0x02u && outSlice[1] == 0x01u);
+        // Verify no forbidden 00 00 00/01/02 sequence anywhere in rewritten NALU
+        int zeros = 0;
+        for (size_t i = 2u; i < outSlice.size(); ++i) {
+            if (zeros == 2) CHECK(outSlice[i] >= 0x03u);
+            zeros = (outSlice[i] == 0x00u) ? (zeros + 1) : 0;
+        }
+        // Parse rewritten slice header back and verify inline RPS & exact CABAC payload
+        EpiHevcRawBitReader rr(outSlice.data() + 2u, outSlice.size() - 2u);
+        CHECK(rr.ReadBit() == 1u && rr.ReadUe() == 0u && rr.ReadUe() == 0u && rr.ReadBits(8) == 10u);
+        CHECK(rr.ReadBit() == 0u); // short_term_ref_pic_set_sps_flag == 0!
+        CHECK(rr.ReadUe() == 3u && rr.ReadUe() == 2u); // 3 negative (-1,-2,-4), 2 positive (+1,+3)
+        // S0: -1 (used=1), -2 (used=1), -4 (used=0)
+        CHECK(rr.ReadUe() == 0u && rr.ReadBit() == 1u); // delta=-1
+        CHECK(rr.ReadUe() == 0u && rr.ReadBit() == 1u); // delta=-2
+        CHECK(rr.ReadUe() == 1u && rr.ReadBit() == 0u); // delta=-4 (StFoll!)
+        // S1: +1 (used=0), +3 (used=1)
+        CHECK(rr.ReadUe() == 0u && rr.ReadBit() == 0u); // delta=+1 (StFoll!)
+        CHECK(rr.ReadUe() == 1u && rr.ReadBit() == 1u); // delta=+3
+        // Rest of slice header intact
+        CHECK(rr.ReadBit() == 1u && rr.ReadBit() == 1u && rr.ReadBit() == 0u);
+        CHECK(rr.ReadBit() == 0u && rr.ReadBit() == 0u && rr.ReadBit() == 1u);
+        CHECK(rr.ReadBit() == 1u && rr.ReadUe() == 0u && rr.ReadUe() == 0u);
+        CHECK(rr.ReadSe() == -2 && rr.ReadBit() == 1u);
+        CHECK(rr.ReadBit() == 1u); // alignment_bit_equal_to_one
+        while (rr.hasByte) CHECK(rr.ReadBit() == 0u);
+        for (size_t i = 0; i < sizeof(cabacRbsp); ++i) CHECK(rr.ReadBits(8) == cabacRbsp[i]);
+        CHECK(!rr.eof);
+    }
+
+    // 4. sps_flag=0 with num_short_term_ref_pic_sets=0 passes verbatim; with >0 strips inter_pred=0 bit cleanly
+    {
+        EpiDxvaPicParamsHEVC pp = {};
+        pp.PicWidthInMinCbsY = 160u;
+        pp.PicHeightInMinCbsY = 90u;
+        pp.chroma_format_idc = 1u;
+        pp.log2_max_pic_order_cnt_lsb_minus4 = 4u;
+        pp.num_short_term_ref_pic_sets = 0u;
+        EpiH264BitWriter sh;
+        sh.WriteBit(1u); sh.WriteUe(0u); sh.WriteUe(1u); sh.WriteBits(2u, 8);
+        sh.WriteBit(0u); sh.WriteUe(0u); sh.WriteUe(0u); sh.WriteBit(0u); sh.WriteUe(0u); sh.WriteSe(0);
+        sh.WriteRbspTrailingBits();
+        std::vector<uint8_t> inSlice = { 0x02u, 0x01u };
+        inSlice.insert(inSlice.end(), sh.buf.begin(), sh.buf.end());
+        inSlice.push_back(0xCAu);
+        std::vector<uint8_t> outSlice;
+        bool rewritten = false;
+        CHECK(!EpiHevcInlineSliceRps(pp, inSlice.data(), inSlice.size(), outSlice, &rewritten));
+        CHECK(!rewritten);
+
+        // Now num_short_term_ref_pic_sets = 2, sps_flag = 0, inter_ref_pic_set_prediction_flag = 0
+        pp.num_short_term_ref_pic_sets = 2u;
+        EpiH264BitWriter sh2;
+        sh2.WriteBit(1u); sh2.WriteUe(0u); sh2.WriteUe(1u); sh2.WriteBits(2u, 8);
+        sh2.WriteBit(0u); // sps_flag = 0
+        sh2.WriteBit(0u); // inter_ref_pic_set_prediction_flag = 0 (must be dropped)
+        sh2.WriteUe(1u); sh2.WriteUe(0u); sh2.WriteUe(0u); sh2.WriteBit(1u); // -1 used
+        sh2.WriteBit(0u); sh2.WriteUe(0u); sh2.WriteSe(1);
+        sh2.WriteRbspTrailingBits();
+        std::vector<uint8_t> in2 = { 0x02u, 0x01u };
+        in2.insert(in2.end(), sh2.buf.begin(), sh2.buf.end());
+        in2.push_back(0x77u);
+        CHECK(EpiHevcInlineSliceRps(pp, in2.data(), in2.size(), outSlice, &rewritten) && rewritten);
+        EpiHevcRawBitReader r2(outSlice.data() + 2u, outSlice.size() - 2u);
+        CHECK(r2.ReadBit() == 1u && r2.ReadUe() == 0u && r2.ReadUe() == 1u && r2.ReadBits(8) == 2u);
+        CHECK(r2.ReadBit() == 0u && r2.ReadUe() == 1u && r2.ReadUe() == 0u && r2.ReadUe() == 0u && r2.ReadBit() == 1u);
+        CHECK(r2.ReadBit() == 0u && r2.ReadUe() == 0u && r2.ReadSe() == 1 && r2.ReadBit() == 1u);
+        while (r2.hasByte) CHECK(r2.ReadBit() == 0u);
+        CHECK(r2.ReadBits(8) == 0x77u);
+    }
+
+    // 5. Assembler: IDR emits VPS+SPS+PPS, identical P-frame omits headers, PPS change re-emits VPS+SPS+PPS
+    {
+        EpiDxvaPicParamsHEVC pp = {};
+        pp.PicWidthInMinCbsY = 40u;  // 320
+        pp.PicHeightInMinCbsY = 30u; // 240
+        pp.chroma_format_idc = 1u;
+        pp.log2_max_pic_order_cnt_lsb_minus4 = 4u;
+        pp.sps_max_dec_pic_buffering_minus1 = 3u;
+        pp.num_short_term_ref_pic_sets = 2u;
+        pp.IrapPicFlag = 1u;
+        pp.IdrPicFlag = 1u;
+        memset(pp.RefPicList, 0xFF, sizeof(pp.RefPicList));
+        memset(pp.RefPicSetStCurrBefore, 0xFF, sizeof(pp.RefPicSetStCurrBefore));
+        memset(pp.RefPicSetStCurrAfter, 0xFF, sizeof(pp.RefPicSetStCurrAfter));
+        memset(pp.RefPicSetLtCurr, 0xFF, sizeof(pp.RefPicSetLtCurr));
+
+        EpiH264BitWriter idrBw;
+        idrBw.WriteBit(1u); idrBw.WriteBit(0u); idrBw.WriteUe(3u); idrBw.WriteUe(2u); idrBw.WriteSe(0);
+        idrBw.WriteRbspTrailingBits();
+        std::vector<uint8_t> idrBs = { 0x00u, 0x00u, 0x01u, 0x26u, 0x01u }; // IDR_W_RADL (19), 3-byte SC
+        idrBs.insert(idrBs.end(), idrBw.buf.begin(), idrBw.buf.end());
+        EpiDxvaSliceShort idrSl = { 0u, (uint32_t)idrBs.size(), 0u };
+
+        EpiHevcDxvaAssembler asmblr;
+        std::vector<uint8_t> out;
+        bool emitted = false, irap = false;
+        CHECK(asmblr.Assemble(pp, nullptr, &idrSl, 1u, idrBs.data(), idrBs.size(), 320u, 240u, out, &emitted, &irap));
+        CHECK(emitted && irap);
+        CHECK(out.size() > 20u && out[0] == 0u && out[1] == 0u && out[2] == 0u && out[3] == 1u && out[4] == 0x40u);
+
+        // Non-IRAP P-frame referencing POC 0 with sps_flag=1
+        pp.IrapPicFlag = 0u; pp.IdrPicFlag = 0u; pp.IntraPicFlag = 0u;
+        pp.CurrPicOrderCntVal = 1;
+        pp.RefPicList[0].bPicEntry = 0u; pp.PicOrderCntValList[0] = 0; pp.RefPicSetStCurrBefore[0] = 0u;
+        EpiH264BitWriter pBw;
+        pBw.WriteBit(1u); pBw.WriteUe(3u); pBw.WriteUe(1u); pBw.WriteBits(1u, 8);
+        pBw.WriteBit(1u); pBw.WriteBit(0u); pBw.WriteBit(0u); pBw.WriteUe(0u); pBw.WriteSe(0);
+        pBw.WriteRbspTrailingBits();
+        std::vector<uint8_t> pBs = { 0x00u, 0x00u, 0x00u, 0x01u, 0x02u, 0x01u };
+        pBs.insert(pBs.end(), pBw.buf.begin(), pBw.buf.end());
+        pBs.push_back(0xEBu);
+        EpiDxvaSliceShort pSl = { 0u, (uint32_t)pBs.size(), 0u };
+        CHECK(asmblr.Assemble(pp, nullptr, &pSl, 1u, pBs.data(), pBs.size(), 320u, 240u, out, &emitted, &irap));
+        CHECK(!emitted && !irap);
+        CHECK(out[4] == 0x02u && out[5] == 0x01u);
+
+        // QP change triggers VPS+SPS+PPS re-emission
+        pp.init_qp_minus26 = 3;
+        CHECK(asmblr.Assemble(pp, nullptr, &pSl, 1u, pBs.data(), pBs.size(), 320u, 240u, out, &emitted, &irap));
+        CHECK(emitted && !irap);
+        CHECK(out[4] == 0x40u);
+    }
+
+    // 6. sps_flag=0 with num_short_term_ref_pic_sets>0 and inter_ref_pic_set_prediction_flag=1 -> inline RPS
+    {
+        EpiDxvaPicParamsHEVC pp = {};
+        pp.PicWidthInMinCbsY = 80u;
+        pp.PicHeightInMinCbsY = 45u;
+        pp.chroma_format_idc = 1u;
+        pp.log2_max_pic_order_cnt_lsb_minus4 = 4u;
+        pp.sps_max_dec_pic_buffering_minus1 = 4u;
+        pp.num_short_term_ref_pic_sets = 2u;
+        pp.ucNumDeltaPocsOfRefRpsIdx = 1u; // 2 iterations (j = 0..1)
+        pp.CurrPicOrderCntVal = 4;
+        memset(pp.RefPicList, 0xFF, sizeof(pp.RefPicList));
+        memset(pp.RefPicSetStCurrBefore, 0xFF, sizeof(pp.RefPicSetStCurrBefore));
+        memset(pp.RefPicSetStCurrAfter, 0xFF, sizeof(pp.RefPicSetStCurrAfter));
+        memset(pp.RefPicSetLtCurr, 0xFF, sizeof(pp.RefPicSetLtCurr));
+        pp.RefPicList[0].bPicEntry = 0u; pp.PicOrderCntValList[0] = 3; pp.RefPicSetStCurrBefore[0] = 0u;
+
+        EpiH264BitWriter sh;
+        sh.WriteBit(1u); sh.WriteUe(0u); sh.WriteUe(1u); sh.WriteBits(4u, 8);
+        sh.WriteBit(0u); // sps_flag = 0
+        sh.WriteBit(1u); // inter_ref_pic_set_prediction_flag = 1
+        sh.WriteUe(0u);  // delta_idx_minus1
+        sh.WriteBit(0u); // delta_rps_sign
+        sh.WriteUe(0u);  // abs_delta_rps_minus1
+        sh.WriteBit(1u); // used[0] = 1
+        sh.WriteBit(0u); sh.WriteBit(0u); // used[1] = 0, use_delta[1] = 0
+        sh.WriteBit(0u); sh.WriteUe(0u); sh.WriteSe(-1);
+        sh.WriteRbspTrailingBits();
+
+        std::vector<uint8_t> in = { 0x02u, 0x01u };
+        in.insert(in.end(), sh.buf.begin(), sh.buf.end());
+        in.push_back(0x99u);
+        std::vector<uint8_t> out;
+        bool rewritten = false;
+        CHECK(EpiHevcInlineSliceRps(pp, in.data(), in.size(), out, &rewritten) && rewritten);
+        EpiHevcRawBitReader rr(out.data() + 2u, out.size() - 2u);
+        CHECK(rr.ReadBit() == 1u && rr.ReadUe() == 0u && rr.ReadUe() == 1u && rr.ReadBits(8) == 4u);
+        CHECK(rr.ReadBit() == 0u && rr.ReadUe() == 1u && rr.ReadUe() == 0u && rr.ReadUe() == 0u && rr.ReadBit() == 1u);
+        CHECK(rr.ReadBit() == 0u && rr.ReadUe() == 0u && rr.ReadSe() == -1 && rr.ReadBit() == 1u);
+        while (rr.hasByte) CHECK(rr.ReadBit() == 0u);
+        CHECK(rr.ReadBits(8) == 0x99u);
+    }
+}
+
 int main()
 {
     const auto colorFlags = EpiVkImageBaseFlags(false, 1);
@@ -1120,6 +1567,7 @@ int main()
     TestTiledHelpersAndFormats();
     TestNv12AndVideoHelpers();
     TestH264DxvaAssembler();
+    TestHevcDxvaAssembler();
     printf("umd_vk_test: %d checks, %d failures\n", g_Checks, g_Fails);
     return g_Fails ? 1 : 0;
 }

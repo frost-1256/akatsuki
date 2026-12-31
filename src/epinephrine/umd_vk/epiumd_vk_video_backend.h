@@ -103,12 +103,13 @@ struct EpiVideoBackend {
 };
 
 // Pure helper: returns the number of D3D11 decoder profiles exposed by a backend capability struct.
-// Currently exposes VP9_VLD_PROFILE0 and H264_VLD_NOFGT (HEVC_VLD_MAIN reserved for Phase 2c).
+// Exposes VP9_VLD_PROFILE0, H264_VLD_NOFGT, and HEVC_VLD_MAIN.
 static inline uint32_t EpiVideoCountProfiles(const EpiVideoBackendCaps& caps)
 {
     if (!caps.supportsRawBitstream || !(caps.outputFormatMask & EPI_VDEC_FMT_NV12)) return 0u;
     uint32_t n = 0u;
     if (caps.codecMask & EPI_VDEC_CODEC_VP9)  ++n;
     if (caps.codecMask & EPI_VDEC_CODEC_H264) ++n;
+    if (caps.codecMask & EPI_VDEC_CODEC_HEVC) ++n;
     return n;
 }
