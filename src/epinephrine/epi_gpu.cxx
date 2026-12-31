@@ -500,34 +500,78 @@ restore:
 // on the a650 family (dword 0x1C400). Everything else (icache at 0x4000, dummy at 0x60000000) lives in memory
 // behind the adreno SMMU and is only counted here. The CM3 stays in reset: no boot register is written.
 // The file is read before the CX window; the TCM writes run inside it and are read back.
-#define EPI_FW_DIR_PREFIX       L"\\DosDevices\\C:\\Epinephrine\\fw\\"
-#define EPI_GMU_FW_MAX          0x40000
-#define EPI_GMU_ITCM_PHYS       (EPI_GPU_BASE + 0x1B400ULL * 4)   // 0x3D6D000
-#define EPI_GMU_DTCM_PHYS       (EPI_GPU_BASE + 0x1C400ULL * 4)   // 0x3D71000
-#define EPI_GMU_TCM_LEN         0x4000
-#define EPI_GMU_ITCM_ADDR       0x00000000UL
-#define EPI_GMU_DTCM_ADDR       0x10004000UL
-#define EPI_GMU_FW_VER_DTCM_OFF 0x3FE0          // CORE_FW_VERSION (dword 0x1D3F8) sits in the DTCM
-#define EPI_GMU_SYSRESET_DWORD  0x1F800
+#define EPI_FW_DIR_PREFIX        L"\\SystemRoot\\System32\\drivers\\Firmware\\Epinephrine\\"
+#define EPI_FW_LEGACY_DIR_PREFIX L"\\DosDevices\\C:\\Epinephrine\\fw\\"
+#define EPI_GMU_FW_MAX           0x40000
+#define EPI_GMU_ITCM_PHYS        (EPI_GPU_BASE + 0x1B400ULL * 4)   // 0x3D6D000
+#define EPI_GMU_DTCM_PHYS        (EPI_GPU_BASE + 0x1C400ULL * 4)   // 0x3D71000
+#define EPI_GMU_TCM_LEN          0x4000
+#define EPI_GMU_ITCM_ADDR        0x00000000UL
+#define EPI_GMU_DTCM_ADDR        0x10004000UL
+#define EPI_GMU_FW_VER_DTCM_OFF  0x3FE0          // CORE_FW_VERSION (dword 0x1D3F8) sits in the DTCM
+#define EPI_GMU_SYSRESET_DWORD   0x1F800
 
 // Zero-alloc ASCII firmware filename -> kernel NT path conversion (from EpiDefaultSocProfile()).
-static BOOLEAN EpiBuildFwPathW(_In_opt_z_ const char* FwName, _Out_writes_(OutCch) WCHAR* OutBuf, SIZE_T OutCch)
+static BOOLEAN EpiBuildFwPathWithPrefixW(_In_z_ const WCHAR* Prefix, SIZE_T PrefixLen,
+                                         _In_opt_z_ const char* FwName,
+                                         _Out_writes_(OutCch) WCHAR* OutBuf, SIZE_T OutCch)
 {
-    static const WCHAR prefix[] = EPI_FW_DIR_PREFIX;
-    const SIZE_T prefixLen = RTL_NUMBER_OF(prefix) - 1;
-    if (FwName == NULL || FwName[0] == '\0' || OutBuf == NULL || OutCch <= prefixLen + 1)
+    if (FwName == NULL || FwName[0] == '\0' || OutBuf == NULL || OutCch <= PrefixLen + 1)
     {
         return FALSE;
     }
-    RtlCopyMemory(OutBuf, prefix, prefixLen * sizeof(WCHAR));
+    RtlCopyMemory(OutBuf, Prefix, PrefixLen * sizeof(WCHAR));
     SIZE_T i = 0;
     for (; FwName[i] != '\0'; ++i)
     {
-        if (prefixLen + i + 1 >= OutCch) { return FALSE; }
-        OutBuf[prefixLen + i] = static_cast<WCHAR>(static_cast<UCHAR>(FwName[i]));
+        if (PrefixLen + i + 1 >= OutCch) { return FALSE; }
+        OutBuf[PrefixLen + i] = static_cast<WCHAR>(static_cast<UCHAR>(FwName[i]));
     }
-    OutBuf[prefixLen + i] = L'\0';
+    OutBuf[PrefixLen + i] = L'\0';
     return TRUE;
+}
+
+// Opens a firmware file from the unified DriverStore/System32 Firmware path first,
+// falling back to the legacy C:\Epinephrine\fw\ directory if not found.
+static NTSTATUS EpiOpenFwFile(_In_opt_z_ const char* FwName, _Out_ HANDLE* OutHandle)
+{
+    if (OutHandle == NULL) { return STATUS_INVALID_PARAMETER; }
+    *OutHandle = NULL;
+    if (FwName == NULL || FwName[0] == '\0') { return STATUS_INVALID_PARAMETER; }
+
+    static const WCHAR primaryPrefix[] = EPI_FW_DIR_PREFIX;
+    static const WCHAR legacyPrefix[]  = EPI_FW_LEGACY_DIR_PREFIX;
+    WCHAR pathBuf[160];
+    NTSTATUS st = STATUS_OBJECT_NAME_NOT_FOUND;
+
+    for (ULONG idx = 0; idx < 2; ++idx)
+    {
+        const WCHAR* prefix = (idx == 0) ? primaryPrefix : legacyPrefix;
+        const SIZE_T prefixLen = (idx == 0) ? (RTL_NUMBER_OF(primaryPrefix) - 1) : (RTL_NUMBER_OF(legacyPrefix) - 1);
+        if (!EpiBuildFwPathWithPrefixW(prefix, prefixLen, FwName, pathBuf, RTL_NUMBER_OF(pathBuf)))
+        {
+            return STATUS_INVALID_PARAMETER;
+        }
+        UNICODE_STRING path;
+        OBJECT_ATTRIBUTES oa;
+        IO_STATUS_BLOCK iosb;
+        HANDLE h = NULL;
+        RtlInitUnicodeString(&path, pathBuf);
+        InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+        st = ZwCreateFile(&h, GENERIC_READ | SYNCHRONIZE, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
+                          FILE_SHARE_READ, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+                          NULL, 0);
+        if (NT_SUCCESS(st))
+        {
+            *OutHandle = h;
+            return STATUS_SUCCESS;
+        }
+        if (st != STATUS_OBJECT_NAME_NOT_FOUND && st != STATUS_OBJECT_PATH_NOT_FOUND)
+        {
+            return st;
+        }
+    }
+    return st;
 }
 
 typedef struct _EPI_GMU_FW
@@ -586,21 +630,13 @@ static ULONG EpiGmuFwParse(EPI_GMU_FW* Fw)
 // 9 no memory. On success Fw->Data is a 'gpEE' pool buffer owned by the caller.
 static ULONG EpiGmuFwRead(HANDLE hParams, EPI_GMU_FW* Fw)
 {
-    UNICODE_STRING path;
-    OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK iosb;
     HANDLE h = NULL;
     FILE_STANDARD_INFORMATION info = {};
     ULONG st = 0;
 
-    WCHAR pathBuf[128];
-    if (!EpiBuildFwPathW(EpiDefaultSocProfile()->GmuFwName, pathBuf, RTL_NUMBER_OF(pathBuf))) { return 1; }
     EpiGpuStep(hParams, 0x410);
-    RtlInitUnicodeString(&path, pathBuf);
-    InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-    if (!NT_SUCCESS(ZwCreateFile(&h, GENERIC_READ | SYNCHRONIZE, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
-                                 FILE_SHARE_READ, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
-                                 NULL, 0)))
+    if (!NT_SUCCESS(EpiOpenFwFile(EpiDefaultSocProfile()->GmuFwName, &h)))
     {
         return 1;
     }
@@ -634,17 +670,12 @@ out:
 // Read the exact stock SQE image before the CX window; the GPU backing allocation receives file[4..].
 static NTSTATUS EpiSqeFwRead(HANDLE Params,EPI_GMU_FW* Fw)
 {
-    UNICODE_STRING path; OBJECT_ATTRIBUTES oa; IO_STATUS_BLOCK iosb;
+    IO_STATUS_BLOCK iosb;
     FILE_STANDARD_INFORMATION info={}; HANDLE file=NULL;
     NTSTATUS st=EpiSetDword(Params,L"EpiGpuProbeStep",0x420);
     if (NT_SUCCESS(st)) { st=ZwFlushKey(Params); }
     if (!NT_SUCCESS(st)) { return st; }
-    WCHAR pathBuf[128];
-    if (!EpiBuildFwPathW(EpiDefaultSocProfile()->SqeFwName, pathBuf, RTL_NUMBER_OF(pathBuf))) { return STATUS_INVALID_PARAMETER; }
-    RtlInitUnicodeString(&path,pathBuf);
-    InitializeObjectAttributes(&oa,&path,OBJ_CASE_INSENSITIVE|OBJ_KERNEL_HANDLE,NULL,NULL);
-    st=ZwCreateFile(&file,GENERIC_READ|SYNCHRONIZE,&oa,&iosb,NULL,FILE_ATTRIBUTE_NORMAL,FILE_SHARE_READ,
-                    FILE_OPEN,FILE_SYNCHRONOUS_IO_NONALERT|FILE_NON_DIRECTORY_FILE,NULL,0);
+    st=EpiOpenFwFile(EpiDefaultSocProfile()->SqeFwName,&file);
     if (!NT_SUCCESS(st)) { return st; }
     st=ZwQueryInformationFile(file,&iosb,&info,sizeof(info),FileStandardInformation);
     if (NT_SUCCESS(st) && info.EndOfFile.QuadPart!=EPI_GMU_SQE_FILE_SIZE) { st=STATUS_INVALID_PARAMETER; }
@@ -671,17 +702,12 @@ static NTSTATUS EpiSqeFwRead(HANDLE Params,EPI_GMU_FW* Fw)
 }
 static NTSTATUS EpiZapFwRead(HANDLE Params,EPI_GMU_FW* Fw)
 {
-    UNICODE_STRING path; OBJECT_ATTRIBUTES oa; IO_STATUS_BLOCK iosb;
+    IO_STATUS_BLOCK iosb;
     FILE_STANDARD_INFORMATION info={}; HANDLE file=NULL;
     NTSTATUS st=EpiSetDword(Params,L"EpiGpuProbeStep",0x430);
     if (NT_SUCCESS(st)) { st=ZwFlushKey(Params); }
     if (!NT_SUCCESS(st)) { return st; }
-    WCHAR pathBuf[128];
-    if (!EpiBuildFwPathW(EpiDefaultSocProfile()->ZapFwName, pathBuf, RTL_NUMBER_OF(pathBuf))) { return STATUS_INVALID_PARAMETER; }
-    RtlInitUnicodeString(&path,pathBuf);
-    InitializeObjectAttributes(&oa,&path,OBJ_CASE_INSENSITIVE|OBJ_KERNEL_HANDLE,NULL,NULL);
-    st=ZwCreateFile(&file,GENERIC_READ|SYNCHRONIZE,&oa,&iosb,NULL,FILE_ATTRIBUTE_NORMAL,FILE_SHARE_READ,
-                    FILE_OPEN,FILE_SYNCHRONOUS_IO_NONALERT|FILE_NON_DIRECTORY_FILE,NULL,0);
+    st=EpiOpenFwFile(EpiDefaultSocProfile()->ZapFwName,&file);
     if (!NT_SUCCESS(st)) { return st; }
     st=ZwQueryInformationFile(file,&iosb,&info,sizeof(info),FileStandardInformation);
     if (NT_SUCCESS(st) && info.EndOfFile.QuadPart!=EPI_ZAP_FILE_SIZE) { st=STATUS_INVALID_PARAMETER; }
