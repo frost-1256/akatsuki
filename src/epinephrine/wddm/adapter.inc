@@ -5,6 +5,37 @@
 
 #define EPI_QAI_SMALL(W) do { EpiFail((W), EpiDdiQueryAdapterInfo, STATUS_BUFFER_TOO_SMALL); return STATUS_BUFFER_TOO_SMALL; } while (0)
 
+struct EPI_TSENS_MMIO_IO
+{
+    PUCHAR Srot;
+    PUCHAR Tm;
+    unsigned int ReadSrot(unsigned int offset) const
+    {
+        return static_cast<unsigned int>(READ_REGISTER_ULONG(reinterpret_cast<volatile ULONG*>(Srot + offset)));
+    }
+    unsigned int ReadTm(unsigned int offset) const
+    {
+        return static_cast<unsigned int>(READ_REGISTER_ULONG(reinterpret_cast<volatile ULONG*>(Tm + offset)));
+    }
+};
+
+static ULONG EpiWddmReadGpuTempDeciC(_In_ const EPI_WDDM* W)
+{
+    if (W == NULL || W->TsensSrot == NULL || W->TsensTm == NULL)
+    {
+        return 0u;
+    }
+    const EPI_SOC_PROFILE* soc = EpiActiveSocProfile(&g_EpiActiveProfiles);
+    if (soc->TsensSrotBase == 0ULL || soc->TsensTmBase == 0ULL ||
+        soc->TsensSensorCount == 0u || soc->TsensSensorMask == 0u)
+    {
+        return 0u;
+    }
+    EPI_TSENS_MMIO_IO io = { W->TsensSrot, W->TsensTm };
+    return static_cast<ULONG>(EpiTsensReadMaxDeciC(io, soc->TsensSensorCount, soc->TsensSensorMask,
+                                                   soc->TsensMinDeciC, soc->TsensMaxDeciC));
+}
+
 static VOID EpiSegmentVidMem4(_In_ const EPI_WDDM* W, _Out_ DXGK_SEGMENTDESCRIPTOR4* d)
 {
     RtlZeroMemory(d, sizeof(*d));
@@ -266,17 +297,30 @@ NTSTATUS APIENTRY EpiWddmQueryAdapterInfo(IN_CONST_HANDLE hAdapter, IN_CONST_PDX
         return STATUS_SUCCESS;
     case DXGKQAITYPE_ADAPTERPERFDATA_CAPS:
     {
-        // EpiQai24 bits 0-3 (section 9.21.82). 0: unknown bandwidth, no fan, no thermal limits (v95-v97).
+        // EpiQai24 bits 0-3 (section 9.21.82):
+        //   0 (default): advertise thermal/bandwidth caps when active SoC exposes TSENS
+        //   1: force caps; 2: STATUS_NOT_SUPPORTED; 3: all-zero caps.
         const ULONG mode = g_EpiQai24 & 0xF;
         if (mode == 2 || p->OutputDataSize < sizeof(DXGK_ADAPTER_PERFDATACAPS)) { break; }
         RtlZeroMemory(p->pOutputData, p->OutputDataSize);
-        if (mode == 1)
+        const EPI_SOC_PROFILE* soc = EpiActiveSocProfile(&g_EpiActiveProfiles);
+        if (mode == 1 || (mode == 0 && soc->TsensTmBase != 0ULL))
         {
             DXGK_ADAPTER_PERFDATACAPS* c = static_cast<DXGK_ADAPTER_PERFDATACAPS*>(p->pOutputData);
             c->MaxMemoryBandwidth = 51200000000ULL;   // LPDDR5, 4 x 16 bit at 3200 MHz
             c->TemperatureMax = 1050;                 // deci-Celsius, as DXGK_ADAPTER_PERFDATA.Temperature
             c->TemperatureWarning = 950;
         }
+        return STATUS_SUCCESS;
+    }
+    case DXGKQAITYPE_ADAPTERPERFDATA:
+    {
+        if ((g_EpiQai24 & 0xF) == 2 || p->OutputDataSize < sizeof(DXGK_ADAPTER_PERFDATA)) { break; }
+        RtlZeroMemory(p->pOutputData, p->OutputDataSize);
+        DXGK_ADAPTER_PERFDATA* d = static_cast<DXGK_ADAPTER_PERFDATA*>(p->pOutputData);
+        d->MemoryFrequency = 3200000000ULL;
+        d->MaxMemoryFrequency = 3200000000ULL;
+        d->Temperature = EpiWddmReadGpuTempDeciC(W);
         return STATUS_SUCCESS;
     }
     case DXGKQAITYPE_GPUVERSION:

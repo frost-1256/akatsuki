@@ -1416,8 +1416,11 @@ VOID BASIC_DISPLAY_DRIVER::DpcRoutine(VOID)
 
 NTSTATUS BASIC_DISPLAY_DRIVER::ControlInterrupt(DXGK_INTERRUPT_TYPE InterruptType, BOOLEAN EnableInterrupt)
 {
-    const DXGK_INTERRUPT_TYPE vsyncType = (g_EpiWddmMode != 0) ? DXGK_INTERRUPT_CRTC_VSYNC : DXGK_INTERRUPT_DISPLAYONLY_VSYNC;
-    if (InterruptType != vsyncType)
+    const BOOLEAN ok = (g_EpiWddmMode != 0)
+        ? (InterruptType == DXGK_INTERRUPT_CRTC_VSYNC ||
+           InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2)
+        : (InterruptType == DXGK_INTERRUPT_DISPLAYONLY_VSYNC);
+    if (!ok)
     {
         return STATUS_NOT_IMPLEMENTED;
     }

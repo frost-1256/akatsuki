@@ -4,7 +4,8 @@
 // ---- display DDIs that are new in full mode ----
 
 // Up to DIRQL: only interlocked writes and KeInsertQueueDpc.
-static VOID EpiWddmFlipTo(EPI_WDDM* W, UINT Source, UINT Segment, PHYSICAL_ADDRESS Address, HANDLE hAllocation)
+static VOID EpiWddmFlipTo(EPI_WDDM* W, UINT Source, UINT Segment, PHYSICAL_ADDRESS Address, HANDLE hAllocation,
+                          ULONGLONG PresentId = 0)
 {
     const EPI_ALLOCATION* a = EpiAlloc(hAllocation);
     if (a == NULL) { EPI_COUNT(W, FlipNoAlloc); }
@@ -12,6 +13,7 @@ static VOID EpiWddmFlipTo(EPI_WDDM* W, UINT Source, UINT Segment, PHYSICAL_ADDRE
     W->Flip.Source = Source;
     W->Flip.Segment = Segment;
     W->Flip.Address = Address.QuadPart;
+    W->Flip.PresentId = PresentId;
     W->Flip.Width = a ? a->Desc.Width : 0;
     W->Flip.Height = a ? a->Desc.Height : 0;
     W->Flip.Pitch = a ? a->Desc.Pitch : 0;
@@ -67,6 +69,57 @@ NTSTATUS APIENTRY EpiWddmSetVidPnSourceAddressMpo2(IN_CONST_HANDLE hAdapter,
     EpiDdi(W, EpiDdiSetVidPnSourceAddress);
     EPI_COUNT(W, FlipMpo2);
     return EpiWddmFlipPlanes(W, p->VidPnSourceId, p->PlaneCount, p->pPlanes);
+}
+
+// DIRQL (<= PROFILE_LEVEL - 1): no pageable calls, no floating point.
+NTSTATUS APIENTRY EpiWddmSetVidPnSourceAddressMpo3(IN_CONST_HANDLE hAdapter,
+                                                   IN_OUT_PDXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 p)
+{
+    EPI_WDDM* W = EpiW(hAdapter);
+    if (W == NULL) { return STATUS_DEVICE_NOT_READY; }
+    if (p == NULL || p->VidPnSourceId >= MAX_VIEWS) { return STATUS_INVALID_PARAMETER; }
+    EpiDdi(W, EpiDdiSetVidPnSourceAddress);
+    EPI_COUNT(W, FlipMpo2);
+    InterlockedExchange(&EPI_T(W, FlipMpoLastPlanes), (LONG)p->PlaneCount);
+    p->OutputFlags.Value = 0;
+
+    const DXGK_MULTIPLANE_OVERLAY_PLANE3* pick = NULL;
+    const DXGK_MULTIPLANE_OVERLAY_PLANE3* pickLayer0 = NULL;
+    for (UINT i = 0; p->ppPlanes != NULL && i < p->PlaneCount; ++i)
+    {
+        DXGK_MULTIPLANE_OVERLAY_PLANE3* pl = p->ppPlanes[i];
+        if (pl == NULL) { continue; }
+        pl->OutputFlags.Value = 0;
+        if (pl->LayerIndex == 0 && pickLayer0 == NULL) { pickLayer0 = pl; }
+        if (pl->InputFlags.Enabled != 0 && pl->ContextCount != 0 &&
+            pl->ppContextData != NULL && pl->ppContextData[0] != NULL)
+        {
+            if (pick == NULL || pl->LayerIndex < pick->LayerIndex) { pick = pl; }
+        }
+    }
+    if (pick == NULL)
+    {
+        EPI_COUNT(W, FlipMpoNoPlane);
+        if (pickLayer0 != NULL && pickLayer0->PresentId != 0 && W->Vsync != NULL)
+        {
+            EpiW4bPublishPresentId(&W->Vsync->CrtcPresentId, pickLayer0->PresentId);
+        }
+        return STATUS_SUCCESS;
+    }
+    const DXGK_PRIMARYCONTEXTDATA* ctx = pick->ppContextData[0];
+    EpiWddmFlipTo(W, p->VidPnSourceId, (UINT)ctx->SegmentId, ctx->SegmentAddress, ctx->hAllocation, pick->PresentId);
+    return STATUS_SUCCESS;
+}
+
+// PASSIVE_LEVEL: WDDM 2.4+ dxgkrnl propagates STATUS_NOT_SUPPORTED from _UpdateLinkInfo and aborts StartDevice.
+NTSTATUS APIENTRY EpiWddmUpdateMonitorLinkInfo(IN_CONST_HANDLE hAdapter, INOUT_PDXGKARG_UPDATEMONITORLINKINFO p)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (p == NULL) { return STATUS_INVALID_PARAMETER; }
+    // Preserve p->MonitorLinkInfo.UsageHints; report no extra capabilities or dithering support.
+    p->MonitorLinkInfo.Capabilities.Value = 0;
+    p->MonitorLinkInfo.DitheringSupport.Value = 0;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS APIENTRY EpiWddmSetPalette(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_SETPALETTE p)

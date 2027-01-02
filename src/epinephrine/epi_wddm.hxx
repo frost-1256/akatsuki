@@ -19,6 +19,7 @@
 #include "epi_pblt.hxx"
 #include "epi_surface.hxx"
 #include "epi_soc_profile.hxx"
+#include "epi_tsens.hxx"
 #include "epi_panel_profile.hxx"
 #include "epi_profile_select.hxx"
 #include "epi_pofx.hxx"

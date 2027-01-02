@@ -151,6 +151,23 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW,
     W->T.VidMemPaLow = W->VidMemPa.LowPart;
     W->T.VidMemPaHigh = (ULONG)W->VidMemPa.HighPart;
 
+    {
+        const EPI_SOC_PROFILE* soc = EpiActiveSocProfile(&g_EpiActiveProfiles);
+        if (soc->TsensSrotBase != 0ULL && soc->TsensTmBase != 0ULL)
+        {
+            PHYSICAL_ADDRESS srotPa, tmPa;
+            srotPa.QuadPart = (LONGLONG)soc->TsensSrotBase;
+            tmPa.QuadPart = (LONGLONG)soc->TsensTmBase;
+            W->TsensSrot = static_cast<PUCHAR>(MmMapIoSpaceEx(srotPa, PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE));
+            W->TsensTm = static_cast<PUCHAR>(MmMapIoSpaceEx(tmPa, PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE));
+            if (W->TsensSrot == NULL || W->TsensTm == NULL)
+            {
+                if (W->TsensSrot != NULL) { MmUnmapIoSpace(W->TsensSrot, PAGE_SIZE); W->TsensSrot = NULL; }
+                if (W->TsensTm != NULL) { MmUnmapIoSpace(W->TsensTm, PAGE_SIZE); W->TsensTm = NULL; }
+            }
+        }
+    }
+
     KeInitializeSpinLock(&W->QueueLock);
     InitializeListHead(&W->Queue);
     InitializeListHead(&W->Free);
@@ -203,6 +220,8 @@ NTSTATUS EpiWddmStart(_In_ BASIC_DISPLAY_DRIVER* Bdd, _Outptr_ EPI_WDDM** ppW,
     }
     if (!NT_SUCCESS(st))
     {
+        if (W->TsensSrot != NULL) { MmUnmapIoSpace(W->TsensSrot, PAGE_SIZE); W->TsensSrot = NULL; }
+        if (W->TsensTm != NULL) { MmUnmapIoSpace(W->TsensTm, PAGE_SIZE); W->TsensTm = NULL; }
         if (W->PofxWorkItem != NULL) { IoFreeWorkItem(W->PofxWorkItem); W->PofxWorkItem = NULL; }
         EpiW4bClose(W);
         if (ownsVidMem && W->VidMem != NULL && W->W4b.SafeToFreeVidMem)
@@ -246,6 +265,8 @@ VOID EpiWddmStop(_Inout_ EPI_WDDM** ppW)
         W->PofxWorkItem = NULL;
     }
     EpiW4bClose(W);
+    if (W->TsensSrot != NULL) { MmUnmapIoSpace(W->TsensSrot, PAGE_SIZE); W->TsensSrot = NULL; }
+    if (W->TsensTm != NULL) { MmUnmapIoSpace(W->TsensTm, PAGE_SIZE); W->TsensTm = NULL; }
     EpiW3ForgetAfterStop();   // the worker is gone
     EpiPtCacheFlush(W);
     EpiWddmWriteTrace(W);

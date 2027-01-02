@@ -84,6 +84,14 @@ struct EPI_SOC_PROFILE
     // Operating performance points (strictly increasing FreqHz)
     unsigned int       OppCount;
     EPI_SOC_OPP        Opps[EPI_SOC_MAX_OPPS];
+
+    // TSENS GPU thermal monitor (strictly read-only AOSS status registers; 0 = unverified/disabled)
+    unsigned long long TsensSrotBase;    // TSENS SROT register page base (0 if unavailable)
+    unsigned long long TsensTmBase;      // TSENS TM register page base (0 if unavailable)
+    unsigned int       TsensSensorMask;  // Bitmask of GPU die sensor channels in this bank
+    unsigned int       TsensSensorCount; // Total sensor channels in this TSENS bank
+    int                TsensMinDeciC;    // Lowest plausible reading in deci-Celsius
+    int                TsensMaxDeciC;    // Highest plausible reading in deci-Celsius
 };
 
 // ---- SM7325 (Kodiak) / Adreno 642L (A635) - LIVE-PROVEN on Nothing Phone (1) "spacewar" ----
@@ -134,7 +142,14 @@ static const EPI_SOC_PROFILE g_EpiSocSm7325 = {
         { 315000000u, 0x00400201u, 0u },
         { 450000000u, 0x00800302u, 0u },
         { 550000000u, 0x00C00403u, 0u },
-    }
+    },
+
+    0x0C223000ULL, /* TSENS Bank 1 SROT (live-verified on spacewar) */
+    0x0C265000ULL, /* TSENS Bank 1 TM   (live-verified on spacewar) */
+    0x06u,         /* Bank 1 channels 1 & 2: Adreno 642L GPU die sensors */
+    12u,
+    -400,
+    1300
 };
 
 // ---- SM8150 (Hana) / Adreno 640 - Reference Profile [UNVERIFIED ON LIVE HW] ----
@@ -180,7 +195,9 @@ static const EPI_SOC_PROFILE g_EpiSocSm8150 = {
         { 427000000u, 0u, 0u },
         { 499000000u, 0u, 0u },
         { 585000000u, 0u, 0u },
-    }
+    },
+
+    0ULL, 0ULL, 0u, 0u, -400, 1300
 };
 
 // ---- SM8250 (Kona) / Adreno 650 - Reference Profile [UNVERIFIED ON LIVE HW] ----
@@ -224,7 +241,9 @@ static const EPI_SOC_PROFILE g_EpiSocSm8250 = {
         { 400000000u, 0u, 0u },
         { 490000000u, 0u, 0u },
         { 587000000u, 0u, 0u },
-    }
+    },
+
+    0ULL, 0ULL, 0u, 0u, -400, 1300
 };
 
 // ---- SM8350 (Lahaina) / Adreno 660 - Reference Profile [UNVERIFIED ON LIVE HW] ----
@@ -268,7 +287,9 @@ static const EPI_SOC_PROFILE g_EpiSocSm8350 = {
         { 491000000u, 0u, 0u },
         { 676000000u, 0u, 0u },
         { 840000000u, 0u, 0u },
-    }
+    },
+
+    0ULL, 0ULL, 0u, 0u, -400, 1300
 };
 
 // ---- SC8280XP (Makena) / Adreno 690 - Reference Profile [UNVERIFIED ON LIVE HW] ----
@@ -313,7 +334,9 @@ static const EPI_SOC_PROFILE g_EpiSocSc8280xp = {
         { 400000000u, 0u, 0u },
         { 570000000u, 0u, 0u },
         { 675000000u, 0u, 0u },
-    }
+    },
+
+    0ULL, 0ULL, 0u, 0u, -400, 1300
 };
 
 // ---- SM8450 (Waipio) / Adreno 730 - Reference Profile [UNVERIFIED ON LIVE HW] ----
@@ -357,7 +380,9 @@ static const EPI_SOC_PROFILE g_EpiSocSm8450 = {
         { 415000000u, 0u, 0u },
         { 608000000u, 0u, 0u },
         { 818000000u, 0u, 0u },
-    }
+    },
+
+    0ULL, 0ULL, 0u, 0u, -400, 1300
 };
 
 // ---- SM8550 (Kalama) / Adreno 740 - Reference Profile [UNVERIFIED ON LIVE HW] ----
@@ -401,7 +426,9 @@ static const EPI_SOC_PROFILE g_EpiSocSm8550 = {
         { 403000000u, 0u, 0u },
         { 538000000u, 0u, 0u },
         { 680000000u, 0u, 0u },
-    }
+    },
+
+    0ULL, 0ULL, 0u, 0u, -400, 1300
 };
 
 // ---- SM8650 (Lanai) / Adreno 750 - Reference Profile [UNVERIFIED ON LIVE HW] ----
@@ -446,7 +473,9 @@ static const EPI_SOC_PROFILE g_EpiSocSm8650 = {
         { 470000000u, 0u, 0u },
         { 680000000u, 0u, 0u },
         { 903000000u, 0u, 0u },
-    }
+    },
+
+    0ULL, 0ULL, 0u, 0u, -400, 1300
 };
 
 // ---- X1E80100 (Hamoa) / Adreno X1-85 - Reference Profile [UNVERIFIED ON LIVE HW] ----
@@ -492,7 +521,9 @@ static const EPI_SOC_PROFILE g_EpiSocX1e80100 = {
         { 600000000u, 0u, 0u },
         { 900000000u, 0u, 0u },
         { 1250000000u, 0u, 0u },
-    }
+    },
+
+    0ULL, 0ULL, 0u, 0u, -400, 1300
 };
 
 // ---- SM8750 (Pakala) / Adreno 830 (Gen 8) - Reference Profile [UNVERIFIED ON LIVE HW] ----
@@ -539,7 +570,9 @@ static const EPI_SOC_PROFILE g_EpiSocSm8750 = {
         { 650000000u, 0u, 0u },
         { 900000000u, 0u, 0u },
         { 1100000000u, 0u, 0u },
-    }
+    },
+
+    0ULL, 0ULL, 0u, 0u, -400, 1300
 };
 
 #define EPI_SOC_PROFILE_COUNT 10u

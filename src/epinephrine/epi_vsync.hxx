@@ -48,6 +48,7 @@ typedef struct _EPI_VSYNC
     volatile LONG            Skipped;       // frame counter advanced by more than 1 between polls
     volatile LONG64          CrtcAddress;   // W-1 full mode: primary address reported with DXGK_INTERRUPT_CRTC_VSYNC
                                             // (set by the CPU scanout after it copied a flipped primary)
+    volatile LONG64          CrtcPresentId; // WDDM 2.3+ MPO3: completed PresentId for CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2
     PVOID volatile           Flip;          // EPI_W4B_STATE while W-4b is open: a pending flip completes with a VSync
 
     // Hardware mode (INTF1 frame interrupt on IRQ 0x73)
@@ -67,9 +68,10 @@ typedef struct _EPI_VSYNC
     ULONG                    BootIntrEn;    // INTF INTR_EN found at start (before it is cleared)
 } EPI_VSYNC;
 
-// epi_w4b.inc, DIRQL: completes the pending flip when the hardware has latched it (sets *CrtcAddress).
+// epi_w4b.inc, DIRQL: completes the pending flip when the hardware has latched it (sets *CrtcAddress / *CrtcPresentId).
 struct EPI_W4B_STATE;
-VOID EpiW4bVsync(_Inout_ EPI_W4B_STATE* S, _Inout_ volatile LONGLONG* CrtcAddress);
+VOID EpiW4bVsync(_Inout_ EPI_W4B_STATE* S, _Inout_ volatile LONGLONG* CrtcAddress,
+                 _Inout_opt_ volatile LONGLONG* CrtcPresentId = NULL);
 
 // Driver-wide switch, read in DriverEntry from the service key (Services\Epinephrine\EpiSoftVsync, DWORD,
 // default 1). 0 = do not register DxgkDdiControlInterrupt / DxgkDdiGetScanLine (plain KMDOD behaviour,
@@ -93,6 +95,7 @@ _IRQL_requires_(PASSIVE_LEVEL) VOID EpiClearWddmBootStrikes(VOID);
 // Version of the profile (profile 0: WDDM 1.3 = 0x4002, profiles 1 and 2: WDDM 2.6 = 0xB004).
 extern ULONG g_EpiWddmProfile;
 extern ULONG g_EpiWddmVersionOverride;
+extern BOOLEAN g_EpiUseMpo3;
 extern ULONG g_EpiWddmDdiVersionOverride;
 // EpiQai24 (section 9.21.82): answers to the WDDM 2.4 QAI types, for A/B runs without a rebuild.
 // Bits 0-3 ADAPTERPERFDATA_CAPS: 0 zeros, 1 plausible values, 2 STATUS_NOT_SUPPORTED.

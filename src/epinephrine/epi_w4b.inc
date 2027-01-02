@@ -37,13 +37,28 @@ static ULONG EpiW4bProgram(EPI_W4B_STATE* S, ULONG TargetPa)
     return f0;
 }
 
+// Lock-free monotonic PresentId update (safe at DIRQL and PASSIVE_LEVEL).
+// Prevents a stale pending flip from regressing CrtcPresentId after a newer plane-disable PresentId completes.
+static __forceinline VOID EpiW4bPublishPresentId(volatile LONGLONG* CrtcPresentId, ULONGLONG PresentId)
+{
+    if (CrtcPresentId == NULL || PresentId == 0) { return; }
+    LONGLONG cur = InterlockedCompareExchange64(CrtcPresentId, 0, 0);
+    while (static_cast<ULONGLONG>(cur) < PresentId)
+    {
+        const LONGLONG prev = InterlockedCompareExchange64(CrtcPresentId, static_cast<LONGLONG>(PresentId), cur);
+        if (prev == cur) { break; }
+        cur = prev;
+    }
+}
+
 // Starts a flip without waiting for it: the WDDM worker also feeds the GPU, so it must not sleep until the next frame.
 // The worker holds ScanLock and nothing is pending. The frame counter is read after the flush: a frame that starts
 // later shows the flip. Pending is set last, so that a VSync report in between leaves the flip to the next one.
-static VOID EpiW4bBeginFlip(EPI_W4B_STATE* S, ULONG TargetPa, LONGLONG Address)
+static VOID EpiW4bBeginFlip(EPI_W4B_STATE* S, ULONG TargetPa, LONGLONG Address, ULONGLONG PresentId = 0)
 {
     ULONGLONG qpc = 0;
     S->PendingAddress = Address;
+    S->PendingPresentId = PresentId;
     S->PendingAt = KeQueryInterruptTimePrecise(&qpc);
     EpiW4bProgram(S, TargetPa);
     S->PendingFrame = EpiW4bRd(S->Intf1, EPI_W4B_INTF1_FRAME);
@@ -55,7 +70,8 @@ static VOID EpiW4bBeginFlip(EPI_W4B_STATE* S, ULONG TargetPa, LONGLONG Address)
 // access). CrtcAddress is what the VSync reports to dxgkrnl. TRUE: nothing is pending. FALSE: not shown yet, or busy: the
 // claim belongs to someone else (a report that never returns from a register read must not hold a thread with ScanLock).
 // Called by the VSync report at DIRQL (ByIsr) and by threads that hold ScanLock.
-static BOOLEAN EpiW4bTryComplete(EPI_W4B_STATE* S, volatile LONGLONG* CrtcAddress, BOOLEAN ByIsr, BOOLEAN Force)
+static BOOLEAN EpiW4bTryComplete(EPI_W4B_STATE* S, volatile LONGLONG* CrtcAddress, BOOLEAN ByIsr, BOOLEAN Force,
+                                 volatile LONGLONG* CrtcPresentId = NULL)
 {
     ULONGLONG qpc = 0, begin = 0;
     for (;;)
@@ -87,6 +103,7 @@ static BOOLEAN EpiW4bTryComplete(EPI_W4B_STATE* S, volatile LONGLONG* CrtcAddres
         }
     }
     InterlockedExchange64(CrtcAddress, S->PendingAddress);
+    EpiW4bPublishPresentId(CrtcPresentId, S->PendingPresentId);
     InterlockedExchange(&S->Pending, EPI_W4B_IDLE);
     return TRUE;
 }
@@ -100,9 +117,10 @@ static BOOLEAN EpiW4bStuck(const EPI_W4B_STATE* S)
 }
 
 // Worker: waits for a flip that is still pending. FALSE: no frame started in time (with Force: the claim did not end).
-static BOOLEAN EpiW4bFinishFlip(EPI_W4B_STATE* S, volatile LONGLONG* CrtcAddress, ULONG TimeoutMs, BOOLEAN Force = FALSE)
+static BOOLEAN EpiW4bFinishFlip(EPI_W4B_STATE* S, volatile LONGLONG* CrtcAddress, ULONG TimeoutMs,
+                                BOOLEAN Force = FALSE, volatile LONGLONG* CrtcPresentId = NULL)
 {
-    for (ULONG ms = 0; !EpiW4bTryComplete(S, CrtcAddress, FALSE, Force); ++ms)
+    for (ULONG ms = 0; !EpiW4bTryComplete(S, CrtcAddress, FALSE, Force, CrtcPresentId); ++ms)
     {
         if (ms >= TimeoutMs) { return FALSE; }
         LARGE_INTEGER delay;
@@ -144,10 +162,11 @@ static BOOLEAN EpiW4bProgramAndWait(EPI_W4B_STATE* S, ULONG TargetPa, ULONG MinF
 
 #ifndef EPI_W4B_HOST_TEST
 
-// DIRQL, from the VSync report (epi_vsync.cxx), before it reads CrtcAddress.
-VOID EpiW4bVsync(_Inout_ EPI_W4B_STATE* S, _Inout_ volatile LONGLONG* CrtcAddress)
+// DIRQL, from the VSync report (epi_vsync.cxx), before it reads CrtcAddress / CrtcPresentId.
+VOID EpiW4bVsync(_Inout_ EPI_W4B_STATE* S, _Inout_ volatile LONGLONG* CrtcAddress,
+                 _Inout_opt_ volatile LONGLONG* CrtcPresentId)
 {
-    EpiW4bTryComplete(S, CrtcAddress, TRUE, FALSE);
+    EpiW4bTryComplete(S, CrtcAddress, TRUE, FALSE, CrtcPresentId);
 }
 
 static BOOLEAN EpiW4bFlushIsr(_In_opt_ PVOID Context)
@@ -226,7 +245,7 @@ static BOOLEAN EpiW4bRestoreBootFb(_Inout_ EPI_WDDM* W, _In_opt_ PUCHAR BootFbVa
     EPI_W4B_STATE* s = &W->W4b;
     if (!s->Active) { return TRUE; }
     if (!EpiMdssGuardIsPowered(&g_EpiMdssGuard)) { return (s->CurrentPa == s->BootFbPa) ? TRUE : FALSE; }
-    if (!EpiW4bFinishFlip(s, &W->Vsync->CrtcAddress, EPI_W4B_BUSY_MS, TRUE))   // replaced by the restore
+    if (!EpiW4bFinishFlip(s, &W->Vsync->CrtcAddress, EPI_W4B_BUSY_MS, TRUE, &W->Vsync->CrtcPresentId))   // replaced by the restore
     {
         s->Trace.RestoreOk = 0;
         s->SafeToFreeVidMem = FALSE;
@@ -267,7 +286,7 @@ static VOID EpiW4bService(_Inout_ EPI_WDDM* W)
     ULONGLONG qpc = 0;
     if (KeQueryInterruptTimePrecise(&qpc) - s->PendingAt < EPI_W4B_TIMEOUT_MS * 10000ULL) { return; }
     KeWaitForSingleObject(&W->ScanLock, Executive, KernelMode, FALSE, NULL);
-    if (!EpiW4bFinishFlip(s, &W->Vsync->CrtcAddress, EPI_W4B_BUSY_MS) || EpiW4bStuck(s))
+    if (!EpiW4bFinishFlip(s, &W->Vsync->CrtcAddress, EPI_W4B_BUSY_MS, FALSE, &W->Vsync->CrtcPresentId) || EpiW4bStuck(s))
     {
         EpiW4bFlipFailed(s);
         InterlockedExchange(&W->ScanForce, 1);
@@ -278,7 +297,8 @@ static VOID EpiW4bService(_Inout_ EPI_WDDM* W)
 // Attempt zero-copy MDP VIG0 flip to VidMem+SrcOffset. Caller holds ScanLock at PASSIVE_LEVEL. TRUE: the flip is
 // pending, and its completion sets CrtcAddress to Address.
 static BOOLEAN EpiW4bScanout(_Inout_ EPI_WDDM* W, LONGLONG Address, ULONG Width, ULONG Height, ULONG Pitch,
-                             _In_opt_ PUCHAR BootFbVa, ULONG FbWidth, ULONG FbHeight, ULONG FbPitch)
+                             _In_opt_ PUCHAR BootFbVa, ULONG FbWidth, ULONG FbHeight, ULONG FbPitch,
+                             ULONGLONG PresentId = 0)
 {
     EPI_W4B_STATE* s = &W->W4b;
     if (!s->Active || s->Disabled || !EpiMdssGuardIsPowered(&g_EpiMdssGuard)) { return FALSE; }
@@ -296,7 +316,7 @@ static BOOLEAN EpiW4bScanout(_Inout_ EPI_WDDM* W, LONGLONG Address, ULONG Width,
     }
 
     // dxgkrnl sends the next flip after it has seen the previous one complete, so this normally does not wait.
-    if (!EpiW4bFinishFlip(s, &W->Vsync->CrtcAddress, EPI_W4B_TIMEOUT_MS) || EpiW4bStuck(s))
+    if (!EpiW4bFinishFlip(s, &W->Vsync->CrtcAddress, EPI_W4B_TIMEOUT_MS, FALSE, &W->Vsync->CrtcPresentId) || EpiW4bStuck(s))
     {
         EpiW4bFlipFailed(s);
         EpiW4bRestoreBootFb(W, BootFbVa, 2);
@@ -314,7 +334,7 @@ static BOOLEAN EpiW4bScanout(_Inout_ EPI_WDDM* W, LONGLONG Address, ULONG Width,
     s->Trace.Flips++;
     s->SafeToFreeVidMem = FALSE;
     s->CurrentOffset = SrcOffset;
-    EpiW4bBeginFlip(s, static_cast<ULONG>(pa), Address);
+    EpiW4bBeginFlip(s, static_cast<ULONG>(pa), Address, PresentId);
     return TRUE;
 }
 

@@ -207,10 +207,11 @@ struct _EPI_WDDM
     volatile LONG FlipSeq;
     struct
     {
-        UINT     Source;
-        UINT     Segment;
-        LONGLONG Address;
-        ULONG    Width, Height, Pitch;
+        UINT      Source;
+        UINT      Segment;
+        LONGLONG  Address;
+        ULONGLONG PresentId;
+        ULONG     Width, Height, Pitch;
     } Flip;
     LONG   ScanDoneSeq;
     volatile LONG ScanForce;     // copy the current primary again (mode set or visibility change)
@@ -234,6 +235,9 @@ struct _EPI_WDDM
     EPI_WDDM_ROOT_STATE RootState; // QueueLock; generation increments on every SetRoot
     ULONGLONG W2TestedGeneration;
     volatile LONG  Changes;
+    // TSENS AOSS thermal monitor (read-only MMIO pages mapped in EpiWddmStart, unmapped in EpiWddmStop)
+    PUCHAR           TsensSrot;
+    PUCHAR           TsensTm;
     ULONG PbltRow[PAGE_SIZE / sizeof(ULONG)];   // worker only: cached copy of up to one page of a present row
     // Section 9.21.95: the page behind Zero PTEs. The structure is larger than a page, so ExAllocatePool2 returns
     // it page aligned, and this member is page aligned inside it.
@@ -384,17 +388,16 @@ static __forceinline BOOLEAN EpiIs32bpp(D3DDDIFORMAT f)
         ? TRUE : FALSE;
 }
 
-// DRIVERCAPS.WDDMVersion (sections 9.21.81 to 9.21.86). With 2.4 or later, dxgkrnl ends StartDevice with
-// STATUS_NOT_SUPPORTED after the monitor arrives, before GPU virtualization, with no DDI called and no triage reason
-// (v96 to v101). 2.3 with the 2.6 DDI table starts and publishes the adapter, but from 2.3 on dxgkrnl takes
-// DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3 for granted: ADAPTER_DISPLAY::ForcePlanesOff (a primary destroyed
-// while it is still on the plane) calls it without a NULL test, which was the bugcheck 0x3B of 2026-12-26 when DWM
-// restarted. Registering that DDI is not a small fix: with 2.2 or later it moves every flip to it and flip completion
-// to PresentIds in CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2. So profiles 1 and 2 report 2.2, where dxgkrnl never calls it.
+// DRIVERCAPS.WDDMVersion (sections 9.21.81 to 9.21.86). Profiles 1 and 2 default to WDDM 2.4 (0x2400) so dxcore
+// exposes AdapterTemperatureInCelsius (gated on DRIVERVERSION >= 2400) and dxgkrnl enables ADAPTERPERFDATA_CAPS.
+// At WDDM >= 2.4 dxgkrnl propagates STATUS_NOT_SUPPORTED from DxgkDdiUpdateMonitorLinkInfo and aborts StartDevice, and
+// at WDDM >= 2.3 DisableMPOPlanes calls DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3 without a NULL check;
+// registering MPO3 moves flips to MPO3 and completion to PresentId in CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2.
+// Overriding EpiWddmVersion=0x2200 disables MPO3 and keeps the exact WDDM 2.2 legacy flip/VSync path.
 static DXGK_WDDMVERSION EpiWddmVersionFor(ULONG Profile)
 {
     if (g_EpiWddmVersionOverride != 0) { return (DXGK_WDDMVERSION)g_EpiWddmVersionOverride; }
-    return (Profile == EPI_WDDM_PROFILE_V13) ? DXGKDDI_WDDMv1_3 : DXGKDDI_WDDMv2_2;
+    return (Profile == EPI_WDDM_PROFILE_V13) ? DXGKDDI_WDDMv1_3 : DXGKDDI_WDDMv2_4;
 }
 
 // DDI interface version given to DxgkInitialize (section 9.21.75). v86/v87 gave the build's latest (WDDM 3.2)
@@ -437,6 +440,8 @@ DXGKDDI_COLLECTDBGINFO                 EpiWddmCollectDbgInfo;
 DXGKDDI_SETVIDPNSOURCEADDRESS          EpiWddmSetVidPnSourceAddress;
 DXGKDDI_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY  EpiWddmSetVidPnSourceAddressMpo;
 DXGKDDI_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY2 EpiWddmSetVidPnSourceAddressMpo2;
+DXGKDDI_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 EpiWddmSetVidPnSourceAddressMpo3;
+DXGKDDI_UPDATEMONITORLINKINFO                       EpiWddmUpdateMonitorLinkInfo;
 DXGKDDI_SETPALETTE                     EpiWddmSetPalette;
 DXGKDDI_GETNODEMETADATA                EpiWddmGetNodeMetadata;
 DXGKDDI_COMMITVIDPN                    EpiWddmCommitVidPn;
@@ -525,6 +530,7 @@ NTSTATUS EpiWddmDriverEntry(_In_ DRIVER_OBJECT* pDriverObject, _In_ UNICODE_STRI
     DRIVER_INITIALIZATION_DATA d;
     RtlZeroMemory(&d, sizeof(d));
     d.Version = EpiWddmDdiVersionFor(g_EpiWddmProfile);
+    g_EpiUseMpo3 = (EpiWddmVersionFor(g_EpiWddmProfile) >= DXGKDDI_WDDMv2_3) ? TRUE : FALSE;
 
     // Shared with the display-only mode (bdd_ddi.cxx).
     d.DxgkDdiAddDevice = BddDdiAddDevice;
@@ -541,7 +547,7 @@ NTSTATUS EpiWddmDriverEntry(_In_ DRIVER_OBJECT* pDriverObject, _In_ UNICODE_STRI
     d.DxgkDdiResetDevice = BddDdiResetDevice;
     d.DxgkDdiUnload = BddDdiUnload;
     d.DxgkDdiQueryInterface = BddDdiQueryInterface;
-    d.DxgkDdiControlInterrupt = EpiWddmControlInterrupt;   // CRTC_VSYNC in full mode
+    d.DxgkDdiControlInterrupt = EpiWddmControlInterrupt;   // CRTC_VSYNC / CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2 in full mode
     d.DxgkDdiSetPointerPosition = EpiWddmSetPointerPosition;
     d.DxgkDdiSetPointerShape = EpiWddmSetPointerShape;
     d.DxgkDdiIsSupportedVidPn = EpiWddmIsSupportedVidPn;
@@ -585,6 +591,10 @@ NTSTATUS EpiWddmDriverEntry(_In_ DRIVER_OBJECT* pDriverObject, _In_ UNICODE_STRI
     d.DxgkDdiSetVidPnSourceAddress = EpiWddmSetVidPnSourceAddress;
     d.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay = EpiWddmSetVidPnSourceAddressMpo;    // section 9.21.94
     d.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay2 = EpiWddmSetVidPnSourceAddressMpo2;
+    if (g_EpiUseMpo3 && d.Version >= DXGKDDI_INTERFACE_VERSION_WDDM2_1)
+    {
+        d.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3 = EpiWddmSetVidPnSourceAddressMpo3;
+    }
     d.DxgkDdiCommitVidPn = EpiWddmCommitVidPn;
 
     // W-1b: the rest of the ROS table (section 9.21.74).
@@ -609,6 +619,10 @@ NTSTATUS EpiWddmDriverEntry(_In_ DRIVER_OBJECT* pDriverObject, _In_ UNICODE_STRI
     if (g_EpiWddmProfile != EPI_WDDM_PROFILE_V13)
     {
         d.DxgkDdiFormatHistoryBuffer = EpiWddmFormatHistoryBuffer;   // COS
+        if (d.Version >= DXGKDDI_INTERFACE_VERSION_WDDM2_1)
+        {
+            d.DxgkDdiUpdateMonitorLinkInfo = EpiWddmUpdateMonitorLinkInfo;
+        }
     }
     if (g_EpiWddmProfile == EPI_WDDM_PROFILE_GPUMMU)
     {

@@ -256,7 +256,7 @@ static VOID EpiW4bRefreshAfterWake(_Inout_ EPI_WDDM* W, _Out_ ULONG* OutPrecond)
     // A cold restore replaces any pre-suspend flip. Never race an ISR claim.
     s->Disabled = TRUE;
     if (pre == 0 && (s->Pending == EPI_W4B_IDLE ||
-        (W->Vsync && EpiW4bFinishFlip(s, &W->Vsync->CrtcAddress, EPI_W4B_BUSY_MS, TRUE))))
+        (W->Vsync && EpiW4bFinishFlip(s, &W->Vsync->CrtcAddress, EPI_W4B_BUSY_MS, TRUE, &W->Vsync->CrtcPresentId))))
     {
         s->CurrentPa = s->BootFbPa;
         s->Disabled = FALSE;

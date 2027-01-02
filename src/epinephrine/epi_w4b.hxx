@@ -89,6 +89,7 @@ struct EPI_W4B_STATE {
     volatile LONG   Pending;         // EPI_W4B_IDLE / PENDING / CLAIMED
     ULONG           PendingFrame;    // frame counter just after the last flip was flushed
     LONGLONG        PendingAddress;  // primary address to report with DXGK_INTERRUPT_CRTC_VSYNC
+    ULONGLONG       PendingPresentId; // PresentId to report with CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2
     ULONGLONG       PendingAt;       // interrupt time (100 ns)
     EPI_W4B_TRACE   Trace;
 };

@@ -56,6 +56,7 @@ static ULONGLONG KeQueryInterruptTimePrecise(ULONGLONG* Qpc) { *Qpc = g_Now; ret
 static LONG InterlockedExchange(volatile LONG* P, LONG V) { const LONG old = *P; *P = V; return old; }
 static LONG InterlockedCompareExchange(volatile LONG* P, LONG V, LONG C) { const LONG old = *P; if (old == C) { *P = V; } return old; }
 static LONGLONG InterlockedExchange64(volatile LONGLONG* P, LONGLONG V) { const LONGLONG old = *P; *P = V; return old; }
+static LONGLONG InterlockedCompareExchange64(volatile LONGLONG* P, LONGLONG V, LONGLONG C) { const LONGLONG old = *P; if (old == C) { *P = V; } return old; }
 static VOID KeDelayExecutionThread(int, BOOLEAN, LARGE_INTEGER*)
 {
     ++g_MsElapsed;
@@ -274,6 +275,51 @@ static VOID RefreshRateTests(VOID)
     CHECK(g_S.Trace.MaxUs <= 16667, "flip latency within one 60 Hz frame");
 }
 
+// PresentId propagation for WDDM 2.3+ MPO3 / CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2.
+static VOID PresentIdTests(VOID)
+{
+    volatile LONGLONG pid = 0;
+    const ULONG pa1 = 0x90000000UL, pa2 = 0x90800000UL;
+
+    // Latched in BeginFlip, held until next frame, published on VSync completion.
+    ResetFlip();
+    EpiW4bBeginFlip(&g_S, pa1, 0x2000, 10);
+    CHECK(g_S.PendingPresentId == 10 && pid == 0, "present id not published before frame start");
+    CHECK(EpiW4bTryComplete(&g_S, &g_Crtc, TRUE, FALSE, &pid) == FALSE && pid == 0, "same frame keeps old present id");
+    HwFrame();
+    CHECK(EpiW4bTryComplete(&g_S, &g_Crtc, TRUE, FALSE, &pid) == TRUE, "vsync completes present id");
+    CHECK(g_Crtc == 0x2000 && pid == 10, "present id updated on vsync completion");
+
+    // PresentId == 0 leaves CrtcPresentId unchanged.
+    EpiW4bBeginFlip(&g_S, pa2, 0x3000, 0);
+    HwFrame();
+    CHECK(EpiW4bTryComplete(&g_S, &g_Crtc, TRUE, FALSE, &pid) == TRUE && g_Crtc == 0x3000 && pid == 10, "zero present id keeps previous");
+
+    // Worker completion via EpiW4bFinishFlip forwards CrtcPresentId.
+    EpiW4bBeginFlip(&g_S, pa1, 0x4000, 12);
+    CHECK(EpiW4bFinishFlip(&g_S, &g_Crtc, 60, FALSE, &pid) == TRUE, "finish completes flip with present id");
+    CHECK(g_Crtc == 0x4000 && pid == 12, "present id updated by finish");
+
+    // Forced completion also advances CrtcPresentId.
+    g_FrameEveryMs = 0;
+    EpiW4bBeginFlip(&g_S, pa2, 0x5000, 15);
+    CHECK(EpiW4bTryComplete(&g_S, &g_Crtc, FALSE, TRUE, &pid) == TRUE && g_Crtc == 0x5000 && pid == 15, "forced completion advances present id");
+
+    // Monotonic guard: stale pending flip (100) must not regress already-published plane-disable PresentId (101).
+    pid = 100;
+    EpiW4bBeginFlip(&g_S, pa1, 0x6000, 100);
+    EpiW4bPublishPresentId(&pid, 101);
+    CHECK(pid == 101, "disable present id published");
+    HwFrame();
+    CHECK(EpiW4bTryComplete(&g_S, &g_Crtc, TRUE, FALSE, &pid) == TRUE, "stale pending flip completes");
+    CHECK(g_Crtc == 0x6000 && pid == 101, "stale present id does not regress CrtcPresentId");
+
+    // Zero publish is a no-op; NULL pointer is safe.
+    EpiW4bPublishPresentId(&pid, 0);
+    EpiW4bPublishPresentId(nullptr, 200);
+    CHECK(pid == 101, "zero/null publish does not change present id");
+}
+
 int main()
 {
     // 1. Preconditions clean vs each individual failure bit
@@ -331,6 +377,7 @@ int main()
     AsyncFlipTests();
     RefreshRateTests();
     ClaimDeadlineTests();
+    PresentIdTests();
 
     if (g_Fail == 0) { std::printf("w4b_test: PASS (all checks)\n"); }
     return g_Fail ? 1 : 0;

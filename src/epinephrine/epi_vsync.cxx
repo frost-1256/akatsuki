@@ -23,6 +23,7 @@ ULONG g_EpiWddmMode = 0;
 BOOLEAN g_EpiWddmPersistent = FALSE;
 ULONG g_EpiWddmProfile = 2;
 ULONG g_EpiWddmVersionOverride = 0;
+BOOLEAN g_EpiUseMpo3 = FALSE;
 ULONG g_EpiWddmDdiVersionOverride = 0;
 ULONG g_EpiQai24 = 0;
 ULONG g_EpiCapsX = 0;
@@ -145,10 +146,30 @@ static VOID EpiReportVsync(_In_ EPI_VSYNC* v)   // at DIRQL (ISR or synchronize 
     {
         // Full driver: the flip whose primary is at CrtcAddress is on the screen (W-4b flip or CPU scanout).
         EPI_W4B_STATE* const flip = static_cast<EPI_W4B_STATE*>(ReadPointerAcquire(&v->Flip));
-        if (flip != NULL) { EpiW4bVsync(flip, &v->CrtcAddress); }
-        n.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
-        n.CrtcVsync.VidPnTargetId = v->TargetId;
-        n.CrtcVsync.PhysicalAddress.QuadPart = InterlockedCompareExchange64(&v->CrtcAddress, 0, 0);
+        if (flip != NULL) { EpiW4bVsync(flip, &v->CrtcAddress, &v->CrtcPresentId); }
+        if (g_EpiUseMpo3)
+        {
+            DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 plane = {};
+            plane.LayerIndex = 0;
+            plane.PresentId = static_cast<ULONGLONG>(InterlockedCompareExchange64(&v->CrtcPresentId, 0, 0));
+            plane.Flags.Value = 0;
+            n.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2;
+            n.CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId = v->TargetId;
+            n.CrtcVsyncWithMultiPlaneOverlay2.PhysicalAdapterMask = 1;
+            n.CrtcVsyncWithMultiPlaneOverlay2.MultiPlaneOverlayVsyncInfoCount = 1;
+            n.CrtcVsyncWithMultiPlaneOverlay2.pMultiPlaneOverlayVsyncInfo = &plane;
+            LARGE_INTEGER qpcFreq;
+            const LARGE_INTEGER qpcNow = KeQueryPerformanceCounter(&qpcFreq);
+            n.CrtcVsyncWithMultiPlaneOverlay2.GpuFrequency = static_cast<ULONGLONG>(qpcFreq.QuadPart);
+            n.CrtcVsyncWithMultiPlaneOverlay2.GpuClockCounter = static_cast<ULONGLONG>(qpcNow.QuadPart);
+            n.Flags.ValidPhysicalAdapterMask = 1;
+        }
+        else
+        {
+            n.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
+            n.CrtcVsync.VidPnTargetId = v->TargetId;
+            n.CrtcVsync.PhysicalAddress.QuadPart = InterlockedCompareExchange64(&v->CrtcAddress, 0, 0);
+        }
     }
     else
     {

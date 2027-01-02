@@ -34,6 +34,7 @@ static VOID EpiWddmScanout(_Inout_ EPI_WDDM* W)
     const UINT source = W->Flip.Source;
     const UINT segment = W->Flip.Segment;
     const LONGLONG address = W->Flip.Address;
+    const ULONGLONG presentId = W->Flip.PresentId;
     const ULONG width = W->Flip.Width, height = W->Flip.Height, pitch = W->Flip.Pitch;
     KeMemoryBarrier();
     if (ReadAcquire(&W->FlipSeq) != s1) { return; }
@@ -67,7 +68,7 @@ static VOID EpiWddmScanout(_Inout_ EPI_WDDM* W)
             if (apSrc == NULL && segment == EPI_WDDM_SEG_VIDMEM && address >= 0 && (ULONGLONG)address <= MAXULONG)
             {
                 directFlip = EpiW4bScanout(W, address, width, height, pitch,
-                                           dst, m->DispInfo.Width, m->DispInfo.Height, m->DispInfo.Pitch);
+                                           dst, m->DispInfo.Width, m->DispInfo.Height, m->DispInfo.Pitch, presentId);
             }
             BOOLEAN shown = TRUE;
             if (!directFlip)
@@ -107,7 +108,11 @@ static VOID EpiWddmScanout(_Inout_ EPI_WDDM* W)
     }
     EpiUnmapAperture(apMdl, apBase);
     if (copied) { EPI_COUNT(W, ScanCopies); } else { EPI_COUNT(W, ScanSkipped); }
-    if (!directFlip) { InterlockedExchange64(&W->Vsync->CrtcAddress, address); }   // else the VSync that latches it
+    if (!directFlip)
+    {
+        InterlockedExchange64(&W->Vsync->CrtcAddress, address);
+        EpiW4bPublishPresentId(&W->Vsync->CrtcPresentId, presentId);
+    }   // else the VSync that latches it
 }
 
 // Reads a grid of framebuffer pixels back (and the same grid of the primary) so that what is on the panel can be

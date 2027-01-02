@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "../../src/epinephrine/epi_soc_profile.hxx"
+#include "../../src/epinephrine/epi_tsens.hxx"
 #include "../../src/epinephrine/epi_panel_profile.hxx"
 #include "../../src/epinephrine/epi_profile_select.hxx"
 
@@ -263,6 +264,14 @@ static void TestSm7325GroundTruth()
     CHECK(def->Opps[2].FreqHz == 550000000u && def->Opps[2].GxVote == 0x00C00403u && def->Opps[2].BwVote == 0u);
     CHECK(def->Opps[def->OppCount - 1u].FreqHz == def->MaxFreqHz);
 
+    // TSENS Bank 1 GPU die sensor hardware contract (live-verified on spacewar)
+    CHECK(def->TsensSrotBase == 0x0C223000ULL);
+    CHECK(def->TsensTmBase == 0x0C265000ULL);
+    CHECK(def->TsensSensorMask == 0x06u);
+    CHECK(def->TsensSensorCount == 12u);
+    CHECK(def->TsensMinDeciC == -400);
+    CHECK(def->TsensMaxDeciC == 1300);
+
     // Phase 6-2 parity: verify derived GMU/RSCC/GBIF addresses and HFI perf table packing match spacewar ground truth.
     CHECK(def->GpuBase + 0x1F400ULL * 4ULL == 0x03D7D000ULL);
     CHECK(def->GpuBase + 0x1F800ULL * 4ULL == 0x03D7E000ULL);
@@ -354,10 +363,17 @@ static void TestAllSocProfiles()
         if (kExpectedIds[i] == EPI_SOC_SM7325)
         {
             CHECK(p->ReferenceOnly == 0u);
+            CHECK(p->TsensSrotBase == 0x0C223000ULL && p->TsensTmBase == 0x0C265000ULL);
+            CHECK(p->TsensSensorMask == 0x06u && p->TsensSensorCount == 12u);
+            CHECK(p->TsensMinDeciC == -400 && p->TsensMaxDeciC == 1300);
         }
         else
         {
             CHECK(p->ReferenceOnly == 1u);
+            // Non-SM7325 unverified SoCs must never touch SM7325 TSENS MMIO
+            CHECK(p->TsensSrotBase == 0ULL && p->TsensTmBase == 0ULL);
+            CHECK(p->TsensSensorMask == 0u && p->TsensSensorCount == 0u);
+            CHECK(p->TsensMinDeciC == -400 && p->TsensMaxDeciC == 1300);
         }
     }
 
@@ -836,6 +852,192 @@ static void TestEscapeGpuInfoAbi()
     CHECK(strcmp(tu.adapter_name, "Epinephrine Adreno X1-85") == 0);
 }
 
+static void TestTsensReader()
+{
+    // 1. 12-bit signed sign-extension edge cases
+    CHECK(EpiTsensSignExtend12(0x000u) == 0);
+    CHECK(EpiTsensSignExtend12(0x190u) == 400);      // +40.0 C
+    CHECK(EpiTsensSignExtend12(0x7FFu) == 2047);     // max positive 12-bit
+    CHECK(EpiTsensSignExtend12(0xFFFu) == -1);       // -0.1 C
+    CHECK(EpiTsensSignExtend12(0xE70u) == -400);     // -40.0 C
+    CHECK(EpiTsensSignExtend12(0x800u) == -2048);    // min negative 12-bit
+    CHECK(EpiTsensSignExtend12(EPI_TSENS_STATUS_VALID | 0x000001C2u) == 450); // upper bits masked
+
+    struct FakeTsensIo
+    {
+        unsigned int srotCtrl = 0u;
+        unsigned int tmTrdy = 0u;
+        unsigned int statusSeq[16][4] = {};
+        mutable unsigned int statusReads[16] = {};
+        mutable unsigned int srotReads = 0u;
+        mutable unsigned int trdyReads = 0u;
+
+        unsigned int ReadSrot(unsigned int offset) const
+        {
+            ++srotReads;
+            return (offset == EPI_TSENS_SROT_CTRL) ? srotCtrl : 0xFFFFFFFFu;
+        }
+        unsigned int ReadTm(unsigned int offset) const
+        {
+            if (offset == EPI_TSENS_TM_TRDY)
+            {
+                ++trdyReads;
+                return tmTrdy;
+            }
+            if (offset >= EPI_TSENS_TM_STATUS && ((offset - EPI_TSENS_TM_STATUS) & 3u) == 0u)
+            {
+                const unsigned int ch = (offset - EPI_TSENS_TM_STATUS) / 4u;
+                if (ch < 16u)
+                {
+                    const unsigned int idx = statusReads[ch] < 3u ? statusReads[ch] : 3u;
+                    ++statusReads[ch];
+                    return statusSeq[ch][idx];
+                }
+            }
+            return 0xFFFFFFFFu;
+        }
+    };
+
+    const unsigned int kCtrlAll12 = 1u | (((1u << 12u) - 1u) << 3u);
+    const unsigned int kTrdyReady = 8u;
+    const unsigned int kMaskGpu = g_EpiSocSm7325.TsensSensorMask; // 0x06 (ch1 | ch2)
+
+    // 2. Dual-channel max (ch2 > ch1) + unmasked channel ch0 ignored even if hotter
+    {
+        FakeTsensIo io;
+        io.srotCtrl = kCtrlAll12;
+        io.tmTrdy = kTrdyReady;
+        io.statusSeq[0][0] = EPI_TSENS_STATUS_VALID | 900u; // ch0 not in mask -> ignored
+        io.statusSeq[1][0] = EPI_TSENS_STATUS_VALID | 425u; // 42.5 C
+        io.statusSeq[2][0] = EPI_TSENS_STATUS_VALID | 468u; // 46.8 C
+        CHECK(EpiTsensReadMaxDeciC(io, 12u, kMaskGpu, -400, 1300) == 468u);
+        CHECK(io.statusReads[0] == 0u && io.statusReads[1] == 1u && io.statusReads[2] == 1u);
+    }
+
+    // 3. Dual-channel max (ch1 > ch2)
+    {
+        FakeTsensIo io;
+        io.srotCtrl = kCtrlAll12;
+        io.tmTrdy = kTrdyReady;
+        io.statusSeq[1][0] = EPI_TSENS_STATUS_VALID | 512u; // 51.2 C
+        io.statusSeq[2][0] = EPI_TSENS_STATUS_VALID | 480u; // 48.0 C
+        CHECK(EpiTsensReadMaxDeciC(io, 12u, kMaskGpu, -400, 1300) == 512u);
+    }
+
+    // 4. Single valid channel: ch2 disabled in SROT_CTRL, ch1 valid
+    {
+        FakeTsensIo io;
+        io.srotCtrl = 1u | (1u << (3u + 1u)); // only ch1 enabled
+        io.tmTrdy = kTrdyReady;
+        io.statusSeq[1][0] = EPI_TSENS_STATUS_VALID | 395u;
+        io.statusSeq[2][0] = EPI_TSENS_STATUS_VALID | 700u; // disabled in ctrl -> skipped
+        CHECK(EpiTsensReadMaxDeciC(io, 12u, kMaskGpu, -400, 1300) == 395u);
+        CHECK(io.statusReads[1] == 1u && io.statusReads[2] == 0u);
+    }
+
+    // 5. Single valid channel: ch1 returns 0xFFFFFFFF (bus error), ch2 valid
+    {
+        FakeTsensIo io;
+        io.srotCtrl = kCtrlAll12;
+        io.tmTrdy = kTrdyReady;
+        io.statusSeq[1][0] = 0xFFFFFFFFu;
+        io.statusSeq[2][0] = EPI_TSENS_STATUS_VALID | 440u;
+        CHECK(EpiTsensReadMaxDeciC(io, 12u, kMaskGpu, -400, 1300) == 440u);
+    }
+
+    // 6. Retry on valid bit: ch1 becomes valid on 3rd read; ch2 never becomes valid in 3 reads
+    {
+        FakeTsensIo io;
+        io.srotCtrl = kCtrlAll12;
+        io.tmTrdy = kTrdyReady;
+        io.statusSeq[1][0] = 410u;                          // bit 21 clear
+        io.statusSeq[1][1] = 410u;                          // bit 21 clear
+        io.statusSeq[1][2] = EPI_TSENS_STATUS_VALID | 435u; // valid on 3rd read
+        io.statusSeq[2][0] = 600u;
+        io.statusSeq[2][1] = 600u;
+        io.statusSeq[2][2] = 600u;                          // still invalid after 3 reads
+        io.statusSeq[2][3] = EPI_TSENS_STATUS_VALID | 600u; // 4th read must never happen
+        CHECK(EpiTsensReadMaxDeciC(io, 12u, kMaskGpu, -400, 1300) == 435u);
+        CHECK(io.statusReads[1] == 3u && io.statusReads[2] == 3u);
+    }
+
+    // 7. SROT_CTRL == 0xFFFFFFFF / disabled (bit 0 == 0) / TRDY not ready (bit 3 == 0) / TRDY == 0xFFFFFFFF
+    {
+        FakeTsensIo io;
+        io.srotCtrl = 0xFFFFFFFFu;
+        io.tmTrdy = kTrdyReady;
+        io.statusSeq[1][0] = EPI_TSENS_STATUS_VALID | 450u;
+        CHECK(EpiTsensReadMaxDeciC(io, 12u, kMaskGpu, -400, 1300) == 0u);
+        CHECK(io.statusReads[1] == 0u);
+    }
+    {
+        FakeTsensIo io;
+        io.srotCtrl = kCtrlAll12 & ~1u; // controller disabled
+        io.tmTrdy = kTrdyReady;
+        io.statusSeq[1][0] = EPI_TSENS_STATUS_VALID | 450u;
+        CHECK(EpiTsensReadMaxDeciC(io, 12u, kMaskGpu, -400, 1300) == 0u);
+        CHECK(io.statusReads[1] == 0u);
+    }
+    {
+        FakeTsensIo io;
+        io.srotCtrl = kCtrlAll12;
+        io.tmTrdy = 0u; // not ready
+        io.statusSeq[1][0] = EPI_TSENS_STATUS_VALID | 450u;
+        CHECK(EpiTsensReadMaxDeciC(io, 12u, kMaskGpu, -400, 1300) == 0u);
+        CHECK(io.statusReads[1] == 0u);
+    }
+    {
+        FakeTsensIo io;
+        io.srotCtrl = kCtrlAll12;
+        io.tmTrdy = 0xFFFFFFFFu;
+        io.statusSeq[1][0] = EPI_TSENS_STATUS_VALID | 450u;
+        CHECK(EpiTsensReadMaxDeciC(io, 12u, kMaskGpu, -400, 1300) == 0u);
+        CHECK(io.statusReads[1] == 0u);
+    }
+
+    // 8. Negative temperatures clamp to 0; negative + positive picks positive
+    {
+        FakeTsensIo io;
+        io.srotCtrl = kCtrlAll12;
+        io.tmTrdy = kTrdyReady;
+        io.statusSeq[1][0] = EPI_TSENS_STATUS_VALID | (static_cast<unsigned int>(-50) & 0xFFFu);  // -5.0 C
+        io.statusSeq[2][0] = EPI_TSENS_STATUS_VALID | (static_cast<unsigned int>(-100) & 0xFFFu); // -10.0 C
+        CHECK(EpiTsensReadMaxDeciC(io, 12u, kMaskGpu, -400, 1300) == 0u);
+
+        io.statusReads[1] = io.statusReads[2] = 0u;
+        io.statusSeq[2][0] = EPI_TSENS_STATUS_VALID | 0u; // 0.0 C
+        CHECK(EpiTsensReadMaxDeciC(io, 12u, kMaskGpu, -400, 1300) == 0u);
+
+        io.statusReads[1] = io.statusReads[2] = 0u;
+        io.statusSeq[2][0] = EPI_TSENS_STATUS_VALID | 15u; // +1.5 C
+        CHECK(EpiTsensReadMaxDeciC(io, 12u, kMaskGpu, -400, 1300) == 15u);
+    }
+
+    // 9. Out-of-range rejection (< minDeciC or > maxDeciC) + boundary acceptance
+    {
+        FakeTsensIo io;
+        io.srotCtrl = kCtrlAll12;
+        io.tmTrdy = kTrdyReady;
+        io.statusSeq[1][0] = EPI_TSENS_STATUS_VALID | (static_cast<unsigned int>(-401) & 0xFFFu); // < -400
+        io.statusSeq[2][0] = EPI_TSENS_STATUS_VALID | 1301u;                                      // > 1300
+        CHECK(EpiTsensReadMaxDeciC(io, 12u, kMaskGpu, -400, 1300) == 0u);
+
+        io.statusReads[1] = io.statusReads[2] = 0u;
+        io.statusSeq[2][0] = EPI_TSENS_STATUS_VALID | 1300u; // exact upper bound
+        CHECK(EpiTsensReadMaxDeciC(io, 12u, kMaskGpu, -400, 1300) == 1300u);
+    }
+
+    // 10. Zero sensorCount or zero sensorMask never touches MMIO
+    {
+        FakeTsensIo io;
+        io.srotCtrl = kCtrlAll12;
+        io.tmTrdy = kTrdyReady;
+        CHECK(EpiTsensReadMaxDeciC(io, 0u, kMaskGpu, -400, 1300) == 0u);
+        CHECK(EpiTsensReadMaxDeciC(io, 12u, 0u, -400, 1300) == 0u);
+        CHECK(io.srotReads == 0u && io.trdyReads == 0u);
+    }
+}
+
 int main()
 {
     TestSm7325GroundTruth();
@@ -845,6 +1047,7 @@ int main()
     TestAcpiDsdParserMalformedAndFuzz();
     TestProfileResolutionAndPrecedence();
     TestEscapeGpuInfoAbi();
+    TestTsensReader();
     printf("profile_test: %d checks, %d failures\n", g_Checks, g_Fails);
     return g_Fails ? 1 : 0;
 }
