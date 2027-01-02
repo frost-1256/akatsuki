@@ -3249,11 +3249,11 @@ int main(int argc,char** argv) {
                 }
                 assert(GmuLogJob(&probe,0)); probe.JobLog=FALSE;
                 assert(!GmuLogJob(&probe,0) && GmuLogJob(&probe,STATUS_IO_DEVICE_ERROR));
-                // Periodic diagnostics: every second in a pause, after five seconds at the latest under load.
+                // Periodic diagnostics: after 250 ms quiet pause, or 30 s at the latest under continuous load.
                 const ULONGLONG ms=10000,t=100000*ms;
-                assert(!GmuDiagDue(&probe,t,t-999*ms,0) && GmuDiagDue(&probe,t,t-1000*ms,t-50*ms));
-                assert(!GmuDiagDue(&probe,t,t-1000*ms,t-49*ms) && !GmuDiagDue(&probe,t,t-4999*ms,t));
-                assert(GmuDiagDue(&probe,t,t-5000*ms,t));
+                assert(!GmuDiagDue(&probe,t,t-999*ms,0) && GmuDiagDue(&probe,t,t-1000*ms,t-250*ms));
+                assert(!GmuDiagDue(&probe,t,t-1000*ms,t-249*ms) && !GmuDiagDue(&probe,t,t-29999*ms,t));
+                assert(GmuDiagDue(&probe,t,t-30000*ms,t));
                 probe.JobLog=TRUE; assert(GmuDiagDue(&probe,t,t-1000*ms,t));
                 probe.JobLog=FALSE; testFaultFsr=2;
             }
@@ -3272,8 +3272,8 @@ int main(int argc,char** argv) {
                     w2Active=w2InSession=w2Hang=false; w2EveryTicks=0; w2Queued=w2Taken=false; w2MailboxOpen=false;
                     cpSmmu.wddm=false; testFaultFsr=2; *GmuCfgReg(0x831)=*GmuCfgReg(0x801)=*GmuCfgReg(0x805)=0;
                 };
-                // Without work the clock goes down after 300 ms (the switch itself fails here: no HFI region, which is recorded).
-                runW2(0,3); assert(runP2()==0 && probe.W2Jobs==0);
+                // Without work the clock goes down after 1500 ms (the switch itself fails here: no HFI region, which is recorded).
+                runW2(0,15); assert(runP2()==0 && probe.W2Jobs==0);
                 const NTSTATUS idleAtStop=probe.PerfFirstStatus;
                 assert(probe.PerfFailLevel==1 && idleAtStop==STATUS_INVALID_DEVICE_STATE); finalP2(0,false); endW2();
                 // With a TLB flush every 100 ms it is not touched while the session runs: only the stop lowers it.
@@ -3293,7 +3293,7 @@ int main(int argc,char** argv) {
             {
                 GMU_TEST s={}; const ULONGLONG ms=10000;
                 s.PerfLevel=3; s.PerfTarget=3;
-                assert(!GmuPerfIdle(&s,1000*ms,701*ms) && GmuPerfIdle(&s,1000*ms,700*ms));
+                assert(!GmuPerfIdle(&s,2000*ms,501*ms) && GmuPerfIdle(&s,2000*ms,500*ms));
                 s.PerfFailed=TRUE; assert(!GmuPerfIdle(&s,1000*ms,0)); s.PerfFailed=FALSE;
                 s.PerfTarget=1; assert(GmuPerfIdle(&s,1000*ms,1000*ms));
                 s.PerfLevel=1; assert(!GmuPerfIdle(&s,1000*ms,0));

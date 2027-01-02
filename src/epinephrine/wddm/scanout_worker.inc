@@ -215,7 +215,8 @@ static VOID EpiWddmWriteTrace(_Inout_ EPI_WDDM* W)
     EpiSetValue(hDiag, L"WddmPresentBlt", REG_BINARY, &g_EpiPblt, sizeof(g_EpiPblt));
     EpiSetValue(hDiag, L"WddmFrame", REG_BINARY, &W->Frame, sizeof(W->Frame));
     EpiSetValue(hDiag, L"WddmTrace", REG_BINARY, &copy, sizeof(copy));
-    ZwFlushKey(hDiag);   // section 9.21.93: keep it across a forced reboot
+    // EpiDiag is REG_OPTION_VOLATILE (cannot persist across reboot); never call ZwFlushKey(hDiag) here,
+    // which forces a synchronous HKLM\SYSTEM hive disk flush and stalls GmuRunSession behind the hive lock.
     ZwClose(hDiag);
     ZwClose(hParams);
 }
@@ -281,10 +282,16 @@ static VOID EpiWddmWatch(_In_ PVOID Context)
     EPI_WDDM* W = static_cast<EPI_WDDM*>(Context);
     const ULONG priority = EpiWddmWorkerPriority(W);
     // Device Parameters\EpiFrameThumb = 1 (one shot): also store the framebuffer samples as EpiDiag WddmFrameThumb.
+    // Device Parameters\EpiFrameDiag = 1: re-enable periodic 51,840-pixel uncached framebuffer sampling under ScanLock.
+    // Device Parameters\EpiDiagLive = 1: keep 1 s EpiDiag cadence after boot healthy (default relaxes to 5 s).
     ULONG* thumb = NULL;
+    BOOLEAN frameDiag = FALSE;
+    BOOLEAN diagLive = FALSE;
     HANDLE hParams = NULL, hDiag = NULL;
     if (NT_SUCCESS(EpiOpenDiag(W->Pdo, &hParams, &hDiag)))
     {
+        frameDiag = (EpiQueryDword(hParams, L"EpiFrameDiag", 0) != 0) ? TRUE : FALSE;
+        diagLive = (EpiQueryDword(hParams, L"EpiDiagLive", 0) != 0) ? TRUE : FALSE;
         if (EpiQueryDword(hParams, L"EpiFrameThumb", 0) != 0 && NT_SUCCESS(EpiSetDword(hParams, L"EpiFrameThumb", 0)))
         {
             thumb = static_cast<ULONG*>(ExAllocatePool2(POOL_FLAG_NON_PAGED, EPI_FRAME_THUMB_MAX * sizeof(ULONG), EPI_WDDM_TAG));
@@ -294,16 +301,20 @@ static VOID EpiWddmWatch(_In_ PVOID Context)
     }
     while (!W->Exit && !W->WatchExit)
     {
+        const BOOLEAN fastBoot = (W->T.WatchWrites < 15) || (!W->BootStrikesCleared && g_EpiWddmPersistent) || diagLive;
         LARGE_INTEGER delay;
-        delay.QuadPart = -10000000LL;   // 1 s
+        delay.QuadPart = fastBoot ? -10000000LL : -50000000LL;   // 1 s during boot health window, 5 s steady-state
         KeDelayExecutionThread(KernelMode, FALSE, &delay);
         if (W->Exit || W->WatchExit) { break; }
         if (InterlockedCompareExchange(&W->ResetState, 0, 0) == EpiSuspended) { continue; }
         W->T.WatchWrites++;
-        // Match the worker while sampling under ScanLock. Keep registry I/O at normal priority.
-        const KPRIORITY old = priority ? KeSetPriorityThread(KeGetCurrentThread(), static_cast<KPRIORITY>(priority)) : 0;
-        EpiWddmProbeFrame(W, thumb, EPI_FRAME_THUMB_MAX);
-        if (priority) { KeSetPriorityThread(KeGetCurrentThread(), old); }
+        // Sample the framebuffer once at boot (or when explicitly requested) so steady-state ticks do not contend on ScanLock.
+        if (thumb != NULL || frameDiag || W->Frame.Probes == 0)
+        {
+            const KPRIORITY old = priority ? KeSetPriorityThread(KeGetCurrentThread(), static_cast<KPRIORITY>(priority)) : 0;
+            EpiWddmProbeFrame(W, thumb, EPI_FRAME_THUMB_MAX);
+            if (priority) { KeSetPriorityThread(KeGetCurrentThread(), old); }
+        }
         EpiWddmWriteTrace(W);
         // Probe protection also applies to nonpersistent WDDM boots. Retry failed writes.
         EPI_POFX_STATE* probe = W->Bdd ? &W->Bdd->EpiDsiMut()->Pofx : NULL;
@@ -325,7 +336,6 @@ static VOID EpiWddmWatch(_In_ PVOID Context)
             if (NT_SUCCESS(EpiOpenDiag(W->Pdo, &hParams, &hDiag)))
             {
                 EpiSetDword(hDiag, L"WddmBootHealthy", 1);
-                ZwFlushKey(hDiag);
                 ZwClose(hDiag);
                 ZwClose(hParams);
             }

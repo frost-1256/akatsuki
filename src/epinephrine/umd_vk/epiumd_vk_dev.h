@@ -540,6 +540,8 @@ struct EpiVkDevice {
 
     // Resources with a KMD allocation
     std::vector<EpiVkResource*> kmdResources;
+    bool kmdResidencyDirty = false;          // set by Offer/Reclaim/TrimResidencySet; cleared after KMD resume
+    ULONGLONG kmdLastResumeTick = 0;         // last tick when d->hRtDevice residency was verified/active
 
     std::unordered_map<EpiVkPipeKey, EpiVkPipeEntry, EpiVkPipeKeyHash> pipeCache;
     std::unordered_map<const EpiVkShader*, EpiVkPipeEntry> computeCache;

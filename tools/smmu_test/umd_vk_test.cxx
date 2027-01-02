@@ -1536,6 +1536,17 @@ static void TestHevcDxvaAssembler()
     }
 }
 
+static void TestKmdResidencyResume()
+{
+    CHECK(EpiVkShouldResumeKmdResidency(true, 1000u, 1000u));
+    CHECK(EpiVkShouldResumeKmdResidency(false, 0u, 1000u));
+    CHECK(EpiVkShouldResumeKmdResidency(false, 1000u, 999u));
+    CHECK(!EpiVkShouldResumeKmdResidency(false, 1000u, 1000u));
+    CHECK(!EpiVkShouldResumeKmdResidency(false, 1000u, 1000u + EPI_VK_KMD_RESUME_GAP_MS - 1u));
+    CHECK(EpiVkShouldResumeKmdResidency(false, 1000u, 1000u + EPI_VK_KMD_RESUME_GAP_MS));
+    CHECK(EpiVkShouldResumeKmdResidency(true, 1000u, 1016u));
+}
+
 int main()
 {
     const auto colorFlags = EpiVkImageBaseFlags(false, 1);
@@ -1562,6 +1573,7 @@ int main()
     TestFormats();
     TestMutableFormatList();
     TestFlushPlan();
+    TestKmdResidencyResume();
     TestSubAllocator();
     TestFeatureLevel12Caps();
     TestTiledHelpersAndFormats();

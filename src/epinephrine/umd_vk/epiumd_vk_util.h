@@ -348,6 +348,19 @@ static inline EpiVkFlushPlan EpiVkPlanFlush(const EpiVkFlushSurface* surfaces, s
     return plan;
 }
 
+// ---- KMD device residency resume policy (UWP PLM suspend / DXGI Trim protection) ----
+// Turnip submits on its own WDDM device, so after a UWP PLM suspend or DXGI trim/offer/reclaim
+// dxgmms2 may resume Turnip's device while leaving epiumd_vk's D3D11 WDDM device (which owns
+// kmdGpuVa surfaces) suspended with unmapped L2/L3 page tables. Resume it before GPU access.
+static const uint64_t EPI_VK_KMD_RESUME_GAP_MS = 500u;
+
+static inline bool EpiVkShouldResumeKmdResidency(bool dirty, uint64_t lastTick, uint64_t nowTick)
+{
+    if (dirty || lastTick == 0u) return true;
+    if (nowTick < lastTick) return true;
+    return (nowTick - lastTick) >= EPI_VK_KMD_RESUME_GAP_MS;
+}
+
 // ---- GPU probe state ----
 
 // Bits 0..1: 0 not known, 1 the GPU works, 2 it does not. The other bits count the probes, so that news about an old

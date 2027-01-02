@@ -39,6 +39,15 @@ BOOLEAN EpiW5Waiting(VOID)
     return waiting;
 }
 
+BOOLEAN EpiW5HasOpened(VOID)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&g_W5Lock, &irql);
+    const BOOLEAN ever = g_W5EverOpened;
+    KeReleaseSpinLock(&g_W5Lock, irql);
+    return ever;
+}
+
 VOID EpiW5Complete(const EPI_W5_JOB* Job)
 {
     KIRQL irql;

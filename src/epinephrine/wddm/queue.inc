@@ -167,10 +167,22 @@ static VOID EpiWddmRunQueue(_Inout_ EPI_WDDM* W)
         EpiWddmExecute(W, s);
         // The GMU may still reference these pages. Do not finish the range or signal its fence.
         if (EpiGpuQuarantined()) { return; }
-        // W-3 opt-in (sections 9.21.96 / 9.21.97): TRUE when the job went in flight on Node 0; a retire (GPU ISR,
-        // owner Complete or drain) reports the fence, not this loop. Secondary nodes complete on the CPU engine.
-        const BOOLEAN byIsr = (!(InterlockedCompareExchange(&W->ResetNodeMask, 0, 0) & 1L) && node == 0)
-            ? EpiW3Submit(W, s) : FALSE;
+        // W-3 opt-in (sections 9.21.96 / 9.21.97): once W-5a is active, GPU submissions already execute and
+        // synchronize directly on the GPU, so skip redundant 5-DWORD W-3b-2 fence packets that would otherwise force
+        // the very next W-5a/W-2b/W-3c job to stall in GmuW3PipeDrain. Drain any earlier W-3 jobs first so Node 0
+        // fence order stays strictly monotonic.
+        BOOLEAN byIsr = FALSE;
+        if (!(InterlockedCompareExchange(&W->ResetNodeMask, 0, 0) & 1L) && node == 0)
+        {
+            if (EpiW5HasOpened())
+            {
+                EpiW3Drain(W);
+            }
+            else
+            {
+                byIsr = EpiW3Submit(W, s);
+            }
+        }
 
         KeAcquireSpinLock(&W->QueueLock, &irql);
         if (EpiGpuQuarantined()) { KeReleaseSpinLock(&W->QueueLock, irql); return; }

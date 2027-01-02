@@ -199,6 +199,7 @@ static bool RecordPresentCopy(EpiVkDevice* d, EpiVkResource* dst, EpiVkResource*
         use = &d->bltImgUse;
     }
 
+    if (t.kmdBuf) EnsureKmdSurfacesResident(d);
     if (!BeginTransfer(d, t.kmdBuf ? &t.kmdUse : nullptr, use)) return false;
     Touch(d, s, false);
     if (t.kmdBuf) Touch(d, t, true);
@@ -244,6 +245,7 @@ static HRESULT PresentOne(EpiVkDevice* d, EpiVkResource* src, EpiVkResource* dst
     p.pDXGIContext = dxgiCtx;
     p.hContext = d->hContext;
     const HRESULT hr = d->dxgi->pfnPresentCb(d->hRtDevice.handle, &p);
+    if (SUCCEEDED(hr) && !d->kmdResidencyDirty) d->kmdLastResumeTick = GetTickCount64();
     const LONG n = ++d->cntPresents;
     if (FAILED(hr)) {
         EpiVkLog("Present #%ld src=0x%X dst=0x%X fl=0x%X dr=%u pub=%u cpu=%d draws=%ld disp=%ld clears=%ld copies=%ld passes=%ld submits=%ld -> 0x%08X",
@@ -308,8 +310,21 @@ static HRESULT APIENTRY VkDxgiQueryResidency(DXGI_DDI_ARG_QUERYRESOURCERESIDENCY
     return S_OK;
 }
 
+static HRESULT APIENTRY VkDxgiOfferResources(DXGI_DDI_ARG_OFFERRESOURCES* p)
+{
+    if (p && p->hDevice) DevX(p->hDevice)->kmdResidencyDirty = true;
+    return S_OK;
+}
+
 static HRESULT APIENTRY VkDxgiReclaimResources(DXGI_DDI_ARG_RECLAIMRESOURCES* p)
 {
-    for (UINT i = 0; p->pDiscarded && i < p->Resources; ++i) p->pDiscarded[i] = FALSE;
+    if (p && p->hDevice) DevX(p->hDevice)->kmdResidencyDirty = true;
+    for (UINT i = 0; p && p->pDiscarded && i < p->Resources; ++i) p->pDiscarded[i] = FALSE;
+    return S_OK;
+}
+
+static HRESULT APIENTRY VkDxgiTrimResidencySet(DXGI_DDI_ARG_TRIMRESIDENCYSET* p)
+{
+    if (p && p->hDevice) DevX(p->hDevice)->kmdResidencyDirty = true;
     return S_OK;
 }

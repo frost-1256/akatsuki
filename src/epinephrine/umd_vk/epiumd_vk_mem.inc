@@ -650,11 +650,68 @@ static void RecordNv12BufferCopy(EpiVkDevice* d, const EpiVkResource* r, VkBuffe
     }
 }
 
+// Ensures the D3D11 WDDM device (d->hRtDevice) and its GPU-imported KMD surfaces are resumed and mapped in the
+// process GpuMmu page tables before Turnip's separate WDDM device submits commands touching b.kmdBuf.
+// Zero-syscall fast path during active rendering; triggers only after Offer/Reclaim/Trim or >= 500 ms idle/PLM gap.
+static void EnsureKmdSurfacesResident(EpiVkDevice* d)
+{
+    if (!d || d->deviceLost || d->kmdResources.empty() || !d->hPagingQueue || !d->kt || !d->kt->pfnMakeResidentCb) return;
+    const ULONGLONG now = GetTickCount64();
+    if (!EpiVkShouldResumeKmdResidency(d->kmdResidencyDirty, d->kmdLastResumeTick, now)) return;
+
+    D3DKMT_HANDLE stackAllocs[64];
+    std::vector<D3DKMT_HANDLE> heapAllocs;
+    UINT count = 0;
+    for (const EpiVkResource* r : d->kmdResources) {
+        if (!r || !r->b.hAlloc || !r->b.kmdBuf) continue;
+        if (count < 64u) {
+            stackAllocs[count++] = r->b.hAlloc;
+        } else {
+            if (heapAllocs.empty()) heapAllocs.assign(stackAllocs, stackAllocs + count);
+            heapAllocs.push_back(r->b.hAlloc);
+            ++count;
+        }
+    }
+    if (count == 0u) {
+        d->kmdLastResumeTick = now;
+        d->kmdResidencyDirty = false;
+        return;
+    }
+
+    if (d->hContext && d->kt->pfnSubmitCommandCb) {
+        D3DDDICB_SUBMITCOMMAND sc = {};
+        sc.Flags.NullRendering = 1;
+        sc.BroadcastContextCount = 1;
+        sc.BroadcastContext[0] = d->hContext;
+        (void)d->kt->pfnSubmitCommandCb(d->hRtDevice.handle, &sc);
+    }
+
+    D3DKMT_HANDLE* const list = heapAllocs.empty() ? stackAllocs : heapAllocs.data();
+    D3DDDI_MAKERESIDENT mr = {};
+    mr.hPagingQueue = d->hPagingQueue;
+    mr.NumAllocations = count;
+    mr.AllocationList = list;
+    mr.Flags.MustSucceed = 1;
+    const HRESULT rawHr = d->kt->pfnMakeResidentCb(d->hRtDevice.handle, &mr);
+    const HRESULT hr = WaitPagingFence(d, rawHr, mr.PagingFenceValue);
+    if (SUCCEEDED(hr) && d->kt->pfnEvictCb) {
+        D3DDDICB_EVICT ev = {};
+        ev.NumAllocations = count;
+        ev.AllocationList = list;
+        (void)d->kt->pfnEvictCb(d->hRtDevice.handle, &ev);
+    } else if (FAILED(hr)) {
+        EpiVkLog("EnsureKmdSurfacesResident(%u) failed -> 0x%08X", count, (UINT)hr);
+    }
+    d->kmdLastResumeTick = now;
+    d->kmdResidencyDirty = false;
+}
+
 // KMD surface -> image
 static void SyncKmdToImage(EpiVkDevice* d, EpiVkResource* r)
 {
     EpiVkResBody& b = r->b;
     if (b.kmdBuf) {
+        EnsureKmdSurfacesResident(d);
         // Read the stamp first: a write that comes in between is then seen again the next time.
         if (b.trailer) b.stampSeen = b.trailer->Stamp;
         if (!BeginTransfer(d, &b.use, &b.kmdUse)) return;
@@ -715,6 +772,7 @@ static void SyncImageToKmd(EpiVkDevice* d, EpiVkResource* r)
 {
     EpiVkResBody& b = r->b;
     if (b.kmdBuf) {
+        EnsureKmdSurfacesResident(d);
         if (!BeginTransfer(d, &b.kmdUse, &b.use)) return;
         Touch(d, b, false);
         if (r->isNv12) {
@@ -809,6 +867,7 @@ static UINT PublishAndSubmit(EpiVkDevice* d, const char* where)
     for (EpiVkResource* r : d->kmdResources) {
         if (r->b.imgDirtyToKmd) { SyncImageToKmd(d, r); ++n; }
     }
+    if (d->kmdResidencyDirty) EnsureKmdSurfacesResident(d);
     SubmitAndWait(d, where);
     for (EpiVkResource* r : d->kmdResources) {
         if (!d->deviceLost) FinishPublish(r);

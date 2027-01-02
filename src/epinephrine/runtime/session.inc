@@ -5,13 +5,13 @@ static const ULONGLONG GmuTicksPerMs = 10000ULL;
 static const ULONGLONG GmuSessionLimitTicks = 11 * 60 * 1000 * GmuTicksPerMs;
 static const ULONGLONG GmuHeartbeatTicks = 100 * GmuTicksPerMs;
 static const ULONGLONG GmuDiagIntervalTicks = 1000 * GmuTicksPerMs;
-static const ULONGLONG GmuDiagQuietTicks = 50 * GmuTicksPerMs;
-static const ULONGLONG GmuDiagMaxTicks = 5000 * GmuTicksPerMs;
+static const ULONGLONG GmuDiagQuietTicks = 250 * GmuTicksPerMs;
+static const ULONGLONG GmuDiagMaxTicks = 30000 * GmuTicksPerMs;
 static const ULONG GmuFencePollMs = 10UL;
 static const ULONG GmuIdleWaitMs = 100UL;
 static const ULONG GmuSerialRetryMs = 1UL;
 
-static const ULONGLONG GmuPerfIdleTicks = 300 * GmuTicksPerMs;
+static const ULONGLONG GmuPerfIdleTicks = 1500 * GmuTicksPerMs;
 
 static ULONG GmuClampPerfTarget(ULONG Val)
 {

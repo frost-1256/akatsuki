@@ -850,9 +850,9 @@ void FillDxgiFuncs(DXGI1_4_DDI_BASE_FUNCTIONS* f)
     f->pfnResolveSharedResource = VkDxgiResolveShared;
     f->pfnQueryResourceResidency = VkDxgiQueryResidency;
     f->pfnSetResourcePriority = reinterpret_cast<HRESULT (APIENTRY*)(DXGI_DDI_ARG_SETRESOURCEPRIORITY*)>(&EpiVkStubOk);
-    f->pfnOfferResources = reinterpret_cast<HRESULT (APIENTRY*)(DXGI_DDI_ARG_OFFERRESOURCES*)>(&EpiVkStubOk);
+    f->pfnOfferResources = VkDxgiOfferResources;
     f->pfnReclaimResources = VkDxgiReclaimResources;
-    f->pfnTrimResidencySet = reinterpret_cast<HRESULT (APIENTRY*)(DXGI_DDI_ARG_TRIMRESIDENCYSET*)>(&EpiVkStubOk);
+    f->pfnTrimResidencySet = VkDxgiTrimResidencySet;
 }
 
 } // namespace
